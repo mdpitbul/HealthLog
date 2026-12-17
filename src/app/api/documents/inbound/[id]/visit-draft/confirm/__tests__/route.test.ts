@@ -122,6 +122,25 @@ describe("confirm visit draft", () => {
     );
     expect(tx.inboundDocument.update).toHaveBeenCalledOnce();
   });
+  it("saves a new visit dated today before the current instant", async () => {
+    vi.useFakeTimers();
+    const now = new Date("2026-12-17T09:40:44.000Z");
+    vi.setSystemTime(now);
+    mocks.auth.mockResolvedValue({
+      user: { id: "owner-1", timezone: "Europe/Kyiv" },
+    });
+    try {
+      expect((await call(payload({ date: "2026-12-17" }))).status).toBe(200);
+      const data = tx.encounter.create.mock.calls[0][0].data;
+      expect(data.status).toBe("DONE");
+      expect(data.occurredAt.getTime()).toBe(now.getTime() - 1000);
+      expect(
+        JSON.parse(decryptFromBytes(data.clinicalEncrypted)).dateOnly,
+      ).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it("returns the already saved visit on replay without creating or modifying it", async () => {
     mocks.read.mockReturnValue({ version, savedEncounterId: "visit-1" });
     expect((await call()).status).toBe(200);

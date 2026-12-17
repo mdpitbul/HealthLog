@@ -16,7 +16,7 @@ import { prisma } from "@/lib/db";
 import { requireModuleEnabled } from "@/lib/modules/gate";
 import { readVisitDraft } from "@/lib/documents/visit-draft";
 import { confirmVisitDraftSchema } from "@/lib/validations/visit-extraction";
-import { zonedWallClockToUtc } from "@/lib/tz/wall-clock";
+import { visitDateAnchor } from "@/lib/encounters/visit-date-anchor";
 import { auditLog } from "@/lib/auth/audit";
 export const dynamic = "force-dynamic";
 export const POST = apiHandler(
@@ -118,16 +118,7 @@ export const POST = apiHandler(
         const visit = await tx.encounter.create({
           data: {
             userId: user.id,
-            occurredAt: zonedWallClockToUtc(
-              {
-                year: Number(entry.date.slice(0, 4)),
-                month: Number(entry.date.slice(5, 7)),
-                day: Number(entry.date.slice(8, 10)),
-                hour: 12,
-                minute: 0,
-              },
-              user.timezone ?? "UTC",
-            ),
+            occurredAt: visitDateAnchor(entry.date, user.timezone ?? "UTC"),
             status: "DONE",
             kind: "OTHER",
             clinicalEncrypted,

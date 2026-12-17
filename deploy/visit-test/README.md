@@ -76,7 +76,11 @@ manual and are never inferred or merged from a diagnosis.
 The clinical block and document draft use nullable encrypted columns on the
 existing encounter/document records. Both join encrypted backup/restore and key
 rotation. The additive migration does not alter previous records. A date without
-a stated time is displayed as a date; local noon is only its timeline anchor.
+a stated time is displayed as a date. On creation, today in the profile timezone
+is anchored one second before the current time so the completed visit is already
+in the past list; during the first second after midnight the anchor stays at now
+to preserve the stated date. Other dates keep local noon. Existing visits and
+existing-visit confirmations retain their stored instant.
 
 The **Build isolated visit test image** workflow validates the branch and stores
 a Docker image artifact for three days. It does not publish an upstream release
