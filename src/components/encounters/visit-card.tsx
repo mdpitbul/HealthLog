@@ -122,9 +122,7 @@ export function VisitCard({
                 const value = encounter.clinical?.[key];
                 return value ? (
                   <p key={key} className="line-clamp-2">
-                    <span>
-                      {t(`visitExtraction.fields.${key}`)}:{" "}
-                    </span>
+                    <span>{t(`visitExtraction.fields.${key}`)}: </span>
                     {value}
                   </p>
                 ) : null;
