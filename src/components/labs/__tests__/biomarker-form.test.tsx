@@ -63,6 +63,14 @@ describe("<BiomarkerForm> unit lock", () => {
     expect(html).toMatch(/aria-describedby="[^"]*-unit-hint"/);
   });
 
+  it("says nothing of a lock on a marker without a unit, which may still be given one", () => {
+    for (const unit of ["", "1"]) {
+      const html = render(<BiomarkerForm existing={{ ...MARKER, unit }} />);
+      expect(html).not.toContain(hint.replace(/'/g, "&#x27;"));
+      expect(html).not.toMatch(/aria-describedby="[^"]*-unit-hint"/);
+    }
+  });
+
   it("says nothing of a lock while a new marker is defined", () => {
     const html = render(<BiomarkerForm />);
     expect(html).not.toContain(hint.replace(/'/g, "&#x27;"));
@@ -91,6 +99,32 @@ describe("<BiomarkerForm> unit lock", () => {
   });
 });
 
+describe("<BiomarkerForm> a marker without a unit", () => {
+  function noneBox(html: string): string {
+    const box = html.match(/<button[^>]*role="checkbox"[^>]*>/)?.[0];
+    if (!box) throw new Error("no checkbox rendered");
+    return box;
+  }
+
+  it("opens a marker minted from a text result with No unit ticked", () => {
+    // A text result ("negative") mints its marker with an empty unit. The
+    // editor read that as a unit still to be typed and refused every save.
+    const html = render(<BiomarkerForm existing={{ ...MARKER, unit: "" }} />);
+    expect(noneBox(html)).toContain('aria-checked="true"');
+    expect(html).not.toMatch(/<input[^>]*id="biomarker-unit"[^>]*required/);
+  });
+
+  it("opens a marker kept in the unity with No unit ticked", () => {
+    const html = render(<BiomarkerForm existing={{ ...MARKER, unit: "1" }} />);
+    expect(noneBox(html)).toContain('aria-checked="true"');
+  });
+
+  it("opens a marker with a real unit with the box clear", () => {
+    const html = render(<BiomarkerForm existing={MARKER} />);
+    expect(noneBox(html)).toContain('aria-checked="false"');
+  });
+});
+
 describe("<BiomarkerForm> panel suggestions", () => {
   it("suggests every catalog panel and the person's own panels", () => {
     const html = render(<BiomarkerForm />, ["Annual check"]);
@@ -102,7 +136,9 @@ describe("<BiomarkerForm> panel suggestions", () => {
     expect(values).toContain("Lipids");
     expect(values).toContain("Blood count");
     expect(values).toContain("Annual check");
-    expect(values).toHaveLength(11);
+    expect(values).toContain("Eye test");
+    expect(values).toContain("Hearing test");
+    expect(values).toHaveLength(13);
     const id = /<datalist[^>]*id="([^"]+)"/.exec(html)![1];
     expect(html).toContain(`list="${id}"`);
   });

@@ -45,6 +45,7 @@ vi.mock("@/lib/cycle/gate", () => ({
 }));
 
 import { Prisma, type PrismaClient } from "@/generated/prisma/client";
+import { workoutExternalId } from "../apple-health-export-workouts";
 import {
   hashSampleKey,
   parseRecordValue,
@@ -502,16 +503,27 @@ function makeFakePrisma(
       findMany: async ({
         where,
       }: {
-        where: { userId: string; source: string; externalId: { in: string[] } };
+        where: {
+          userId: string;
+          source: string;
+          externalId?: { in: string[] };
+          startedAt?: { in: Date[] };
+        };
       }) => {
+        // By key (the stored totals, the legacy keys) or by start (the
+        // HealthKit-row probe, #1414).
+        const starts = where.startedAt?.in.map((d) => d.getTime());
         return workouts
           .filter(
             (w) =>
               w.userId === where.userId &&
               w.source === where.source &&
-              where.externalId.in.includes(w.externalId as string),
+              (where.externalId
+                ? where.externalId.in.includes(w.externalId as string)
+                : w.startedAt instanceof Date &&
+                  starts!.includes(w.startedAt.getTime())),
           )
-          .map((w) => ({ externalId: w.externalId }));
+          .map((w) => ({ route: null, samples: null, insight: null, ...w }));
       },
       upsert: async ({
         where,
@@ -687,8 +699,8 @@ async function importCumulativeFixture(xml: string) {
 }
 
 describe("streamParseExportXml — cumulative source-day estimates", () => {
-  it("covers exactly the eleven cumulative HealthKit measurement types", () => {
-    expect(CUMULATIVE_HK_TYPES.size).toBe(11);
+  it("covers exactly the thirteen cumulative HealthKit measurement types", () => {
+    expect(CUMULATIVE_HK_TYPES.size).toBe(13);
     expect(
       new Set(allCumulativeMappings.map((mapping) => mapping.measurementType)),
     ).toEqual(CUMULATIVE_HK_TYPES);
@@ -841,8 +853,8 @@ ${hour(11, "HKCategoryValueAppleStandHourStood")}
   it("rejects a source-day subtotal outside the aggregate range", async () => {
     const { prisma, result } = await importCumulativeFixture(
       cumulativeExportXml("HKQuantityTypeIdentifierStepCount", "count", [
-        { value: 150_000, sourceName: "Source A", hour: 8 },
-        { value: 150_000, sourceName: "Source A", hour: 9 },
+        { value: 200_000, sourceName: "Source A", hour: 8 },
+        { value: 200_000, sourceName: "Source A", hour: 9 },
       ]),
     );
 
@@ -952,6 +964,86 @@ describe("streamParseExportXml — end-to-end", () => {
     expect(result.totals.recordsRead).toBeGreaterThanOrEqual(7);
   });
 
+  it("hands lab-result clinical records to the callback and skips the rest", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "healthlog-parser-test-"));
+    const xmlPath = join(tmp, "export.xml");
+    writeFileSync(
+      xmlPath,
+      `<?xml version="1.0" encoding="UTF-8"?>
+<HealthData locale="en_US">
+  <ClinicalRecord type="HKClinicalTypeIdentifierLabResultRecord"
+    identifier="obs-1" sourceName="Example Clinic"
+    sourceURL="https://fhir.example-clinic.test/R4" fhirVersion="4.0.1"
+    receivedDate="2025-03-05 10:00:00 +0100"
+    resourceFilePath="/clinical-records/Observation-obs-1.json"/>
+  <ClinicalRecord type="HKClinicalTypeIdentifierConditionRecord"
+    identifier="cond-1" sourceName="Example Clinic" fhirVersion="4.0.1"
+    resourceFilePath="/clinical-records/Condition-cond-1.json"/>
+</HealthData>`,
+    );
+    const refs: unknown[] = [];
+    const result = await streamParseExportXml({
+      xmlPath,
+      userId: "user-1",
+      userTimezone: "Europe/Berlin",
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      prisma: makeFakePrisma() as any,
+      onClinicalLabRecord: (ref) => void refs.push(ref),
+    });
+    expect(refs).toEqual([
+      {
+        path: "/clinical-records/Observation-obs-1.json",
+        identifier: "obs-1",
+        sourceURL: "https://fhir.example-clinic.test/R4",
+        sourceName: "Example Clinic",
+        fhirVersion: "4.0.1",
+        labTyped: true,
+      },
+    ]);
+    expect(result.clinical.skipped).toBe(1);
+  });
+
+  it("hands on Observations when the type attribute holds the FHIR resource type", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "healthlog-parser-test-"));
+    const xmlPath = join(tmp, "export.xml");
+    writeFileSync(
+      xmlPath,
+      `<?xml version="1.0" encoding="UTF-8"?>
+<HealthData locale="en_US">
+  <ClinicalRecord type="Observation" identifier="obs-r4"
+    sourceName="Example Clinic" fhirVersion="4.0.1"
+    receivedDate="2026-11-18 10:00:00 +0100"
+    resourceFilePath="/clinical-records/Observation-obs-r4.json"/>
+  <ClinicalRecord type="Observation" identifier="obs-dstu2"
+    sourceName="Example Clinic" fhirVersion="1.0.2"
+    resourceFilePath="/clinical-records/Observation-obs-dstu2.json"/>
+  <ClinicalRecord type="DiagnosticReport" identifier="dr-1" fhirVersion="4.0.1"
+    resourceFilePath="/clinical-records/DiagnosticReport-dr-1.json"/>
+  <ClinicalRecord type="MedicationRequest" identifier="mr-1" fhirVersion="4.0.1"
+    resourceFilePath="/clinical-records/MedicationRequest-mr-1.json"/>
+  <ClinicalRecord type="Patient" identifier="pt-1" fhirVersion="1.0.2"
+    resourceFilePath="/clinical-records/Patient-pt-1.json"/>
+</HealthData>`,
+    );
+    const refs: Array<{
+      identifier: string | null;
+      fhirVersion: string | null;
+    }> = [];
+    const result = await streamParseExportXml({
+      xmlPath,
+      userId: "user-1",
+      userTimezone: "Europe/Berlin",
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      prisma: makeFakePrisma() as any,
+      onClinicalLabRecord: (ref) => void refs.push(ref),
+    });
+    expect(refs.map((r) => [r.identifier, r.fhirVersion])).toEqual([
+      ["obs-r4", "4.0.1"],
+      ["obs-dstu2", "1.0.2"],
+    ]);
+    expect(result.clinical.skipped).toBe(3);
+  });
+
   it("re-importing the same export reports 0 inserts and N updates", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "healthlog-parser-test-"));
     const xmlPath = join(tmp, "export.xml");
@@ -975,11 +1067,12 @@ describe("streamParseExportXml — end-to-end", () => {
     });
 
     // Second run — every row that landed the first time should
-    // update rather than insert.
+    // update rather than insert. The daily estimate is the same total the
+    // row already holds, so the reconciler leaves it alone.
     expect(secondRun.perType.WEIGHT?.inserted).toBe(0);
     expect(secondRun.perType.WEIGHT?.updated).toBe(1);
     expect(secondRun.perType.ACTIVITY_STEPS?.inserted).toBe(0);
-    expect(secondRun.perType.ACTIVITY_STEPS?.updated).toBe(1);
+    expect(secondRun.perType.ACTIVITY_STEPS?.updated).toBe(0);
     expect(secondRun.workouts.inserted).toBe(0);
     expect(secondRun.workouts.updated).toBe(1);
   });
@@ -1016,8 +1109,9 @@ describe("streamParseExportXml — statement-level insertion identity", () => {
       inserted: 1,
       updated: 0,
     });
-    // The concurrently visible native statistics row is authoritative, so the
-    // XML estimate is an intentional no-op.
+    // The daily estimate meets the row that landed first under both of its
+    // identities with the same total, so it leaves that row alone: never
+    // counted as an insert, and never an arrival.
     expect(result.perType.ACTIVITY_STEPS).toMatchObject({
       inserted: 0,
       updated: 0,
@@ -1057,17 +1151,15 @@ describe("streamParseExportXml — statement-level insertion identity", () => {
   <Workout workoutActivityType="${second.activity}" duration="${second.duration}" durationUnit="min" startDate="${second.start}" endDate="${second.end}"/>
 </HealthData>`,
     );
-    const racedExternalId = hashSampleKey(
+    const racedExternalId = workoutExternalId(
       first.activity,
-      first.duration,
-      first.start,
-      first.end,
+      new Date(first.start),
+      new Date(first.end),
     );
-    const insertedExternalId = hashSampleKey(
+    const insertedExternalId = workoutExternalId(
       second.activity,
-      second.duration,
-      second.start,
-      second.end,
+      new Date(second.start),
+      new Date(second.end),
     );
     const prisma = makeFakePrisma({
       workoutRaceExternalIds: [racedExternalId],
@@ -1495,5 +1587,206 @@ describe("streamParseExportXml — the record's own unit (issue #944)", () => {
 
     expect(prisma._measurements).toHaveLength(1);
     expect(prisma._measurements[0].value).toBeCloseTo(2483.217792, 6);
+  });
+});
+
+describe("streamParseExportXml — export workouts (#1414)", () => {
+  const writeExport = (body: string): string => {
+    const xmlPath = join(
+      mkdtempSync(join(tmpdir(), "healthlog-parser-test-")),
+      "export.xml",
+    );
+    writeFileSync(
+      xmlPath,
+      `<?xml version="1.0" encoding="UTF-8"?>
+<HealthData locale="en_US">
+${body}
+</HealthData>`,
+    );
+    return xmlPath;
+  };
+  const parse = (xmlPath: string, prisma: ReturnType<typeof makeFakePrisma>) =>
+    streamParseExportXml({
+      xmlPath,
+      userId: "user-1",
+      userTimezone: "Europe/Berlin",
+      workoutBatchSize: 1,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      prisma: prisma as any,
+    });
+
+  it("keys a workout on its instants, not on how the export spelled them", () => {
+    const a = workoutExternalId(
+      "HKWorkoutActivityTypeRunning",
+      new Date("2026-05-14 18:00:00 +0200"),
+      new Date("2026-05-14 18:42:00 +0200"),
+    );
+    const b = workoutExternalId(
+      "HKWorkoutActivityTypeRunning",
+      new Date("2026-05-14T16:00:00Z"),
+      new Date("2026-05-14T17:42:00.000+01:00"),
+    );
+    expect(a).toBe(b);
+    expect(a).toMatch(/^workout:[0-9a-f]{28}$/);
+    expect(
+      workoutExternalId(
+        "HKWorkoutActivityTypeCycling",
+        new Date("2026-05-14T16:00:00Z"),
+        new Date("2026-05-14T16:42:00Z"),
+      ),
+    ).not.toBe(a);
+  });
+
+  it("updates the workout a second export writes with another offset and duration precision", async () => {
+    const prisma = makeFakePrisma();
+    await parse(
+      writeExport(
+        `<Workout workoutActivityType="HKWorkoutActivityTypeRunning" duration="42" durationUnit="min" startDate="2026-05-14 18:00:00 +0200" endDate="2026-05-14 18:42:00 +0200"/>`,
+      ),
+      prisma,
+    );
+    const second = await parse(
+      writeExport(
+        `<Workout workoutActivityType="HKWorkoutActivityTypeRunning" duration="42.00000166893005" durationUnit="min" startDate="2026-05-14 17:00:00 +0100" endDate="2026-05-14 17:42:00 +0100"/>`,
+      ),
+      prisma,
+    );
+    expect(second.workouts).toMatchObject({ inserted: 0, updated: 1 });
+    expect(prisma._workouts).toHaveLength(1);
+  });
+
+  it("moves a row stored under the old key onto the new one instead of adding a twin", async () => {
+    const prisma = makeFakePrisma();
+    const legacy = hashSampleKey(
+      "HKWorkoutActivityTypeRunning",
+      "42",
+      "2026-05-14 18:00:00 +0200",
+      "2026-05-14 18:42:00 +0200",
+    );
+    prisma._workouts.push({
+      id: "w-old",
+      userId: "user-1",
+      source: "APPLE_HEALTH",
+      externalId: legacy,
+    });
+    const result = await parse(
+      writeExport(
+        `<Workout workoutActivityType="HKWorkoutActivityTypeRunning" duration="42" durationUnit="min" startDate="2026-05-14 18:00:00 +0200" endDate="2026-05-14 18:42:00 +0200"/>`,
+      ),
+      prisma,
+    );
+    expect(result.workouts).toMatchObject({ inserted: 0, updated: 1 });
+    expect(prisma._workouts).toHaveLength(1);
+    expect(prisma._workouts[0]).toMatchObject({
+      id: "w-old",
+      externalId: workoutExternalId(
+        "HKWorkoutActivityTypeRunning",
+        new Date("2026-05-14T16:00:00Z"),
+        new Date("2026-05-14T16:42:00Z"),
+      ),
+    });
+  });
+
+  it("reads the totals a current export keeps in <WorkoutStatistics>", async () => {
+    const prisma = makeFakePrisma();
+    const result = await parse(
+      writeExport(`<Workout workoutActivityType="HKWorkoutActivityTypeRunning" duration="42" durationUnit="min" startDate="2026-05-14 18:00:00 +0200" endDate="2026-05-14 18:42:00 +0200">
+    <MetadataEntry key="HKIndoorWorkout" value="0"/>
+    <WorkoutStatistics type="HKQuantityTypeIdentifierActiveEnergyBurned" startDate="2026-05-14 18:00:00 +0200" endDate="2026-05-14 18:42:00 +0200" sum="412.5" unit="Cal"/>
+    <WorkoutStatistics type="HKQuantityTypeIdentifierBasalEnergyBurned" startDate="2026-05-14 18:00:00 +0200" endDate="2026-05-14 18:42:00 +0200" sum="70" unit="Cal"/>
+    <WorkoutStatistics type="HKQuantityTypeIdentifierDistanceWalkingRunning" startDate="2026-05-14 18:00:00 +0200" endDate="2026-05-14 18:42:00 +0200" sum="6.5" unit="km"/>
+    <WorkoutStatistics type="HKQuantityTypeIdentifierHeartRate" startDate="2026-05-14 18:00:00 +0200" endDate="2026-05-14 18:42:00 +0200" average="151.6" minimum="98" maximum="178" unit="count/min"/>
+  </Workout>`),
+      prisma,
+    );
+    expect(result.workouts.inserted).toBe(1);
+    expect(result.unknown["element::WorkoutStatistics"]).toBeUndefined();
+    expect(prisma._workouts[0]).toMatchObject({
+      totalEnergyKcal: 412.5,
+      totalDistanceM: 6500,
+      avgHeartRate: 152,
+      minHeartRate: 98,
+      maxHeartRate: 178,
+    });
+  });
+
+  it("keeps a total the <Workout> attributes state over the statistics", async () => {
+    const prisma = makeFakePrisma();
+    await parse(
+      writeExport(`<Workout workoutActivityType="HKWorkoutActivityTypeRunning" duration="42" durationUnit="min" totalDistance="7" totalDistanceUnit="km" startDate="2026-05-14 18:00:00 +0200" endDate="2026-05-14 18:42:00 +0200">
+    <WorkoutStatistics type="HKQuantityTypeIdentifierDistanceWalkingRunning" sum="6.5" unit="km"/>
+    <WorkoutStatistics type="HKQuantityTypeIdentifierActiveEnergyBurned" sum="1000" unit="kJ"/>
+  </Workout>`),
+      prisma,
+    );
+    expect(prisma._workouts[0].totalDistanceM).toBe(7000);
+    expect(prisma._workouts[0].totalEnergyKcal).toBeCloseTo(239.006, 3);
+  });
+
+  it("counts only the workout's own statistics, not a multisport leg's", async () => {
+    const prisma = makeFakePrisma();
+    await parse(
+      writeExport(`<Workout workoutActivityType="HKWorkoutActivityTypeSwimBikeRun" duration="42" durationUnit="min" startDate="2026-05-14 18:00:00 +0200" endDate="2026-05-14 18:42:00 +0200">
+    <WorkoutActivity uuid="leg-1" startDate="2026-05-14 18:00:00 +0200" endDate="2026-05-14 18:20:00 +0200">
+      <WorkoutStatistics type="HKQuantityTypeIdentifierActiveEnergyBurned" sum="200" unit="Cal"/>
+      <WorkoutStatistics type="HKQuantityTypeIdentifierDistanceCycling" sum="10" unit="km"/>
+    </WorkoutActivity>
+    <WorkoutActivity uuid="leg-2" startDate="2026-05-14 18:20:00 +0200" endDate="2026-05-14 18:42:00 +0200">
+      <WorkoutStatistics type="HKQuantityTypeIdentifierActiveEnergyBurned" sum="300" unit="Cal"/>
+      <WorkoutStatistics type="HKQuantityTypeIdentifierDistanceWalkingRunning" sum="5" unit="km"/>
+    </WorkoutActivity>
+    <WorkoutStatistics type="HKQuantityTypeIdentifierActiveEnergyBurned" sum="500" unit="Cal"/>
+    <WorkoutStatistics type="HKQuantityTypeIdentifierDistanceCycling" sum="10" unit="km"/>
+    <WorkoutStatistics type="HKQuantityTypeIdentifierDistanceWalkingRunning" sum="5" unit="km"/>
+  </Workout>`),
+      prisma,
+    );
+    expect(prisma._workouts[0]).toMatchObject({
+      totalEnergyKcal: 500,
+      totalDistanceM: 15000,
+    });
+  });
+
+  it("fills only empty stored totals from a re-import's statistics", async () => {
+    const prisma = makeFakePrisma();
+    await parse(
+      writeExport(
+        `<Workout workoutActivityType="HKWorkoutActivityTypeRunning" duration="42" durationUnit="min" totalDistance="7" totalDistanceUnit="km" startDate="2026-05-14 18:00:00 +0200" endDate="2026-05-14 18:42:00 +0200"/>`,
+      ),
+      prisma,
+    );
+    const second = await parse(
+      writeExport(`<Workout workoutActivityType="HKWorkoutActivityTypeRunning" duration="42" durationUnit="min" startDate="2026-05-14 18:00:00 +0200" endDate="2026-05-14 18:42:00 +0200">
+    <WorkoutStatistics type="HKQuantityTypeIdentifierDistanceWalkingRunning" sum="6.5" unit="km"/>
+    <WorkoutStatistics type="HKQuantityTypeIdentifierActiveEnergyBurned" sum="412.5" unit="Cal"/>
+  </Workout>`),
+      prisma,
+    );
+    expect(second.workouts).toMatchObject({ inserted: 0, updated: 1 });
+    expect(prisma._workouts[0]).toMatchObject({
+      totalDistanceM: 7000,
+      totalEnergyKcal: 412.5,
+    });
+  });
+
+  it("takes a workout stated twice in one export once, without overwriting it", async () => {
+    const prisma = makeFakePrisma();
+    const result = await parse(
+      writeExport(`<Workout workoutActivityType="HKWorkoutActivityTypeRunning" duration="42" durationUnit="min" sourceName="Watch" sourceVersion="11.0" totalDistance="7" totalDistanceUnit="km" startDate="2026-05-14 18:00:00 +0200" endDate="2026-05-14 18:42:00 +0200"/>
+  <Workout workoutActivityType="HKWorkoutActivityTypeRunning" duration="42" durationUnit="min" sourceName="Running app" sourceVersion="3.2" totalDistance="6.8" totalDistanceUnit="km" startDate="2026-05-14 18:00:00 +0200" endDate="2026-05-14 18:42:00 +0200"/>`),
+      prisma,
+    );
+    expect(result.workouts).toMatchObject({
+      read: 2,
+      inserted: 1,
+      updated: 0,
+      duplicate: 1,
+    });
+    expect(prisma._workouts).toHaveLength(1);
+    expect(prisma._workouts[0]).toMatchObject({
+      externalSourceVersion: "11.0",
+      totalDistanceM: 7000,
+      metadata: expect.objectContaining({ sourceName: "Watch" }),
+    });
   });
 });

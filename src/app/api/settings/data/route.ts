@@ -19,11 +19,13 @@ import {
   protectManagedProfilesDuringDataWipe,
 } from "@/lib/managed-profiles/lifecycle";
 import {
-  resolveWipeDelegate,
   USER_RESET,
   wipeDelegateKey,
   WIPE_MODELS,
 } from "@/lib/data-wipe/wipe-plan";
+import { resolveWipeDelegate } from "@/lib/data-wipe/wipe-delegates";
+import { queueRelayUnbindsForAccount } from "@/lib/push-relay/unbind-queue";
+import { withdrawWalletPassesBeforeWipe } from "@/lib/emergency-card/wallet-pass/wipe";
 import { stampSyncReset } from "@/lib/sync/reset";
 import {
   accountDeletionGraceDays,
@@ -31,6 +33,7 @@ import {
 } from "@/lib/account-deletion/grace";
 import { takePreWipeCopy } from "@/lib/account-deletion/pre-wipe-copy";
 import { logCaught } from "@/lib/logging/signal";
+import { ownRecord } from "@/lib/own-key";
 
 export const dynamic = "force-dynamic";
 
@@ -114,6 +117,12 @@ export const DELETE = apiHandler(async (request: NextRequest) => {
     }
   }
 
+  // An Apple Wallet pass goes with the wipe: withdrawn and its devices told
+  // first, bounded, never in the way of the wipe.
+  await withdrawWalletPassesBeforeWipe({
+    OR: [{ userId }, { createdById: userId }],
+  });
+
   let counts: Record<string, number>;
   try {
     counts = await prisma.$transaction(
@@ -127,7 +136,10 @@ export const DELETE = apiHandler(async (request: NextRequest) => {
           userId,
         );
 
-        const perModel: Record<string, number> = {};
+        // The device rows go with the wipe: their relay unbinds are queued
+        // first, as account deletion does (`delete-devices.ts`).
+        await queueRelayUnbindsForAccount(tx, userId);
+        const perModel = ownRecord<number>();
         for (const model of WIPE_MODELS) {
           const { count } = await resolveWipeDelegate(tx, model).deleteMany({
             where: { userId },

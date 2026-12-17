@@ -157,7 +157,7 @@ const PROFILE_IDENTIFIERS = [
  * the guideline itself publishes — or divide an observation, which moves
  * what is OBSERVED rather than what it is measured against.
  *
- * Stale entries fail as loudly as missing ones (T3b): a documented use
+ * Stale entries fail as loudly as missing ones: a documented use
  * that no longer exists means this list has stopped describing the tree.
  */
 const PROFILE_READ_ALLOWLIST: Record<
@@ -282,7 +282,7 @@ const PILLARS: Record<
   BLOOD_PRESSURE: {
     module: "blood-pressure.ts",
     emit: (profile) => {
-      const target = getBpTargets(dobForAge(profile.ageYears));
+      const target = getBpTargets(dobForAge(profile.ageYears), "UTC");
       if (!target) return [];
       return valuesOf([
         computeBloodPressurePillar({

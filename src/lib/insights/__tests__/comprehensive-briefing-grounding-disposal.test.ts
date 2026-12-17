@@ -18,7 +18,6 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 const findUnique = vi.fn();
 const userUpdate = vi.fn();
 const resolveProviderChain = vi.fn();
-const resolveProvider = vi.fn();
 const runRawCompletionWithFallback = vi.fn();
 const extractFeatures = vi.fn();
 
@@ -61,7 +60,6 @@ vi.mock("@/lib/ai/capabilities/gate", () => ({
 }));
 vi.mock("@/lib/ai/provider", () => ({
   resolveProviderChain: (...a: unknown[]) => resolveProviderChain(...a),
-  resolveProvider: (...a: unknown[]) => resolveProvider(...a),
 }));
 vi.mock("@/lib/ai/provider-runner", () => ({
   AllProvidersFailedError: class extends Error {},
@@ -182,7 +180,6 @@ beforeEach(() => {
   resolveProviderChain.mockResolvedValue([
     { providerType: "openai", instance: {} },
   ]);
-  resolveProvider.mockResolvedValue({ type: "none" });
   extractFeatures.mockResolvedValue(FEATURES);
   userUpdate.mockResolvedValue({});
   findUnique.mockResolvedValue(cachedUser());
@@ -204,8 +201,10 @@ describe("briefing grounding — disposal", () => {
     // The fabricated text never persists...
     expect(JSON.stringify(persistedBriefing())).not.toContain("47.9");
     // ...and the reader keeps yesterday's grounded briefing rather than a hole.
+    // Stored as the card reads it: the missing findings list reads empty.
     expect(persistedBriefing()).toEqual({
       paragraph: "Yesterday's grounded briefing.",
+      keyFindings: [],
     });
   });
 
@@ -228,8 +227,10 @@ describe("briefing grounding — disposal", () => {
     // No corrective retry: the compliance rate is grounded, so the gate is
     // satisfied on the first pass and the briefing survives intact.
     expect(runRawCompletionWithFallback).toHaveBeenCalledTimes(1);
+    // Stored as the card reads it: the missing findings list reads empty.
     expect(persistedBriefing()).toEqual({
       paragraph: "Adherence sits at 86 % over the last 30 days.",
+      keyFindings: [],
     });
   });
 });

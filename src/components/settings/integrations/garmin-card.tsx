@@ -20,7 +20,6 @@ import {
   Loader2,
   Plug,
   RefreshCw,
-  Save,
   Unlink,
   Watch,
 } from "lucide-react";
@@ -32,7 +31,9 @@ import { Label } from "@/components/ui/label";
 import { NativeSelect } from "@/components/ui/native-select";
 import { PasswordInput } from "@/components/ui/password-input";
 import { TagChip } from "@/components/ui/tag-chip";
+import { toastWrittenOutcome } from "@/components/outcome/outcome-toast";
 import { apiFetchRaw, apiPost } from "@/lib/api/api-fetch";
+import { showErrorToast } from "@/lib/errors/error-toast";
 import type { GarminBackfillStep } from "@/lib/garmin/backfill-progress";
 import {
   GARMIN_KEY_VALIDITY_DAYS,
@@ -57,6 +58,7 @@ import {
 import { MetricFreshnessList } from "./metric-freshness-list";
 import {
   IntegrationCardDescription,
+  IntegrationSetupGuideLink,
   integrationDocsHref,
 } from "./setup-guide-link";
 import { failureStreakFor, type IntegrationStatusViewModel } from "./shared";
@@ -172,7 +174,22 @@ export function GarminCard({
       queryClient.invalidateQueries({
         queryKey: queryKeys.integrationsStatus(),
       });
+      toastWrittenOutcome(
+        "success",
+        t("settings.integrationDisconnected", {
+          provider: t("settings.garmin"),
+        }),
+      );
     },
+    // The confirmation has closed by now; a refused disconnect would leave
+    // the card connected without a word.
+    onError: (failure) =>
+      showErrorToast(
+        t("settings.integrationDisconnectFailed", {
+          provider: t("settings.garmin"),
+        }),
+        { cause: failure },
+      ),
   });
 
   // An expired or revoked key is resolved by pasting a new one: the button
@@ -197,15 +214,17 @@ export function GarminCard({
         icon={Watch}
         titleAccessory={<TagChip>{t("settings.garminTag")}</TagChip>}
         description={
-          <IntegrationCardDescription
-            i18nPrefix="settings.garmin"
-            provider="garmin"
-          />
+          <IntegrationCardDescription i18nPrefix="settings.garmin" />
         }
         loading={viewModel === undefined}
         connected={false}
         health={null}
-        setup={form}
+        setup={
+          <>
+            <IntegrationSetupGuideLink provider="garmin" />
+            {form}
+          </>
+        }
       />
     );
   }
@@ -451,7 +470,6 @@ function GarminForm({
       data-testid="garmin-form"
     >
       <p className="text-muted-foreground text-xs">
-        {t("settings.garminKeyHowTo")}{" "}
         <a
           href={GARMIN_KEY_SETTINGS_URL}
           target="_blank"
@@ -503,9 +521,6 @@ function GarminForm({
           value={validity}
           onChange={setValidity}
         />
-        <p className="text-muted-foreground text-xs">
-          {t("settings.garminKeyValidityHelp")}
-        </p>
       </div>
       <FormMessage msg={msg} />
       <SettingsCardActions>
@@ -513,7 +528,6 @@ function GarminForm({
           type="submit"
           size="sm"
           variant={connected ? "outline" : "default"}
-          className="min-h-11 w-full sm:min-h-9 sm:w-auto"
           disabled={saving || !apiKey.trim()}
           data-slot={connected ? undefined : "integration-primary-action"}
           data-action={connected ? undefined : "connect"}
@@ -521,9 +535,7 @@ function GarminForm({
         >
           {saving ? (
             <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" />
-          ) : connected ? (
-            <Save className="size-3.5" aria-hidden="true" />
-          ) : (
+          ) : connected ? null : (
             <Link2 className="size-3.5" aria-hidden="true" />
           )}
           {connected ? t("settings.garminUpdate") : t("settings.garminConnect")}
@@ -601,9 +613,6 @@ function GarminValidityForm() {
           value={createdOn}
           onChange={(e) => setCreatedOn(e.target.value)}
         />
-        <p className="text-muted-foreground text-xs">
-          {t("settings.garminKeyCreatedOnHelp")}
-        </p>
       </div>
       <FormMessage msg={msg} />
       <SettingsCardActions>
@@ -611,15 +620,12 @@ function GarminValidityForm() {
           type="submit"
           size="sm"
           variant="outline"
-          className="min-h-11 w-full sm:min-h-9 sm:w-auto"
           disabled={saving}
           data-testid="garmin-validity-save"
         >
           {saving ? (
             <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" />
-          ) : (
-            <Save className="size-3.5" aria-hidden="true" />
-          )}
+          ) : null}
           {t("settings.garminUpdate")}
         </Button>
       </SettingsCardActions>

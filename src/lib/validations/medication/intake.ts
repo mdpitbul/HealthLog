@@ -16,7 +16,7 @@ export const intakeSchema = z
       .transform((s) => new Date(s))
       .optional()
       .describe(
-        "Slot the dose belongs to. Defaults to `takenAt` (or `now()` when both are absent) so the compliance pairing logic can pin the dose to a schedule slot.",
+        "Slot the dose belongs to. Defaults to `takenAt` (or `now()` when both are absent) so the compliance pairing logic can pin the dose to a schedule slot. A take that names a real slot of the medication counts for it when the slot lies behind the take (however late) or the take sits inside the slot's window, from its early grace on (a 20:00 dose taken at 19:30 counts for 20:00). A slot further ahead does not bind: the take answers the slot its own time falls into, or none. For a dose that is not open yet, send `forceSlotInstant`.",
       ),
     takenAt: boundedTakenAtSchema
       .optional()
@@ -67,6 +67,19 @@ export const intakeSchema = z
         "Late-take override: pin this taken dose onto the named scheduled slot instead of orphaning it to an ad-hoc row. Must be a real scheduled slot of this medication on its day (validated server-side against the dose-window band anchors); an instant that is not a slot returns 422. Absent applies the default window-band attribution.",
       ),
     /**
+     * A take the person records as an extra dose outside the plan: it
+     * answers no slot, by the band or by the nearest-slot rule, and readers
+     * never bind it to one afterwards. The intake form sends it when the
+     * person switches "count it for the dose" off, the medication card when
+     * a take now would not count for the dose it names.
+     */
+    extraDose: z
+      .boolean()
+      .optional()
+      .describe(
+        "Since v1.49.0: true records this take as an extra dose outside the plan. It answers no scheduled slot (neither by its time nor by the nearest-slot rule) and is never bound to one later. Only on a taken write; cannot be combined with `scheduledFor` or `forceSlotInstant` (422). Absent or false keeps the default attribution.",
+      ),
+    /**
      * v1.16.4 — per-intake dose override. Free text mirroring
      * `Medication.dose` (max 50 chars). Persisted only on a taken
      * (non-skipped) write. Absent = the configured medication dose
@@ -87,6 +100,21 @@ export const intakeSchema = z
   // windowed replay token. A key that rotates per client launch never
   // matches its own earlier row, so every re-sync logs the dose again.
   .superRefine(assertStableIdempotencyKey)
+  .superRefine((body, ctx) => {
+    if (
+      body.extraDose === true &&
+      (body.skipped === true ||
+        body.scheduledFor !== undefined ||
+        body.forceSlotInstant !== undefined)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["extraDose"],
+        message:
+          "extraDose names no slot and cannot be combined with scheduledFor, forceSlotInstant or a skip",
+      });
+    }
+  })
   .meta({
     id: "MedicationIntakeRequest",
     description:
@@ -135,7 +163,7 @@ export const listIntakeEventsSchema = z.object({
 });
 
 /**
- * v1.15.19 — `takenAt` plausibility bounds on the edit path (audit P0-4).
+ * v1.15.19 — `takenAt` plausibility bounds on the edit path.
  * A date typo on an intake edit could park `takenAt` a month before its
  * slot with no pushback anywhere. The schema rejects the physically
  * implausible cases: a future instant (small skew allowance for client
@@ -170,11 +198,18 @@ export const updateIntakeEventSchema = z
       .describe(
         "Late-take override on edit: pin the edited dose onto the named scheduled slot instead of re-attributing by window band. Must be a real scheduled slot of this medication on its day (validated server-side); a non-slot instant returns 422. Explicit null unpins: the dose re-attributes by window band on its takenAt (ad-hoc when no band matches). Absent re-runs the default window-band attribution on the edited `takenAt`.",
       ),
+    /** #169 — set or clear the injection site of a recorded dose. */
+    injectionSite: injectionSiteEnum
+      .nullable()
+      .optional()
+      .describe(
+        "Set the injection site of this dose, or `null` to clear it. Absent keeps it. A site is accepted only on a dose that is taken after the edit, of an INJECTION medication with site tracking on, and inside the medication's effective allowed set (its allowed sites minus the account-wide exclusions); anything else answers 422 `medications.intake.injection_site.disallowed`. Clearing is always allowed.",
+      ),
   })
   .meta({
     id: "UpdateMedicationIntakeEventRequest",
     description:
-      "Edit a single intake event. v1.15.18 re-runs window-band slot attribution whenever `takenAt` or `skipped` change, snapping `scheduledFor` to the matched slot (or the take's own time when it falls in no window). `forceSlotInstant` overrides that to pin the take onto a named real slot (explicit null unpins, re-attributing by band); an explicit `scheduledFor` still wins when supplied directly. `takenAt` must not be in the future (5-minute clock-skew allowance) nor more than 5 years in the past; a `takenAt` before the medication's start date returns 422.",
+      "Edit a single intake event. Since v1.48.0 it can also set or clear the dose's `injectionSite`. v1.15.18 re-runs window-band slot attribution whenever `takenAt` or `skipped` change, snapping `scheduledFor` to the matched slot (or the take's own time when it falls in no window). `forceSlotInstant` overrides that to pin the take onto a named real slot (explicit null unpins, re-attributing by band); an explicit `scheduledFor` still wins when supplied directly. `takenAt` must not be in the future (5-minute clock-skew allowance) nor more than 5 years in the past; a `takenAt` before the medication's start date returns 422.",
   });
 
 /**
@@ -249,7 +284,7 @@ export const intakeStatusUpdateSchema = z.object({
     .transform((s) => new Date(s))
     .optional()
     .describe(
-      "How long to defer. Defaults to 30 minutes from now. Deliberately UNBOUNDED — nothing here caps how far out it may sit. Ignored unless the status is `snoozed`.",
+      "How long to defer. Defaults to now plus the user's `notificationPrefs.medication.snoozeMinutes` (30 unless set), the same length the web card and Telegram use; a client that offers the setting's \"Remind me later\" may omit it. Deliberately UNBOUNDED — nothing here caps how far out it may sit. Ignored unless the status is `snoozed`.",
     ),
   injectionSite: injectionSiteEnum
     .optional()

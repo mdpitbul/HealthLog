@@ -28,6 +28,8 @@
  * edge rather than a record.
  */
 
+import { ownValue } from "@/lib/own-key";
+
 /**
  * Which lookup a key failed to resolve against.
  *
@@ -153,6 +155,11 @@
  * unlinked. A portable export omits soft-deleted episodes, which is the
  * ordinary way an occurrence ends up naming one the file does not carry.
  *
+ * `symptomDuplicate` names what a file repeated that the account can hold
+ * once: a built-in symptom code (`symptomDefinitions.code.<CODE>`), whose
+ * later definitions restore as named symptoms without it, or an imported
+ * sample (`symptomEvents.<source>.<externalId>`), whose repeats are left out.
+ *
  * The sixteenth, `cycleCiphertext`, is not a reference at all. It names a
  * sealed cycle value (a day-log note, the sensitive-category envelope, a
  * custom symptom's label) the file carried as ciphertext this host's keys do
@@ -177,6 +184,20 @@
  * note, address and phone; a visit's reason, outcome and body site) and of a
  * vaccination's note (`vaccinations.<id>.noteEncrypted`). The row restores
  * without the field.
+ *
+ * `seizureMedicationReference` names a rescue medication a seizure type or a
+ * rescue dose pointed at that the restore did not put back; the link is nulled
+ * and the dose keeps its name snapshot. `seizureTypeReference` names a type a
+ * seizure pointed at that the file did not carry; the seizure restores
+ * untyped, keeping any classification it carried itself.
+ *
+ * `imagingCiphertext` is the ciphertext rule again for an imaging exam's
+ * four text fields (`imagingExams.<id>.conclusionEncrypted`); the exam
+ * restores without the field. A dropped document link of an exam is named
+ * under `relationLink`.
+ *
+ * `mealCiphertext` is the same rule for a meal's name
+ * (`mealEntries.<id>.nameEncrypted`); the meal restores without a name.
  */
 export type SkippedCatalogue =
   | "cycleSymptom"
@@ -199,10 +220,16 @@ export type SkippedCatalogue =
   | "checkupClosure"
   | "accountSetting"
   | "symptomEpisodeReference"
+  | "symptomDuplicate"
+  | "seizureMedicationReference"
+  | "seizureTypeReference"
+  | "seizureIntakeReference"
   | "cycleCiphertext"
   | "moodLabelCiphertext"
   | "visitCiphertext"
   | "vaccinationCiphertext"
+  | "imagingCiphertext"
+  | "mealCiphertext"
   | "environmentLocationCiphertext";
 
 /** One key this instance does not know, and the links it cost. */
@@ -346,7 +373,7 @@ export function findMissingBackupSections(
     const entry = manifest[manifestKey];
     if (!isRecord(entry)) continue;
     if (entry.included === "omitted") continue;
-    if (raw[payloadKey] === undefined) missing.push(manifestKey);
+    if (ownValue(raw, payloadKey) === undefined) missing.push(manifestKey);
   }
   return missing;
 }

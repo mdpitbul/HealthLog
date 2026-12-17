@@ -20,7 +20,7 @@ import type { DashboardTileContext } from "@/components/dashboard/tiles/tile-con
 import {
   TILE_CAPABLE_WIDGET_IDS,
   type TileCapableWidgetId,
-} from "@/components/dashboard/dashboard-gates";
+} from "@/lib/dashboard/tile-widgets";
 import {
   TILE_DESTINATION,
   dashboardTileHref,
@@ -55,6 +55,7 @@ const TILE_TYPES: Record<TileCapableWidgetId, readonly string[]> = {
   totalBodyWater: ["TOTAL_BODY_WATER"],
   boneMass: ["BONE_MASS"],
   waterIntake: ["NUTRIENT_WATER"],
+  energyIntake: ["NUTRIENT_ENERGY"],
 };
 
 /**
@@ -68,6 +69,11 @@ const NON_MEASUREMENT_DESTINATION: Partial<
     slug: "nutrients",
     reason:
       "fluid intake is a NutrientIntakeDay total, charted on the nutrients page",
+  },
+  energyIntake: {
+    slug: "nutrients",
+    reason:
+      "energy intake is a NutrientIntakeDay total, charted on the nutrients page",
   },
 };
 
@@ -210,10 +216,8 @@ describe("dashboard tile destinations", () => {
 
   it("resolves the rendered tile ids to their hrefs", () => {
     expect(dashboardTileHref("bodyFat", undefined)).toBe("/insights/body-fat");
-    expect(dashboardTileHref("bp-sys", undefined)).toBe(
-      "/insights/blood-pressure",
-    );
-    expect(dashboardTileHref("bp-dia", null)).toBe("/insights/blood-pressure");
+    expect(dashboardTileHref("bp", undefined)).toBe("/insights/blood-pressure");
+    expect(dashboardTileHref("bp", null)).toBe("/insights/blood-pressure");
     expect(dashboardTileHref("glucose-FASTING", {})).toBe(
       "/insights/blood-glucose",
     );

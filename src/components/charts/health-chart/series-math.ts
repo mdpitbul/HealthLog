@@ -4,12 +4,14 @@
  * land. No React and no Recharts, so each piece has direct unit coverage.
  */
 import { chartPointDayKey } from "@/components/day/chart-day";
-import { isWholeNumberType } from "@/components/day/use-day-value-format";
+import { isWholeNumberType } from "@/lib/measurements/vital-precision";
 import { translateOrNull } from "@/lib/i18n/translate-code";
 
 import { computeTickGrid, type TickLayout } from "@/lib/charts/x-axis-density";
 
 import type { ChartDataPoint } from "./types";
+import { dateOnlyAtNoonUtc } from "@/lib/tz/date-only";
+import { median } from "@/lib/stats/central";
 
 const BASE_TYPE_LABEL_KEYS: Record<string, string> = {
   WEIGHT: "charts.weight",
@@ -88,9 +90,17 @@ export function toDayKey(
   return `${year}-${month}-${day}`;
 }
 
+/** A day key's position on a chart's time axis: noon UTC of that date. */
+/**
+ * The key a daily point carries its raw reading count under, per type. The
+ * week and month points sum it into the count the data table prints.
+ */
+export function readingsKey(type: string): string {
+  return `${type}__readings`;
+}
+
 export function dayKeyToTimestamp(dayKey: string): number {
-  const [year, month, day] = dayKey.split("-").map(Number);
-  return Date.UTC(year, month - 1, day, 12, 0, 0);
+  return dateOnlyAtNoonUtc(dayKey).getTime();
 }
 
 export function movingAverageByPoints(
@@ -123,13 +133,7 @@ export function computePersonalBaseline(
   windowPoints = 90,
 ): number | null {
   if (data.length < 5) return null;
-  const recent = data.slice(-windowPoints);
-  const sorted = recent.map((d) => d.value).sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  if (sorted.length % 2 === 0) {
-    return (sorted[mid - 1] + sorted[mid]) / 2;
-  }
-  return sorted[mid];
+  return median(data.slice(-windowPoints).map((d) => d.value));
 }
 
 /**
@@ -223,6 +227,34 @@ export function resolveAnnotationPositions(
     });
   }
   return out;
+}
+
+/**
+ * The value axis's props, beside `pointIndexXAxis` for the other one. The
+ * unit stays on the tag, where the axis-unit check reads it.
+ */
+export function valueYAxis({
+  yAxisWidth,
+  yDomain,
+  yTicks,
+  format,
+}: {
+  yAxisWidth: number;
+  yDomain: [number, number] | undefined;
+  yTicks: number[] | undefined;
+  format: (value: number) => string;
+}) {
+  return {
+    tick: { fontSize: 11, fill: "var(--muted-foreground)" },
+    tickLine: false,
+    axisLine: false,
+    width: yAxisWidth,
+    tickMargin: 10,
+    domain: yDomain,
+    ticks: yTicks,
+    tickFormatter: (value: unknown) =>
+      typeof value === "number" ? format(value) : String(value),
+  };
 }
 
 /**

@@ -1,6 +1,7 @@
 /**
- * Health Connect records onto HealthLog rows: units, identities, sport
- * types, device classes and the per-category app ranking.
+ * Health Connect records onto HealthLog rows: units, identities, device
+ * classes and the per-category app ranking. Exercise types have their own
+ * module (`exercise-types.ts`).
  *
  * Units as Health Connect stores them (the `*RecordInternal` classes in the
  * AOSP HealthFitness module): mass in grams, energy in small calories (the
@@ -18,6 +19,7 @@
  * meet an Apple Health row of the same name.
  */
 import type {
+  FlowLevel,
   GlucoseContext,
   MeasurementType,
 } from "@/generated/prisma/client";
@@ -27,7 +29,9 @@ import { hourlyStatsExternalId } from "@/lib/measurements/dense-intraday-retenti
 import { getUnitForType } from "@/lib/validations/measurement";
 import { dateOnlyKey } from "@/lib/tz/date-only";
 import { isStableExternalId } from "@/lib/validations/external-id";
-import type { NutrientCode } from "@/lib/nutrients/catalog";
+import { NUTRIENT_CATALOG, type NutrientCode } from "@/lib/nutrients/catalog";
+import { ownRecord, ownValue } from "@/lib/own-key";
+import { importValue } from "@/lib/integrations/import-value";
 
 /** Health Connect `HealthDataCategory` values the importer ranks apps by. */
 export const HC_CATEGORY = {
@@ -38,6 +42,9 @@ export const HC_CATEGORY = {
   SLEEP: 5,
   VITALS: 6,
 } as const;
+
+/** Heart-rate samples newer than this stay per-sample; older ones fold. */
+export const HC_RAW_PULSE_WINDOW_MS = 90 * 86_400_000;
 
 export type HcCategory = (typeof HC_CATEGORY)[keyof typeof HC_CATEGORY];
 
@@ -61,6 +68,7 @@ const STATS_IDENTIFIER: Partial<Record<MeasurementType, string>> = {
   ACTIVITY_STEPS: "HKQuantityTypeIdentifierStepCount",
   ACTIVE_ENERGY_BURNED: "HKQuantityTypeIdentifierActiveEnergyBurned",
   WALKING_RUNNING_DISTANCE: "HKQuantityTypeIdentifierDistanceWalkingRunning",
+  FLIGHTS_CLIMBED: "HKQuantityTypeIdentifierFlightsClimbed",
   PULSE: "HKQuantityTypeIdentifierHeartRate",
 };
 
@@ -104,7 +112,9 @@ export interface InstantSpec {
     | "respiratory_rate_record_table"
     | "blood_glucose_record_table"
     | "body_temperature_record_table"
-    | "vo2_max_record_table";
+    | "vo2_max_record_table"
+    | "body_water_mass_record_table"
+    | "bone_mass_record_table";
   category: HcCategory;
   /** Columns read besides the common ones. */
   columns: readonly string[];
@@ -128,7 +138,7 @@ function single(
   return {
     columns: [column],
     map(row) {
-      const v = num(row[column]);
+      const v = num(ownValue(row, column));
       return v === null ? [] : [{ type, value: v * factor }];
     },
   };
@@ -233,6 +243,17 @@ export const INSTANT_SPECS: readonly InstantSpec[] = [
     category: HC_CATEGORY.ACTIVITY,
     ...single("VO2_MAX", "vo2_milliliters_per_minute_kilogram"),
   },
+  {
+    // Grams of water to the kilograms Withings' hydration measure uses.
+    table: "body_water_mass_record_table",
+    category: HC_CATEGORY.BODY_MEASUREMENTS,
+    ...single("TOTAL_BODY_WATER", "body_water_mass", 1 / 1000),
+  },
+  {
+    table: "bone_mass_record_table",
+    category: HC_CATEGORY.BODY_MEASUREMENTS,
+    ...single("BONE_MASS", "mass", 1 / 1000),
+  },
 ];
 
 /** Optional columns an instant spec reads when the table has them. */
@@ -285,9 +306,9 @@ export const DAILY_SUM_SPECS: readonly DailySumSpec[] = [
 ];
 
 /**
- * Nutrition columns (grams) onto the nutrient catalog. Energy and the
- * macronutrients are left out: the catalog is supplements and water, never a
- * food diary.
+ * Nutrition columns (grams) onto the nutrient catalog: the vitamins, the
+ * minerals and caffeine. {@link MEAL_NUTRITION_COLUMNS} adds energy, the
+ * macronutrients, sodium and potassium; a meal reads that full set.
  */
 export const NUTRITION_COLUMNS: Readonly<
   Partial<Record<NutrientCode, { column: string; factor: number }>>
@@ -326,8 +347,131 @@ export const NUTRITION_COLUMNS: Readonly<
   );
 })();
 
+/**
+ * A `NutritionRecord`'s columns onto a meal's nutrients (#1116): everything
+ * {@link NUTRITION_COLUMNS} reads, plus energy (small calories to kcal), the
+ * macronutrients, sodium and potassium. The day totals of nutrition are
+ * derived from the meals (`@/lib/nutrition/meals/day-totals`).
+ */
+export const MEAL_NUTRITION_COLUMNS: Readonly<
+  Partial<Record<NutrientCode, { column: string; factor: number }>>
+> = {
+  ...NUTRITION_COLUMNS,
+  energy: { column: "energy", factor: 1 / 1000 },
+  protein: { column: "protein", factor: 1 },
+  carbohydrates: { column: "total_carbohydrate", factor: 1 },
+  fat: { column: "total_fat", factor: 1 },
+  saturated_fat: { column: "saturated_fat", factor: 1 },
+  monounsaturated_fat: { column: "monounsaturated_fat", factor: 1 },
+  polyunsaturated_fat: { column: "polyunsaturated_fat", factor: 1 },
+  sugar: { column: "sugar", factor: 1 },
+  fiber: { column: "dietary_fiber", factor: 1 },
+  cholesterol: { column: "cholesterol", factor: 1000 },
+  sodium: { column: "sodium", factor: 1000 },
+  potassium: { column: "potassium", factor: 1000 },
+};
+
+/** Health Connect `MealType.MEAL_TYPE_*` onto the meal types. */
+export function hcMealType(
+  value: number | null,
+): "breakfast" | "lunch" | "dinner" | "snack" | "unknown" {
+  switch (value) {
+    case 1:
+      return "breakfast";
+    case 2:
+      return "lunch";
+    case 3:
+      return "dinner";
+    case 4:
+      return "snack";
+    default:
+      return "unknown";
+  }
+}
+
+/**
+ * The nutrients of one `NutritionRecord` row (export column names and units)
+ * in the catalog's canonical units, with the unit echoed for the meal write.
+ * Absent, null and zero columns are left out.
+ */
+export function hcMealNutrients(
+  read: (column: string) => number | null,
+): Record<string, { amount: number; unit: string }> {
+  const out = ownRecord<{ amount: number; unit: string }>();
+  for (const [code, def] of Object.entries(MEAL_NUTRITION_COLUMNS)) {
+    if (!def) continue;
+    const raw = read(def.column);
+    if (raw === null || !Number.isFinite(raw) || raw <= 0) continue;
+    out[code] = {
+      amount: importValue(raw * def.factor, 3),
+      unit: NUTRIENT_CATALOG[code as NutrientCode].unit,
+    };
+  }
+  return out;
+}
+
 /** Litres of `hydration_record_table.volume` to the catalog's millilitres. */
 export const HYDRATION_ML_PER_LITRE = 1000;
+
+/** A day's hydration in litres onto the `water` nutrient's millilitres. */
+export function hcHydrationMl(litres: number): number {
+  return litres * HYDRATION_ML_PER_LITRE;
+}
+
+/** A period longer than this many days is clipped, not trusted. */
+export const HC_MAX_PERIOD_DAYS = 15;
+
+const FLOW_ORDER: Readonly<Record<FlowLevel, number>> = {
+  NONE: 0,
+  SPOTTING: 1,
+  LIGHT: 2,
+  MEDIUM: 3,
+  HEAVY: 4,
+};
+
+/**
+ * `MenstruationFlowRecord.flow` onto a flow level: 1 light, 2 medium, 3
+ * heavy; 0 is "flow of unknown amount", which is at least light, the way the
+ * Apple Health mapping reads it.
+ */
+export function hcFlowLevel(flow: number | null): FlowLevel {
+  return flow === 3 ? "HEAVY" : flow === 2 ? "MEDIUM" : "LIGHT";
+}
+
+/** Whether `a` is a heavier flow than `b` (a missing `b` is lighter). */
+export function isHeavierFlow(a: FlowLevel, b: FlowLevel | null): boolean {
+  return b === null || FLOW_ORDER[a] > FLOW_ORDER[b];
+}
+
+/**
+ * The local days (epoch days) a `MenstruationPeriodRecord` covers: from its
+ * first local day to the local day of its last instant, clipped to
+ * {@link HC_MAX_PERIOD_DAYS}. A period day without a flow record of its own
+ * counts as light bleeding.
+ */
+export function hcPeriodEpochDays(
+  firstEpochDay: number,
+  endMs: number,
+  endZoneOffsetSeconds: number,
+): number[] {
+  const last = Math.floor(
+    (endMs + endZoneOffsetSeconds * 1000 - 1) / 86_400_000,
+  );
+  const days: number[] = [];
+  for (
+    let d = firstEpochDay;
+    d <= Math.min(last, firstEpochDay + HC_MAX_PERIOD_DAYS - 1);
+    d++
+  ) {
+    days.push(d);
+  }
+  return days;
+}
+
+/** The local epoch day of an instant at its zone offset. */
+export function hcLocalEpochDay(ms: number, zoneOffsetSeconds: number): number {
+  return Math.floor((ms + zoneOffsetSeconds * 1000) / 86_400_000);
+}
 
 /** The database unit of `type`. */
 export function hcUnit(type: MeasurementType): string {
@@ -357,52 +501,6 @@ export function deviceClassFromHc(deviceType: number | null): string | null {
     default:
       return "other";
   }
-}
-
-/**
- * `ExerciseSessionType` onto the canonical sport set. Types with no
- * counterpart land on `other`; the raw number is kept on the workout's
- * metadata (`healthConnectExerciseType`) so the mapping stays reversible.
- */
-const EXERCISE_TYPE_MAP: Readonly<Record<number, string>> = {
-  1: "badminton",
-  3: "basketball",
-  4: "cycling",
-  5: "cycling",
-  6: "crossTraining",
-  8: "strength",
-  10: "dance",
-  11: "mixedCardio",
-  16: "golf",
-  17: "mindAndBody",
-  20: "hiit",
-  21: "hiking",
-  27: "mindAndBody",
-  31: "rowing",
-  33: "running",
-  34: "running",
-  41: "soccer",
-  44: "stairClimber",
-  45: "strength",
-  46: "mindAndBody",
-  48: "swimming",
-  49: "swimming",
-  51: "tennis",
-  53: "walking",
-  55: "strength",
-  57: "yoga",
-  58: "other",
-  59: "stairClimber",
-  60: "elliptical",
-  61: "rowing",
-};
-
-/** Resolve a Health Connect exercise type to a canonical sport label. */
-export function mapHealthConnectSportType(exerciseType: unknown): string {
-  if (typeof exerciseType !== "number" || !Number.isInteger(exerciseType)) {
-    return "other";
-  }
-  return EXERCISE_TYPE_MAP[exerciseType] ?? "other";
 }
 
 /**

@@ -24,6 +24,7 @@ process.env.ENCRYPTION_KEY ??=
 
 import { cookieJar, headerJar } from "./mock-next-headers";
 import { getPrismaClient, truncateAllTables } from "./setup";
+import { expectSanitisedIssue } from "./zod-issue-shape";
 import { DEFAULT_DASHBOARD_LAYOUT } from "@/lib/dashboard-layout";
 
 vi.mock("next/headers", async () => {
@@ -268,6 +269,98 @@ describe("PUT /api/dashboard/widgets — Save persists full layouts", () => {
     expect(getBody.data.chartOverlayPrefs?.bp?.rangePoints).toBe(90);
   });
 
+  it("keeps a stored pin when a client that predates the field saves its layout", async () => {
+    const { userId } = await seedUser();
+    const { PUT, GET } = await import("@/app/api/dashboard/widgets/route");
+
+    await getPrismaClient().user.update({
+      where: { id: userId },
+      data: {
+        dashboardWidgetsJson: {
+          ...DEFAULT_DASHBOARD_LAYOUT,
+          widgets: DEFAULT_DASHBOARD_LAYOUT.widgets.map((w) =>
+            w.id === "sleep" ? { ...w, pinned: true } : w,
+          ),
+        } as never,
+      },
+    });
+
+    // The default widgets, none of them carrying `pinned`.
+    const putRes = await (PUT as (req: Request) => Promise<Response>)(
+      new Request("http://localhost/api/dashboard/widgets", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(buildClientPayload({})),
+      }),
+    );
+    expect(putRes.status).toBe(200);
+
+    const getRes = await (GET as (req: Request) => Promise<Response>)(
+      new Request("http://localhost/api/dashboard/widgets"),
+    );
+    const getBody = (await getRes.json()) as {
+      data: { widgets: Array<{ id: string; pinned?: boolean }> };
+    };
+    expect(
+      getBody.data.widgets.filter((w) => w.pinned).map((w) => w.id),
+    ).toEqual(["sleep"]);
+  });
+
+  it("preserves the night timeline's stored lines when the full-layout payload omits them (#1419)", async () => {
+    const { userId } = await seedUser();
+    const { PUT, GET } = await import("@/app/api/dashboard/widgets/route");
+
+    await getPrismaClient().user.update({
+      where: { id: userId },
+      data: {
+        dashboardWidgetsJson: {
+          ...DEFAULT_DASHBOARD_LAYOUT,
+          chartOverlayPrefs: {
+            sleepNight: {
+              showTrendIndicator: false,
+              showTrendArrow: false,
+              showTargetRange: false,
+              comparisonBaseline: "none",
+              overlayLines: ["pulse", "spo2"],
+            },
+          },
+        } as never,
+      },
+    });
+
+    const putRes = await (PUT as (req: Request) => Promise<Response>)(
+      new Request("http://localhost/api/dashboard/widgets", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(
+          buildClientPayload({
+            chartOverlayPrefs: {
+              sleepNight: {
+                showTrendIndicator: false,
+                showTrendArrow: false,
+                showTargetRange: false,
+              },
+            },
+          }),
+        ),
+      }),
+    );
+    expect(putRes.status).toBe(200);
+
+    const getRes = await (GET as (req: Request) => Promise<Response>)(
+      new Request("http://localhost/api/dashboard/widgets"),
+    );
+    const getBody = (await getRes.json()) as {
+      data: {
+        chartOverlayPrefs?: Record<string, { overlayLines?: string[] }>;
+      };
+    };
+    expect(getBody.data.chartOverlayPrefs?.sleepNight?.overlayLines).toEqual([
+      "pulse",
+      "spo2",
+    ]);
+  });
+
   it("honors an explicit valid per-chart rangePoints override", async () => {
     const { userId } = await seedUser();
     const { PUT, GET } = await import("@/app/api/dashboard/widgets/route");
@@ -454,10 +547,17 @@ describe("PUT /api/dashboard/widgets — Save persists full layouts", () => {
       const body = (await res.json()) as {
         details: { issues: Array<Record<string, unknown>> };
       };
-      for (const issue of body.details.issues) {
-        expect(issue).not.toHaveProperty("params");
-        expect(Object.keys(issue).sort()).toEqual(["code", "message", "path"]);
-      }
+      for (const issue of body.details.issues) expectSanitisedIssue(issue);
+      // The empty list is named by the schema's bound, not by what was sent.
+      expect(body.details.issues).toEqual([
+        expect.objectContaining({
+          path: "widgets",
+          code: "too_small",
+          minimum: 1,
+          inclusive: true,
+          origin: "array",
+        }),
+      ]);
     });
   });
 

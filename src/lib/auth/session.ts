@@ -4,10 +4,9 @@ import { cookies } from "next/headers";
 import { hashToken } from "@/lib/auth/hmac";
 import { SESSION_USER_SELECT, type SessionUser } from "@/lib/auth/session-user";
 import { getEvent } from "@/lib/logging/context";
-import { shouldEmitSecureCookie } from "@/lib/auth/secure-cookie";
 import { isInputRefusal, isP2025 } from "@/lib/prisma-errors";
 import { SessionStoreUnavailableError } from "@/lib/api-errors";
-import { credentialRevocations } from "@/lib/auth/credential-revocations";
+import { afterRefreshRevocation } from "@/lib/devices/signed-out-push";
 import { locales, type Locale } from "@/lib/i18n/config";
 import { LOCALE_COOKIE, setLocaleCookie } from "@/lib/i18n/locale-cookie";
 import {
@@ -16,8 +15,17 @@ import {
   readSessionCookie,
   sessionCookieName,
 } from "@/lib/auth/session-cookie";
-
-const SESSION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+import * as lifetime from "@/lib/auth/session-lifetime";
+import {
+  ONBOARDING_COOKIE,
+  setOnboardingPendingCookie,
+} from "@/lib/auth/onboarding-cookie";
+export { setOnboardingPendingCookie };
+import {
+  enforceMfaEnrollment,
+  mfaDueAtForSignIn,
+} from "@/lib/auth/mfa-confinement";
+import * as transport from "@/lib/auth/token-transport";
 
 /**
  * Marks a cookie value as a v1.30.32 session secret. Doubles as the branch
@@ -134,18 +142,23 @@ async function findSessionByCookie(cookieValue: string) {
 }
 
 /**
- * A session row that may answer for its user: it exists, has not expired, and
- * its account is not pending deletion. Deleting an account revokes every
- * session in the same transaction; this refuses one minted in the moment
- * between a sign-in's own check and that commit, so the lock holds without
- * relying on the order of two transactions.
+ * A session row that may answer for its user: it exists, has not expired nor
+ * outlived the absolute lifetime read from its sign-in (a row stored before
+ * the limit ends on time too), and its account is not pending deletion. An
+ * account deletion revokes every session in its transaction; this refuses one
+ * minted between a sign-in's own check and that commit.
  */
-function isUsableSession(session: {
-  expiresAt: Date;
-  user: { deletionRequestedAt: Date | null };
-}): boolean {
+function isUsableSession(
+  session: {
+    createdAt: Date;
+    expiresAt: Date;
+    user: { deletionRequestedAt: Date | null };
+  },
+  now = new Date(),
+): boolean {
   return (
-    session.expiresAt >= new Date() && session.user.deletionRequestedAt == null
+    lifetime.isWebSessionLive(session, now) &&
+    session.user.deletionRequestedAt == null
   );
 }
 
@@ -221,42 +234,6 @@ export async function validateSessionWithCreatedAt(
 const LAST_ACTIVE_THROTTLE_MS = 5 * 60 * 1000; // 5 minutes
 
 /**
- * v1.4.22 — flag cookie mirroring the user's `onboardingCompletedAt`
- * status. Set to `"pending"` while the field is null and cleared once
- * onboarding completes. The proxy reads this cookie to short-circuit
- * the post-hydration redirect that previously caused a dashboard flash
- * before the client-side `<AuthShell>` effect could fire.
- *
- * NOT httpOnly: the cookie is a UX hint, not a security signal — the
- * real gate stays the server-side onboarding-complete check in
- * `/api/onboarding/complete`. A user editing the cookie locally just
- * skips the dashboard flash; they still can't bypass any data check.
- */
-const ONBOARDING_COOKIE = "hl_onboarding";
-
-export async function setOnboardingPendingCookie(
-  pending: boolean,
-): Promise<void> {
-  const cookieStore = await cookies();
-  if (pending) {
-    cookieStore.set(ONBOARDING_COOKIE, "pending", {
-      httpOnly: false,
-      secure: shouldEmitSecureCookie(),
-      // v1.4.22 — Strict (not Lax) because
-      // no cross-site redirect flow ever depends on this cookie. The
-      // sibling session cookie stays Lax because the
-      // Withings OAuth callback arrives via top-level cross-site
-      // redirect; the onboarding hint has no equivalent flow.
-      sameSite: "strict",
-      maxAge: SESSION_MAX_AGE_MS / 1000,
-      path: "/",
-    });
-  } else {
-    cookieStore.delete(ONBOARDING_COOKIE);
-  }
-}
-
-/**
  * v1.4.22 — `onboardingPending` is required
  * (not optional) so issuing a session without anchoring the
  * onboarding cookie is type-impossible. Every auth surface (login,
@@ -275,15 +252,23 @@ export async function createSession(
   // `requireFreshMfa` reads it for step-up freshness; a null value means
   // "single-factor session" and never satisfies step-up.
   mfaVerifiedAt?: Date | null,
-): Promise<string> {
+): Promise<string | null> {
+  // Browsers only. A token client keeps any cookie it is sent and replays it
+  // past its own sign-out, so on the token transport nothing is written,
+  // whichever route asked: the floor beneath the routes' own branch.
+  if (await transport.requestUsesTokenTransport()) return null;
   // The secret is the cookie; the row id stays an internal identifier and is
   // never handed to the client.
   const secret = mintSessionSecret();
+  const signedInAt = new Date();
+  const expiresAt = lifetime.webSessionExpiry(signedInAt, signedInAt);
   const session = await prisma.session.create({
     data: {
       userId,
       tokenHash: hashToken(secret),
-      expiresAt: new Date(Date.now() + SESSION_MAX_AGE_MS),
+      createdAt: signedInAt,
+      expiresAt,
+      mfaEnrollmentDueAt: await mfaDueAtForSignIn(userId),
       ipAddress: ipAddress ?? null,
       userAgent: userAgent ?? null,
       mfaVerifiedAt: mfaVerifiedAt ?? null,
@@ -291,7 +276,11 @@ export async function createSession(
   });
 
   const cookieStore = await cookies();
-  issueSessionCookie(cookieStore, secret, SESSION_MAX_AGE_MS / 1000);
+  issueSessionCookie(
+    cookieStore,
+    secret,
+    lifetime.secondsUntil(expiresAt, signedInAt.getTime()),
+  );
 
   // Anchor the onboarding cookie alongside the session cookie so a
   // future auth surface added without remembering the helper can never
@@ -307,17 +296,24 @@ export async function getSession(): Promise<{
     expiresAt: Date;
     actingAsUserId: string | null;
     recordEpoch: number;
+    mfaEnrollmentDueAt?: Date | null;
   };
   user: SessionUser;
 } | null> {
+  // The Bearer decides: beside one the cookie is not read, slid or re-issued
+  // (it may be another account's). Only `cookie-identity-conflict.ts` looks.
+  if (await transport.requestCarriesBearer()) return null;
   const cookieStore = await cookies();
   const carried = readSessionCookie(cookieStore);
   if (!carried) return null;
   const cookieValue = carried.value;
 
   const session = await findSessionByCookie(cookieValue);
+  // One clock read for the whole use: the liveness check, the slid expiry and
+  // the cookie lifetime all measure from the same instant.
+  const now = new Date();
 
-  if (!session || !isUsableSession(session)) {
+  if (!session || !isUsableSession(session, now)) {
     if (session) {
       await prisma.session
         .deleteMany({ where: { id: session.id } })
@@ -327,33 +323,35 @@ export async function getSession(): Promise<{
     cookieStore.delete(ONBOARDING_COOKIE);
     return null;
   }
+  // Past its second-factor due date: the enrolment surface only.
+  await enforceMfaEnrollment(session);
 
-  // Sliding expiry: refresh if more than 1 day old.
-  //
-  // Withheld from legacy (`tokenHash === null`) rows on purpose. Extending
-  // those would let a cuid-as-credential session renew itself indefinitely for
-  // an active user, and the whole point of the passive transition is that the
-  // id-resolvable path drains on its own. Capping them at the expiry they
-  // already carry bounds it to at most 30 days past the deploy; the user then
-  // logs in once and lands on a secret. Re-emitting the cookie is likewise
-  // pointless for a legacy row — its value cannot be improved in place.
-  const oneDayMs = 24 * 60 * 60 * 1000;
-  if (
-    session.tokenHash !== null &&
-    session.expiresAt.getTime() - Date.now() < SESSION_MAX_AGE_MS - oneDayMs
-  ) {
-    const newExpiry = new Date(Date.now() + SESSION_MAX_AGE_MS);
+  // Sliding expiry, never past the absolute end (`slidWebSessionExpiry`).
+  // Withheld from legacy (`tokenHash === null`) rows on purpose: extending
+  // those would let a cuid-as-credential session renew itself for ever; the
+  // id path drains on its own within one session lifetime of the deploy.
+  const nextExpiry =
+    session.tokenHash === null
+      ? null
+      : lifetime.slidWebSessionExpiry(
+          session.createdAt,
+          session.expiresAt,
+          now,
+        );
+  if (nextExpiry) {
     await prisma.session.update({
       where: { id: session.id },
-      data: { expiresAt: newExpiry },
+      data: { expiresAt: nextExpiry },
     });
-    issueSessionCookie(cookieStore, cookieValue, SESSION_MAX_AGE_MS / 1000);
+    const maxAge = lifetime.secondsUntil(nextExpiry, now.getTime());
+    issueSessionCookie(cookieStore, cookieValue, maxAge);
   } else if (carried.name !== sessionCookieName()) {
     // Issued before the `__Host-` name: re-issued under it, so the upgrade
     // signs nobody out. A server-component render cannot write cookies; the
     // next route request does.
     try {
-      issueSessionCookie(cookieStore, cookieValue, SESSION_MAX_AGE_MS / 1000);
+      const maxAge = lifetime.secondsUntil(session.expiresAt, now.getTime());
+      issueSessionCookie(cookieStore, cookieValue, maxAge);
     } catch {
       // Read-only cookie context.
     }
@@ -477,6 +475,7 @@ export async function getSession(): Promise<{
       // Written by a database trigger only (migration 0302); nothing in the
       // application assigns it, and the `BEFORE` timing means nothing can.
       recordEpoch: session.recordEpoch,
+      mfaEnrollmentDueAt: session.mfaEnrollmentDueAt,
     },
     user: session.user,
   };
@@ -543,24 +542,9 @@ export async function destroySession(): Promise<void> {
   cookieStore.delete(ONBOARDING_COOKIE);
 }
 
-/**
- * Revoke every authenticated surface a user owns: web sessions, API
- * tokens (long-lived Bearer credentials issued via `/settings/api-tokens`),
- * and native-client refresh tokens. Called from every credential-rotation
- * path (`/api/auth/password`, `/api/admin/users/[id]/reset-password`,
- * `DELETE /api/settings/account`) so a remediated user wipes a stolen
- * credential across every transport, not just the browser cookie.
- *
- * `ApiToken` flips `revoked=true` (the token-hash lookup at
- * `src/lib/auth/api-token.ts` filters on this column). `RefreshToken`
- * sets `revokedAt` (the rotation lookup at
- * `src/lib/auth/refresh-token.ts` short-circuits on a non-null value).
- * Both run as `updateMany` rather than `deleteMany` so the audit trail
- * survives — the rows linger as evidence of the rotation event.
- */
-export async function destroyAllSessions(userId: string): Promise<void> {
-  await prisma.$transaction(credentialRevocations(prisma, userId));
-}
+// The one function behind every "end this user's sessions" action lives in
+// its own module; re-exported so every caller keeps importing it from here.
+export { destroyAllSessions } from "@/lib/auth/end-all-sessions";
 
 /**
  * How the caller of a "revoke everything else" action authenticated.
@@ -654,7 +638,7 @@ export async function destroyOtherSessions(
       : {};
   const revokedAt = new Date();
 
-  return prisma.$transaction(async (tx) => {
+  const result = await prisma.$transaction(async (tx) => {
     const families = await tx.refreshToken.findMany({
       where: { userId, revokedAt: null, ...keptRefreshWhere },
       select: { accessTokenHash: true },
@@ -742,6 +726,9 @@ export async function destroyOtherSessions(
       pendingInvitesRevoked: invites.count,
     };
   });
+  // The devices signed out here lose their pushes; the caller's keeps them.
+  await afterRefreshRevocation(userId);
+  return result;
 }
 
 /**

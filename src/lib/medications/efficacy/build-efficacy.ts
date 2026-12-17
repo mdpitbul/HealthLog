@@ -18,6 +18,7 @@
  * never recomputes a delta or a mean (parity rule).
  */
 import type { MeasurementType } from "@/generated/prisma/client";
+import { MEASUREMENT_TYPE_LABEL_KEYS } from "@/lib/measurements/type-label-keys";
 import { prisma } from "@/lib/db";
 import { annotate } from "@/lib/logging/context";
 import { probeRollupCoverage } from "@/lib/rollups/measurement-coverage";
@@ -44,6 +45,20 @@ import {
   loadSegmentedEffects,
 } from "@/lib/medications/efficacy/load-segmented-effects";
 import type { EfficacySegmented } from "@/lib/medications/efficacy/segmented-effect";
+import {
+  efficacyResultOf,
+  type EfficacyResult,
+} from "@/lib/medications/efficacy/efficacy-result";
+import {
+  CANONICAL_DISPLAY,
+  displaySegmented,
+  efficacyDisplayFor,
+  efficacyReferenceBand,
+  loadEfficacyAccount,
+  type EfficacyAccount,
+  type EfficacyDisplay,
+} from "@/lib/medications/efficacy/account-units";
+import { withUnit } from "@/lib/format/unit-join";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -103,7 +118,15 @@ export interface EfficacyTargetView {
    * whose readings are too sparse for a daily time series.
    */
   segmented: EfficacySegmented | null;
+  /**
+   * The before/after comparison in one sentence, worded on the server in the
+   * reader's language (`localiseEfficacyLabels`), so the web page and the app
+   * lead with the same line. Absent until the DTO is localised.
+   */
+  result?: EfficacyResult;
 }
+
+export type { EfficacyResult } from "@/lib/medications/efficacy/efficacy-result";
 
 export interface EfficacyMarkers {
   /** The pivot instant (ISO date) — `startsOn`, else the first-reading fallback. */
@@ -144,45 +167,87 @@ export interface MedicationEfficacyDTO {
   };
 }
 
-/** Curated retarget metrics the fallback chooser offers (client localises). */
-const OVERRIDE_METRIC_OPTIONS: { key: MeasurementType; label: string }[] = [
-  { key: "BLOOD_PRESSURE_SYS", label: "Systolic blood pressure" },
-  { key: "BLOOD_PRESSURE_DIA", label: "Diastolic blood pressure" },
-  { key: "BLOOD_GLUCOSE", label: "Blood glucose" },
-  { key: "WEIGHT", label: "Weight" },
-  { key: "PULSE", label: "Pulse" },
-  { key: "BODY_MASS_INDEX", label: "Body-mass index" },
+/**
+ * Curated retarget metrics the fallback chooser offers. Their labels, like a
+ * metric target's, are catalog keys (`efficacyMetricLabelKey`); the route
+ * words them in the reader's language (`localiseEfficacyLabels`).
+ */
+const OVERRIDE_METRIC_OPTIONS: readonly MeasurementType[] = [
+  "BLOOD_PRESSURE_SYS",
+  "BLOOD_PRESSURE_DIA",
+  "BLOOD_GLUCOSE",
+  "WEIGHT",
+  "PULSE",
+  "BODY_MASS_INDEX",
 ];
+
+/**
+ * The catalog key a metric is named under on the effect view. The two blood
+ * pressure sides get their full names; the measurement list's are the short
+ * column heads.
+ */
+const EFFICACY_LABEL_KEY_OVERRIDES: Partial<Record<MeasurementType, string>> = {
+  BLOOD_PRESSURE_SYS: "serverText.metricLabels.systolicBloodPressure",
+  BLOOD_PRESSURE_DIA: "serverText.metricLabels.diastolicBloodPressure",
+};
+
+export function efficacyMetricLabelKey(mt: MeasurementType): string {
+  return EFFICACY_LABEL_KEY_OVERRIDES[mt] ?? MEASUREMENT_TYPE_LABEL_KEYS[mt];
+}
+
+/**
+ * Word the metric labels of an efficacy DTO in the reader's language. A lab
+ * target and a biomarker option are named by the record's own analyte name,
+ * which stays as written.
+ */
+export function localiseEfficacyLabels(
+  dto: MedicationEfficacyDTO,
+  t: (key: string, params?: Record<string, string | number>) => string,
+  locale = "en",
+): MedicationEfficacyDTO {
+  return {
+    ...dto,
+    targets: dto.targets.map((view) => ({
+      ...view,
+      ...(view.kind === "metric" ? { label: t(view.label) } : {}),
+      result: efficacyResultOf(view, dto.minWeeksPerSide, t, locale),
+    })),
+    overrideOptions: {
+      ...dto.overrideOptions,
+      metrics: dto.overrideOptions.metrics.map((m) => ({
+        ...m,
+        label: t(m.label),
+      })),
+    },
+  };
+}
 
 /** Fixed reference bands for the metric targets `resolveRichMetric` omits. */
 const METRIC_META_FALLBACK: Partial<
   Record<
     MeasurementType,
-    { label: string; unit: string; band: { low: number; high: number } | null }
+    { unit: string; band: { low: number; high: number } | null }
   >
 > = {
   BLOOD_PRESSURE_SYS: {
-    label: "Systolic blood pressure",
     unit: "mmHg",
     band: { low: 90, high: 120 },
   },
   BLOOD_PRESSURE_DIA: {
-    label: "Diastolic blood pressure",
     unit: "mmHg",
     band: { low: 60, high: 80 },
   },
 };
 
 function resolveMetricMeta(mt: MeasurementType): {
-  label: string;
   unit: string | null;
   band: { low: number; high: number } | null;
 } {
   const rich = resolveRichMetric(mt);
-  if (rich) return { label: rich.label, unit: rich.unit, band: rich.band };
+  if (rich) return { unit: rich.unit, band: rich.band };
   const fb = METRIC_META_FALLBACK[mt];
   if (fb) return fb;
-  return { label: mt, unit: null, band: null };
+  return { unit: null, band: null };
 }
 
 const dayToInstant = (day: string): number =>
@@ -203,6 +268,7 @@ const round1 = (n: number): number => Math.round(n * 10) / 10;
 export function beforeAfterFromSeries(
   points: { at: number; value: number }[],
   pivotMs: number | null,
+  display: Pick<EfficacyDisplay, "abs" | "delta"> = CANONICAL_DISPLAY,
 ): EfficacyBeforeAfter {
   if (pivotMs === null) return { present: false, reason: "no_start" };
   const beforeFloor = pivotMs - BEFORE_WINDOW_DAYS * DAY_MS;
@@ -220,26 +286,32 @@ export function beforeAfterFromSeries(
   return {
     present: true,
     before: {
-      mean: round1(beforeMean),
+      mean: display.abs(beforeMean),
       count: before.length,
       from: new Date(before[0].at).toISOString(),
       to: new Date(before[before.length - 1].at).toISOString(),
     },
     after: {
-      mean: round1(afterMean),
+      mean: display.abs(afterMean),
       count: after.length,
       from: new Date(after[0].at).toISOString(),
       to: new Date(after[after.length - 1].at).toISOString(),
     },
     delta: {
-      mean: round1(diff),
+      mean: display.delta(diff),
+      // Relative change of the canonical means: a percentage of a stored
+      // value, independent of the unit it is read in.
       pct:
         beforeMean !== 0 ? round1((diff / Math.abs(beforeMean)) * 100) : null,
     },
   };
 }
 
-/** Build the metric-target view (day-mean series + before/after + changepoint). */
+/**
+ * Build the metric-target view (day-mean series + before/after + changepoint),
+ * in the account's display unit. The canonical straddle rides along so a later
+ * re-pivot recomputes the before/after from stored values, not rounded ones.
+ */
 async function buildMetricTarget(
   userId: string,
   mt: MeasurementType,
@@ -248,8 +320,15 @@ async function buildMetricTarget(
   windowDays: number,
   now: Date,
   coverage: Awaited<ReturnType<typeof probeRollupCoverage>>,
-): Promise<EfficacyTargetView> {
+  account: EfficacyAccount,
+): Promise<{
+  view: EfficacyTargetView;
+  straddle: { at: number; value: number }[];
+  display: EfficacyDisplay;
+}> {
   const meta = resolveMetricMeta(mt);
+  const display = efficacyDisplayFor(mt, meta.unit, account.preferences);
+  const band = efficacyReferenceBand(mt, meta.band, account);
   const { points } = await readDayMeanSeries(
     userId,
     mt,
@@ -259,7 +338,7 @@ async function buildMetricTarget(
   );
   const series: EfficacySeriesPoint[] = points.map((p) => ({
     t: p.day,
-    value: round1(p.mean),
+    value: display.abs(p.mean),
   }));
   const straddle = points.map((p) => ({
     at: dayToInstant(p.day),
@@ -295,16 +374,22 @@ async function buildMetricTarget(
   }
 
   return {
-    kind: "metric",
-    key: mt,
-    label: meta.label,
-    unit: meta.unit,
-    primary,
-    referenceBand: meta.band,
-    series,
-    beforeAfter: beforeAfterFromSeries(straddle, pivotMs),
-    levelShift,
-    segmented: null,
+    view: {
+      kind: "metric",
+      key: mt,
+      label: efficacyMetricLabelKey(mt),
+      unit: display.unit,
+      primary,
+      referenceBand: band
+        ? { low: display.abs(band.low), high: display.abs(band.high) }
+        : null,
+      series,
+      beforeAfter: beforeAfterFromSeries(straddle, pivotMs, display),
+      levelShift,
+      segmented: null,
+    },
+    straddle,
+    display,
   };
 }
 
@@ -356,6 +441,25 @@ async function buildLabTarget(
     levelShift: null,
     segmented: null,
   };
+}
+
+/**
+ * Hang each metric target's segmented effect on its view, converted to the
+ * account's unit like the rest of the view (#1406). The fit stays canonical.
+ */
+function attachSegmented(
+  targets: EfficacyTargetView[],
+  segmented: Map<MeasurementType, EfficacySegmented>,
+  account: EfficacyAccount,
+): void {
+  for (const view of targets) {
+    if (view.kind !== "metric") continue;
+    const mt = view.key as MeasurementType;
+    view.segmented = displaySegmented(
+      segmented.get(mt) ?? null,
+      efficacyDisplayFor(mt, view.unit, account.preferences),
+    );
+  }
 }
 
 /**
@@ -434,6 +538,8 @@ export async function buildMedicationEfficacy(
   });
   if (!med) return null;
 
+  const account = await loadEfficacyAccount(userId);
+
   const startsOnIso = med.startsOn ? med.startsOn.toISOString() : null;
   const baseDto = {
     medicationId: med.id,
@@ -479,9 +585,9 @@ export async function buildMedicationEfficacy(
     select: { id: true, name: true, unit: true },
   });
   const overrideOptions = {
-    metrics: OVERRIDE_METRIC_OPTIONS.map((m) => ({
-      key: m.key,
-      label: m.label,
+    metrics: OVERRIDE_METRIC_OPTIONS.map((mt) => ({
+      key: mt,
+      label: efficacyMetricLabelKey(mt),
     })),
     biomarkers: biomarkerRows.map((b) => ({
       id: b.id,
@@ -537,7 +643,7 @@ export async function buildMedicationEfficacy(
     const target = resolved.targets[i];
     const primary = i === 0;
     if (target.kind === "metric") {
-      const view = await buildMetricTarget(
+      const { view, straddle, display } = await buildMetricTarget(
         userId,
         target.measurementType,
         primary,
@@ -545,15 +651,13 @@ export async function buildMedicationEfficacy(
         windowDays,
         now,
         coverage,
+        account,
       );
       // Legacy no-start med: fall back to the primary metric's first reading.
-      if (primary && pivotMs === null && view.series.length > 0) {
-        pivotMs = dayToInstant(view.series[0].t);
+      if (primary && pivotMs === null && straddle.length > 0) {
+        pivotMs = straddle[0].at;
         startSource = "firstReading";
-        view.beforeAfter = beforeAfterFromSeries(
-          view.series.map((p) => ({ at: dayToInstant(p.t), value: p.value })),
-          pivotMs,
-        );
+        view.beforeAfter = beforeAfterFromSeries(straddle, pivotMs, display);
       }
       targets.push(view);
     } else {
@@ -587,11 +691,7 @@ export async function buildMedicationEfficacy(
     timezone,
     now,
   });
-  for (const view of targets) {
-    if (view.kind === "metric") {
-      view.segmented = segmented.get(view.key as MeasurementType) ?? null;
-    }
-  }
+  attachSegmented(targets, segmented, account);
 
   // Adherence lane — the cadence-aware per-day rate from the SAME ledger the
   // compliance surfaces read; never recomputed here.
@@ -648,7 +748,7 @@ export async function buildMedicationEfficacy(
     .filter((dc) => dc.effectiveFrom.getTime() >= windowFloorMs)
     .map((dc) => ({
       at: dc.effectiveFrom.toISOString(),
-      label: `${dc.doseValue} ${dc.doseUnit}`.trim(),
+      label: withUnit(dc.doseValue, dc.doseUnit),
     }));
   const pauses = med.pauseEras
     .filter((p) => (p.resumedAt?.getTime() ?? now.getTime()) >= windowFloorMs)

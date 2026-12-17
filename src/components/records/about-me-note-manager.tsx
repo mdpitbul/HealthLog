@@ -87,7 +87,7 @@ export function AboutMeNoteManager() {
     mutationKey: queryKeys.coachAboutMe(),
     // Send only the note. `conditions` / `coachFocus` / `allergies` are
     // omitted so the server preserves them (they are edited in their own
-    // cards). v1.32.21 (R5a) — echo the base token this edit was based on so
+    // cards). v1.32.21 — echo the base token this edit was based on so
     // a concurrent write to the same self-context 409s instead of silently
     // overwriting the newer state.
     mutationFn: async (input: { aboutMe: string }) => {
@@ -202,7 +202,6 @@ export function AboutMeNoteManager() {
             icon={<Trash2 className="size-4" aria-hidden />}
             variant="outline"
             size="sm"
-            className="min-h-11 sm:min-h-9"
             title={t("settings.ai.aboutMe.clearTitle")}
             body={t("settings.ai.aboutMe.clearBody")}
             confirmLabel={t("settings.ai.aboutMe.clearConfirm")}
@@ -213,7 +212,6 @@ export function AboutMeNoteManager() {
         <Button
           type="button"
           size="sm"
-          className="min-h-11 sm:min-h-9"
           data-testid="settings-about-me-save"
           disabled={save.isPending || !dirty}
           onClick={() => save.mutate({ aboutMe: value })}

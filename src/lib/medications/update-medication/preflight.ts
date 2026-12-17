@@ -32,10 +32,12 @@ const EDIT_SELECT = {
   trackIntake: true,
   // `autoMarkTakenSince` is stamped only on an off→on flip.
   autoMarkTaken: true,
-  // The pre-image the audit row carries (C4).
+  // The pre-image the audit row carries.
   name: true,
   dose: true,
   endsOn: true,
+  // Whether a switch-off pauses a running course or lands on an ended one.
+  endedAt: true,
   // The course check (#1024) needs the stored window.
   startsOn: true,
   oneShot: true,

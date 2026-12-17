@@ -13,35 +13,36 @@
  *   - >=md: sticky 220px sidebar + content column with `max-w-screen-xl`.
  */
 
+import { SetupReturnLink } from "@/components/onboarding/setup-return-link";
 import * as React from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import {
-  Bell,
-  Blocks,
-  Database,
-  FileText,
-  Info,
-  KeyRound,
-  Plug,
-  Radio,
-  ScrollText,
-  Server,
-  Settings,
-  ShieldAlert,
-  ShieldCheck,
-  Sparkles,
-  Ticket,
-  Users,
-  type LucideIcon,
-} from "lucide-react";
+import type { LucideIcon } from "lucide-react";
 
 import { cn } from "@/lib/utils";
+import { ADMIN_ICONS } from "@/components/layout/destination-icons/admin";
+import { RAIL_ICONS } from "@/components/layout/destination-icons/rail";
+import { SHARED_ICONS } from "@/components/layout/destination-icons/shared";
 import { PageHeader } from "@/components/ui/page-header";
+import { SubNavLink, SubNavRow } from "@/components/ui/sub-nav";
 import { SUB_SHELL_GRID_FLOOR } from "@/components/layout/shell-metrics";
+import {
+  SUB_SHELL_NAV_CLASS,
+  useSubShellNavReveal,
+} from "@/components/layout/sub-shell-nav";
 import { useAuth } from "@/hooks/use-auth";
 import { useTranslations } from "@/lib/i18n/context";
 import { isAdminSectionSlug, type AdminSectionSlug } from "./section-slugs";
+
+/**
+ * The Admin rail's glyphs, the same ones `DESTINATION_ICONS` holds, read from
+ * the per-surface maps: the full map would bring the Settings and area glyphs
+ * onto every Admin page. The Coach's glyph comes from the main rail, which
+ * the app shell carries anyway.
+ */
+const ICON = { ...ADMIN_ICONS, ...SHARED_ICONS, coach: RAIL_ICONS.coach };
+
+const AdminOverviewIcon = ICON.adminOverview;
 
 interface AdminSection {
   slug: AdminSectionSlug;
@@ -52,58 +53,66 @@ interface AdminSection {
 }
 
 type AdminSectionGroup =
-  "system" | "connectivity" | "ai" | "account" | "yourData";
+  "system" | "notifications" | "ai" | "connectivity" | "account" | "serverData";
 
 const ADMIN_SECTION_GROUP_LABEL_KEYS: Record<AdminSectionGroup, string> = {
   system: "settings.shell.groups.system",
-  connectivity: "settings.shell.groups.connectivity",
+  notifications: "settings.shell.groups.notifications",
   ai: "settings.shell.groups.ai",
+  connectivity: "settings.shell.groups.connectivity",
   account: "settings.shell.groups.account",
-  yourData: "settings.shell.groups.yourData",
+  serverData: "settings.shell.groups.serverData",
 };
 
 /**
  * Source of truth for the admin section list. Order matches the in-app
  * navigation order so the sidebar, mobile strip, and `generateStaticParams()`
  * all line up. Don't reorder without updating tests.
+ *
+ * Each group holds one subject: push lives in one place (channels,
+ * Web Push keys, the relay and delivery health under Notifications), the AI
+ * group holds only the Coach, server-wide module availability sits with the
+ * system, and the group for what the server stores is "Server data".
  */
 export const ADMIN_SECTIONS: readonly AdminSection[] = [
   {
     slug: "system-status",
     titleKey: "admin.section.system-status.title",
-    icon: Server,
+    icon: ICON.systemStatus,
     group: "system",
   },
   {
     slug: "general",
     titleKey: "admin.section.general.title",
-    icon: Settings,
+    icon: ICON.serverGeneral,
     group: "system",
   },
+  // v1.18.6 — server-wide module availability; it gates every module, so it
+  // is a property of the server rather than of the AI.
   {
-    slug: "services",
-    titleKey: "admin.section.services.title",
-    icon: Radio,
+    slug: "module-availability",
+    titleKey: "admin.section.module-availability.title",
+    icon: ICON.serverModules,
     group: "system",
   },
   // v1.4.36 — About / version / update check folded into Admin.
   {
     slug: "about",
     titleKey: "admin.section.about.title",
-    icon: Info,
+    icon: ICON.about,
     group: "system",
   },
   {
-    slug: "integrations",
-    titleKey: "admin.section.integrations.title",
-    icon: Plug,
-    group: "connectivity",
+    slug: "services",
+    titleKey: "admin.section.services.title",
+    icon: ICON.pushChannels,
+    group: "notifications",
   },
   {
-    slug: "api-tokens",
-    titleKey: "admin.section.api-tokens.title",
-    icon: KeyRound,
-    group: "connectivity",
+    slug: "reminders",
+    titleKey: "admin.section.reminders.title",
+    icon: ICON.reminderChecks,
+    group: "notifications",
   },
   // v1.18.1 — single "Coach" entry replacing the former ai-quality,
   // assistant, and coach-feedback trio. The section body stacks all
@@ -111,27 +120,25 @@ export const ADMIN_SECTIONS: readonly AdminSection[] = [
   {
     slug: "coach",
     titleKey: "admin.section.coach.title",
-    icon: Sparkles,
-    group: "ai",
-  },
-  // v1.18.6 — server-wide module availability split out of Coach into
-  // its own entry, sitting next to it.
-  {
-    slug: "module-availability",
-    titleKey: "admin.section.module-availability.title",
-    icon: Blocks,
+    icon: ICON.coach,
     group: "ai",
   },
   {
-    slug: "reminders",
-    titleKey: "admin.section.reminders.title",
-    icon: Bell,
-    group: "ai",
+    slug: "integrations",
+    titleKey: "admin.section.integrations.title",
+    icon: ICON.monitoring,
+    group: "connectivity",
+  },
+  {
+    slug: "api-tokens",
+    titleKey: "admin.section.api-tokens.title",
+    icon: ICON.apiTokens,
+    group: "connectivity",
   },
   {
     slug: "users",
     titleKey: "admin.section.users.title",
-    icon: Users,
+    icon: ICON.users,
     group: "account",
   },
   // v1.16.0 — invites as their own section, directly after Users
@@ -139,39 +146,39 @@ export const ADMIN_SECTIONS: readonly AdminSection[] = [
   {
     slug: "invites",
     titleKey: "admin.section.invites.title",
-    icon: Ticket,
+    icon: ICON.invites,
     group: "account",
   },
   {
     slug: "login-overview",
     titleKey: "admin.section.login-overview.title",
-    icon: ScrollText,
+    icon: ICON.loginOverview,
     group: "account",
   },
   {
     slug: "app-logs",
     titleKey: "admin.section.app-logs.title",
-    icon: FileText,
-    group: "yourData",
+    icon: ICON.appLogs,
+    group: "serverData",
   },
   {
     slug: "backups",
     titleKey: "admin.section.backups.title",
-    icon: Database,
-    group: "yourData",
+    icon: ICON.backups,
+    group: "serverData",
   },
   // v1.23 — encryption coverage + key-rotation status / safe trigger.
   {
     slug: "encryption",
     titleKey: "admin.section.encryption.title",
-    icon: ShieldCheck,
-    group: "yourData",
+    icon: ICON.encryption,
+    group: "serverData",
   },
   {
     slug: "danger-zone",
     titleKey: "admin.section.danger-zone.title",
-    icon: ShieldAlert,
-    group: "yourData",
+    icon: ICON.dangerZone,
+    group: "serverData",
   },
 ] as const;
 
@@ -182,6 +189,8 @@ export interface AdminShellProps {
    * pass an explicit value so they don't need to mock the router.
    */
   active?: AdminSectionSlug;
+  /** A page outside the sections (Admin › Setup) names itself. */
+  title?: string;
   children: React.ReactNode;
 }
 
@@ -199,25 +208,15 @@ function deriveActiveSlug(
   return isAdminSectionSlug(candidate) ? candidate : null;
 }
 
-export function AdminShell({ active, children }: AdminShellProps) {
-  const pathname = usePathname();
-  const { t } = useTranslations();
-  const { user } = useAuth();
-  const activeSlug = deriveActiveSlug(pathname, active);
-  const isConfirmedAdmin = user?.role === "ADMIN";
-  // Apply the existing fail-closed authorization predicate before grouping.
-  // The filtered list is the only render source, so an unavailable item can
-  // never leave a group heading without an allowed destination below it.
-  const visibleSections = isConfirmedAdmin ? ADMIN_SECTIONS : [];
-
+function useActivePillInView(activeSlug: string | null) {
   // v1.4.34 — mirror the settings-shell auto-scroll pattern so
   // the active chip stays in view when the user lands on a deeper
   // admin route. Without it the 16-chip strip stays scrolled to the
   // left and the active chip lives off-screen, reading as a broken nav.
-  const mobileStripRef = React.useRef<HTMLElement | null>(null);
+  const stripRef = React.useRef<HTMLDivElement | null>(null);
   React.useEffect(() => {
     if (typeof window === "undefined") return;
-    const strip = mobileStripRef.current;
+    const strip = stripRef.current;
     if (!strip) return;
     const activeChip = strip.querySelector<HTMLElement>(
       '[aria-current="page"]',
@@ -229,10 +228,34 @@ export function AdminShell({ active, children }: AdminShellProps) {
     // reset `scrollLeft: 0` to the target on every tap — an unwanted "scroll
     // from the start" sweep. `scrollTo({ left, behavior: "auto" })` confines
     // the motion to the strip's horizontal axis and jumps without animation.
+    // The pill lands on the page gutter, not on the screen edge: the strip
+    // bleeds to the edge and pads itself back to the gutter.
+    const gutter = parseFloat(getComputedStyle(strip).paddingLeft) || 0;
+    const offset =
+      activeChip.getBoundingClientRect().left -
+      strip.getBoundingClientRect().left +
+      strip.scrollLeft -
+      gutter;
     const maxScroll = strip.scrollWidth - strip.clientWidth;
-    const target = Math.max(0, Math.min(activeChip.offsetLeft, maxScroll));
+    const target = Math.max(0, Math.min(offset, maxScroll));
     strip.scrollTo({ left: target, behavior: "auto" });
   }, [activeSlug]);
+  return stripRef;
+}
+
+export function AdminShell({ active, title, children }: AdminShellProps) {
+  const pathname = usePathname();
+  const { t } = useTranslations();
+  const { user } = useAuth();
+  const activeSlug = deriveActiveSlug(pathname, active);
+  const navRef = useSubShellNavReveal(activeSlug);
+  const isConfirmedAdmin = user?.role === "ADMIN";
+  // Apply the existing fail-closed authorization predicate before grouping.
+  // The filtered list is the only render source, so an unavailable item can
+  // never leave a group heading without an allowed destination below it.
+  const visibleSections = isConfirmedAdmin ? ADMIN_SECTIONS : [];
+
+  const mobileStripRef = useActivePillInView(activeSlug);
 
   // The section bodies are already role-gated, but the shell frame
   // itself (the full section nav in two layouts) used to paint for a
@@ -246,23 +269,16 @@ export function AdminShell({ active, children }: AdminShellProps) {
   // with the top of the first card by construction. `/admin` overview
   // (activeSlug === null) shows the console title; each section shows its own.
   const headingTitle =
-    activeSlug === null
+    title ??
+    (activeSlug === null
       ? t("admin.title")
-      : t(`admin.section.${activeSlug}.title`);
-  const headingSubtitle =
-    activeSlug === null
-      ? t("admin.subtitle")
-      : t(`admin.section.${activeSlug}.subtitle`);
+      : t(`admin.section.${activeSlug}.title`));
 
   // Same two-copy heading as the Settings shell (mobile above the chip strip,
   // desktop inside the grid row) and the same primitive, so the two consoles
   // cannot drift a step apart again.
   const headingBlock = (mobile = false) => (
-    <PageHeader
-      headingAs={mobile ? "div" : "h1"}
-      title={headingTitle}
-      description={headingSubtitle}
-    />
+    <PageHeader headingAs={mobile ? "div" : "h1"} title={headingTitle} />
   );
 
   // v1.4.25 — AuthShell wraps the page in `px-4 py-6 md:px-6`
@@ -276,80 +292,49 @@ export function AdminShell({ active, children }: AdminShellProps) {
           renders inside the grid (row 1 / content column). */}
       <div className="mb-4 md:hidden">{headingBlock(true)}</div>
 
-      {/* Mobile section strip — horizontal scroll, hidden on md+.
-          `no-scrollbar` (defined in `globals.css`) suppresses the
-          painted scrollbar at the top of every admin page; the
-          horizontal swipe + keyboard arrow scrolling still work, the
-          bar just doesn't draw. Without this the 13-section strip
-          would render an always-on scrollbar that the maintainer kept
-          mis-attributing to the api-tokens table below it.
-
-          v1.4.34 — `snap-x snap-mandatory` plus per-chip
-          `snap-start` lets a swipe-flick land on the next chip's
-          leading edge instead of the in-between dead zone, matching
-          the settings-shell polish. */}
-      <nav
-        ref={mobileStripRef}
-        aria-label={t("admin.shell.sectionsNav")}
-        className="no-scrollbar relative -mx-4 mb-4 snap-x snap-mandatory overflow-x-auto px-4 md:hidden"
-      >
-        <ul className="flex min-w-max gap-2">
-          <li className="snap-start">
-            <Link
-              href="/admin"
-              aria-current={activeSlug === null ? "page" : undefined}
-              className={cn(
-                // v1.4.25 — chip strip is the primary mobile-admin
-                // navigation surface. Pad to WCAG 2.5.5 44 px so the
-                // chips can be tapped without zoom on a Pixel-5.
-                "flex min-h-11 items-center gap-2 rounded-full border px-3 py-1.5 text-sm font-medium whitespace-nowrap transition-colors",
-                activeSlug === null
-                  ? "border-primary/40 bg-primary/10 text-primary"
-                  : "border-border text-foreground hover:bg-accent",
-              )}
-            >
-              <ScrollText className="h-4 w-4" aria-hidden="true" />
-              {t("admin.shell.overview")}
-            </Link>
-          </li>
+      {/* Phone section strip, hidden on md+: the app's sub-navigation pills
+          (`SubNav`, the Insights pages' row), so the console's "other pages
+          here" reads like every other area's. The row scrolls sideways
+          without a painted bar and bleeds to the screen edge; each pill
+          snaps to the leading edge after a flick. */}
+      <nav aria-label={t("admin.shell.sectionsNav")} className="mb-4 md:hidden">
+        <SubNavRow
+          ref={mobileStripRef}
+          className="-mx-4 snap-x snap-mandatory scroll-px-4 px-4"
+        >
+          <SubNavLink
+            href="/admin"
+            active={activeSlug === null}
+            className="snap-start gap-1.5"
+          >
+            <AdminOverviewIcon className="size-3.5" aria-hidden="true" />
+            {t("admin.shell.overview")}
+          </SubNavLink>
           {visibleSections.map((section, index) => {
-            const isActive = section.slug === activeSlug;
             const Icon = section.icon;
             const startsNewGroup =
               index > 0 && visibleSections[index - 1].group !== section.group;
             return (
               <React.Fragment key={section.slug}>
                 {startsNewGroup ? (
-                  <li
+                  <span
                     aria-hidden="true"
                     data-slot="admin-nav-group-separator"
-                    className="shrink-0"
-                  >
-                    <span className="bg-border block h-6 w-px" />
-                  </li>
+                    className="bg-border h-6 w-px shrink-0 self-center"
+                  />
                 ) : null}
-                <li className="snap-start">
-                  <Link
-                    href={`/admin/${section.slug}`}
-                    aria-current={isActive ? "page" : undefined}
-                    className={cn(
-                      // v1.4.25 — chip strip is the primary mobile-admin
-                      // navigation surface. Pad to WCAG 2.5.5 44 px so the
-                      // chips can be tapped without zoom on a Pixel-5.
-                      "flex min-h-11 items-center gap-2 rounded-full border px-3 py-1.5 text-sm font-medium whitespace-nowrap transition-colors",
-                      isActive
-                        ? "border-primary/40 bg-primary/10 text-primary"
-                        : "border-border text-foreground hover:bg-accent",
-                    )}
-                  >
-                    <Icon className="h-4 w-4" aria-hidden="true" />
-                    {t(section.titleKey)}
-                  </Link>
-                </li>
+                <SubNavLink
+                  href={`/admin/${section.slug}`}
+                  active={section.slug === activeSlug}
+                  className="snap-start gap-1.5"
+                >
+                  <Icon className="size-3.5" aria-hidden="true" />
+                  {t(section.titleKey)}
+                </SubNavLink>
               </React.Fragment>
             );
           })}
-        </ul>
+        </SubNavRow>
       </nav>
 
       {/* v1.18.6.1 — two-row grid: heading in row 1 / col 2, nav in row 2 /
@@ -377,14 +362,14 @@ export function AdminShell({ active, children }: AdminShellProps) {
             to the full row height. A sticky CHILD inside a stretched grid
             item resolves its containing block to the stretched item, which
             in some engines lets the nav scroll away with the content rather
-            than pin. Sticking the grid item directly — sized to content and
-            offset `top-6` to clear the scroll viewport's padding — keeps the
-            nav fixed while only the content column scrolls. `max-h` +
-            `overflow-y-auto` let a long section list scroll within the
-            pinned panel on short viewports. */}
+            than pin. Sticking the grid item directly, sized to content,
+            keeps the nav fixed while only the content column scrolls. The
+            panel's height, its own scroll and its faded ends are
+            `SUB_SHELL_NAV_CLASS`. */}
         <aside
           aria-label={t("admin.shell.sectionsNav")}
-          className="no-scrollbar hidden max-h-[calc(100dvh-10.5rem)] overflow-y-auto md:sticky md:top-6 md:col-start-1 md:row-span-2 md:row-start-1 md:block md:self-start"
+          ref={navRef}
+          className={SUB_SHELL_NAV_CLASS}
         >
           <ul className="space-y-1">
             <li>
@@ -398,7 +383,7 @@ export function AdminShell({ active, children }: AdminShellProps) {
                     : "text-foreground hover:bg-accent",
                 )}
               >
-                <ScrollText className="h-4 w-4" aria-hidden="true" />
+                <AdminOverviewIcon className="h-4 w-4" aria-hidden="true" />
                 {t("admin.shell.overview")}
               </Link>
             </li>
@@ -448,7 +433,10 @@ export function AdminShell({ active, children }: AdminShellProps) {
             to carry) over-reserves on short sections and on mobile, scrolling
             the page into a dark band below the last card. AuthShell already
             owns the page's single `<main>` landmark. */}
-        <div className="min-w-0 md:col-start-2">{children}</div>
+        <div className="min-w-0 md:col-start-2">
+          <SetupReturnLink />
+          {children}
+        </div>
       </div>
     </div>
   );

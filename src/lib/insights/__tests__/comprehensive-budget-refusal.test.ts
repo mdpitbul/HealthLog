@@ -21,7 +21,6 @@ let ledgerOperator = 0;
 const findUnique = vi.fn();
 const userUpdate = vi.fn();
 const resolveProviderChain = vi.fn();
-const resolveProvider = vi.fn();
 const runRawCompletionWithFallback = vi.fn();
 const extractFeatures = vi.fn();
 const recordBriefingFailure = vi.fn();
@@ -86,7 +85,6 @@ vi.mock("@/lib/ai/capabilities/gate", () => ({
 }));
 vi.mock("@/lib/ai/provider", () => ({
   resolveProviderChain: (...a: unknown[]) => resolveProviderChain(...a),
-  resolveProvider: (...a: unknown[]) => resolveProvider(...a),
 }));
 vi.mock("@/lib/ai/provider-runner", () => ({
   AllProvidersFailedError: class extends Error {},
@@ -101,6 +99,7 @@ vi.mock("@/lib/insights/features", () => ({
   BRIEFING_FEATURE_WINDOW_DAYS: 400,
 }));
 vi.mock("@/lib/insights/briefing-failure-marker", () => ({
+  briefingFailureFacts: () => ({ httpStatus: null, failureKind: null }),
   recordBriefingFailure: (...a: unknown[]) => recordBriefingFailure(...a),
   readBriefingFailure: vi.fn(async () => null),
 }));
@@ -142,7 +141,6 @@ beforeEach(() => {
   resolveProviderChain.mockResolvedValue([
     { providerType: "admin-openai", instance: {} },
   ]);
-  resolveProvider.mockResolvedValue({ type: "none" });
   extractFeatures.mockResolvedValue({
     weight: { count: 12, latest: 81.4, mean30: 82.1 },
   });

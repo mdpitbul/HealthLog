@@ -1,3 +1,4 @@
+import { textContains } from "@/lib/db-like";
 import { prisma } from "@/lib/db";
 import { apiHandler, requireAdmin } from "@/lib/api-handler";
 import { apiSuccess, returnAllZodIssues } from "@/lib/api-response";
@@ -7,6 +8,11 @@ import { getAuditLogRetentionDays } from "@/lib/jobs/audit-log-cleanup";
 import { NextRequest } from "next/server";
 import { z } from "zod/v4";
 import { isoDateTime } from "@/lib/validations/datetime";
+import {
+  AUDIT_ACTION_FAMILIES,
+  AUDIT_ACTION_FAMILY_KEYS,
+  FAILED_AUTH_ACTIONS,
+} from "@/lib/auth/audit-families";
 
 /**
  * v1.4.16: parse the union of legacy + new query params. Legacy
@@ -16,12 +22,15 @@ import { isoDateTime } from "@/lib/validations/datetime";
  * the deepened admin viewer.
  */
 const ALLOWED_PER_PAGE = [25, 50, 100] as const;
+const ACTOR_MATCH_CAP = 100;
 
 const querySchema = z.object({
   // Legacy
   limit: z.coerce.number().int().min(1).max(500).optional(),
   offset: z.coerce.number().int().min(0).default(0),
-  filter: z.enum(["auth", "all"]).optional(),
+  // `auth` is the legacy shortcut; every family of `AUDIT_ACTION_FAMILIES`
+  // narrows the same way (#1403).
+  filter: z.enum(["all", ...AUDIT_ACTION_FAMILY_KEYS]).optional(),
   // New
   page: z.coerce.number().int().min(1).default(1),
   perPage: z.coerce.number().int().optional(),
@@ -30,6 +39,7 @@ const querySchema = z.object({
   target: z.string().trim().min(1).max(200).optional(),
   since: isoDateTime({ offset: false }).optional(),
   until: isoDateTime({ offset: false }).optional(),
+  outcome: z.enum(["failed"]).optional(),
 });
 
 export const dynamic = "force-dynamic";
@@ -38,20 +48,28 @@ export const dynamic = "force-dynamic";
  * Admin endpoint: list audit log entries.
  *
  * Filters (all optional, AND-combined):
- *   - actor    — substring match against `userId` OR `user.username`
+ *   - actor    — substring match against `userId` OR `user.username`, and
+ *                the same against the acting account (`actorUserId`)
  *   - action   — exact match (e.g. `auth.login.failed`)
  *   - target   — substring match against the JSON-encoded `details` field
  *   - since    — ISO-8601 lower bound on `createdAt`. Absent, the scan
  *                floors at the audit-log retention horizon so an
  *                open-ended sweep can't seqscan the table unbounded.
  *   - until    — ISO-8601 upper bound on `createdAt`
- *   - filter   — legacy shortcut: `auth` restricts to `auth.*` actions
+ *   - outcome  — `failed` keeps the refused credentials only, by the same
+ *                `FAILED_AUTH_ACTIONS` list the rows are drawn from
+ *   - filter   — one family of `AUDIT_ACTION_FAMILIES`: `auth` restricts to
+ *                `auth.*` actions, `documents`, `sharing` and `medication`
+ *                to theirs; `all` (or none) does not narrow
  *
  * Pagination:
  *   - `page` + `perPage` (25/50/100; default 50). Out-of-range `perPage`
  *     falls back to the default rather than 400-ing so a stale UI never
  *     gets stuck on a request the server refuses.
  *   - Legacy `limit` + `offset` honored when present.
+ *
+ * Each entry carries `user` (the record the row is filed under) and `actor`
+ * (who acted, when that is somebody else; null for a self-action).
  *
  * Response: `{ entries, meta: { total, page, perPage, limit, offset } }`.
  */
@@ -71,6 +89,7 @@ export const GET = apiHandler(async (request: NextRequest) => {
     target: searchParams.get("target") ?? undefined,
     since: searchParams.get("since") ?? undefined,
     until: searchParams.get("until") ?? undefined,
+    outcome: searchParams.get("outcome") ?? undefined,
   });
   if (!result.success) return returnAllZodIssues(result.error);
   const parsed = result.data;
@@ -94,23 +113,44 @@ export const GET = apiHandler(async (request: NextRequest) => {
   // Build the WHERE filter compositionally so each filter is independent.
   const ands: Record<string, unknown>[] = [];
 
-  if (parsed.filter === "auth") {
-    ands.push({ action: { startsWith: "auth." } });
+  if (parsed.filter && parsed.filter !== "all") {
+    const prefixes = AUDIT_ACTION_FAMILIES[parsed.filter];
+    ands.push(
+      prefixes.length === 1
+        ? { action: { startsWith: prefixes[0] } }
+        : {
+            OR: prefixes.map((prefix) => ({ action: { startsWith: prefix } })),
+          },
+    );
   }
 
   if (parsed.action) {
     ands.push({ action: parsed.action });
   }
 
+  if (parsed.outcome === "failed") {
+    ands.push({ action: { in: [...FAILED_AUTH_ACTIONS] } });
+  }
+
   if (parsed.actor) {
+    // `actorUserId` is not a relation (see the schema comment), so a
+    // username match on the acting account resolves to ids first. Capped:
+    // a one-letter search must not turn into an unbounded IN list.
+    const actingMatches = await prisma.user.findMany({
+      where: { username: textContains(parsed.actor) },
+      select: { id: true },
+      take: ACTOR_MATCH_CAP,
+    });
     ands.push({
       OR: [
         { userId: parsed.actor },
         {
-          user: {
-            username: { contains: parsed.actor, mode: "insensitive" },
-          },
+          user: { username: textContains(parsed.actor) },
         },
+        { actorUserId: parsed.actor },
+        ...(actingMatches.length > 0
+          ? [{ actorUserId: { in: actingMatches.map((u) => u.id) } }]
+          : []),
       ],
     });
   }
@@ -159,6 +199,7 @@ export const GET = apiHandler(async (request: NextRequest) => {
         carrier: true,
         details: true,
         createdAt: true,
+        actorUserId: true,
         user: {
           select: { id: true, username: true },
         },
@@ -167,15 +208,43 @@ export const GET = apiHandler(async (request: NextRequest) => {
     prisma.auditLog.count({ where }),
   ]);
 
-  // v1.4.16 (security H2) — `details` is a JSON string
+  // v1.4.16 — `details` is a JSON string
   // column written by `auditLog()` calls across the app. A user-controlled
   // value can land in here (e.g. `auth.login.failed → details.identifier`)
   // and a typo'd "Bearer hlk_..." in a username field would otherwise be
   // shown verbatim in the admin viewer + CSV export. Run the redaction
   // pass at egress so already-persisted rows are scrubbed too.
-  const redactedEntries = entries.map((entry) => ({
+  //
+  // #1403 — a row a guardian (or any delegate) wrote inside another record
+  // is filed under that record, with the person who acted in `actorUserId`.
+  // Without it the viewer named only the record, so a guardian's upload
+  // read as the profile's own. The actor is resolved to the same
+  // `{ id, username }` the row already shows for `user`, nothing more; an
+  // id that no longer resolves (the account was deleted) keeps its id with
+  // a null username so the viewer can say so instead of dropping the actor.
+  const actorIds = [
+    ...new Set(
+      entries
+        .map((entry) => entry.actorUserId)
+        .filter((id): id is string => id !== null),
+    ),
+  ];
+  const actors =
+    actorIds.length === 0
+      ? []
+      : await prisma.user.findMany({
+          where: { id: { in: actorIds } },
+          select: { id: true, username: true },
+        });
+  const usernameById = new Map(actors.map((u) => [u.id, u.username]));
+
+  const redactedEntries = entries.map(({ actorUserId, ...entry }) => ({
     ...entry,
     details: entry.details ? redactSecrets(entry.details) : entry.details,
+    actor:
+      actorUserId === null
+        ? null
+        : { id: actorUserId, username: usernameById.get(actorUserId) ?? null },
   }));
 
   return apiSuccess({

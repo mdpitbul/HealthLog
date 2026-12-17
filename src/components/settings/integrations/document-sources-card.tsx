@@ -30,7 +30,7 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
-import { Badge } from "@/components/ui/badge";
+import { StatusChip } from "@/components/ui/status-chip";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -85,23 +85,16 @@ export function DocumentSourcesCard() {
       <SettingsCardHeader
         icon={Archive}
         title={t("settings.documentSources.title")}
-        description={t("settings.documentSources.description")}
-        status={
-          connections.length > 0 ? (
-            <Badge variant="outline">
-              {t("settings.documentSources.statusConnected")}
-            </Badge>
-          ) : null
-        }
+        status={<StatusChip tone={connections.length > 0 ? "active" : "off"} />}
       />
 
-      <p className="text-sm">
-        {editable
-          ? t("settings.documentSources.explainer")
-          : eligible
+      {editable ? null : (
+        <p className="text-sm">
+          {eligible
             ? t("settings.documentSources.unavailableExplainer")
             : t("settings.documentSources.moduleOffExplainer")}
-      </p>
+        </p>
+      )}
 
       {options.length > 1 ? (
         <Segmented
@@ -275,10 +268,7 @@ function SourceForm({
       </p>
 
       {editable && connection && !connection.originAllowed ? (
-        <p
-          role="alert"
-          className="border-warning/30 bg-warning/10 text-foreground rounded-md border px-3 py-2 text-sm"
-        >
+        <p role="alert" className="text-warning text-sm">
           {t("settings.documentSources.originRemoved")}
         </p>
       ) : null}
@@ -346,11 +336,6 @@ function SourceForm({
               spellCheck={false}
               autoCapitalize="none"
             />
-            <p className="text-muted-foreground text-xs">
-              {isPapra
-                ? t("settings.documentSources.tokenHelpPapra")
-                : t("settings.documentSources.tokenHelpPaperless")}
-            </p>
             {connection && !keepsToken && baseUrl.trim() !== "" ? (
               <p
                 className="text-muted-foreground text-xs"
@@ -383,7 +368,6 @@ function SourceForm({
                 type="button"
                 variant="destructive"
                 size="sm"
-                className="min-h-11"
                 disabled={busy}
               >
                 <Unlink className="size-4" aria-hidden />
@@ -415,7 +399,6 @@ function SourceForm({
             type="button"
             variant="outline"
             size="sm"
-            className="min-h-11"
             disabled={busy || dirty || !connection.originAllowed}
             onClick={() => test.mutate()}
           >
@@ -429,12 +412,7 @@ function SourceForm({
           </Button>
         ) : null}
         {editable ? (
-          <Button
-            type="submit"
-            size="sm"
-            className="min-h-11"
-            disabled={busy || !canSave}
-          >
+          <Button type="submit" size="sm" disabled={busy || !canSave}>
             {save.isPending ? (
               <Loader2
                 className="size-4 animate-spin motion-reduce:animate-none"

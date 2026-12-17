@@ -8,14 +8,20 @@
  * prefers the most-specific sibling under `/insights`. (v1.18.0 —
  * Workouts and Recovery left the left nav for their Insights pills.)
  */
+import { HeartPulse } from "lucide-react";
 import { describe, expect, it } from "vitest";
 
 import {
   BOTTOM_NAV_PRIMARY_SLOT_HREFS,
+  NAV_ACCOUNT_MENU_DESTINATIONS,
   NAV_DESTINATIONS,
+  NAV_GROUPS,
+  groupNavDestinations,
+  navGroupLabelKey,
   NAV_UTILITY_DESTINATIONS,
   isNavDestinationActive,
   mobileMoreHubDestinations,
+  visibleAccountMenuDestinations,
   visibleNavDestinations,
   visibleUtilityDestinations,
 } from "../nav-model";
@@ -32,11 +38,94 @@ describe("nav-model destination list", () => {
     expect(coach[0]!.tKey).toBe("nav.coach");
   });
 
-  it("orders the core spine: dashboard → measurements → mood → medications", () => {
-    const hrefs = NAV_DESTINATIONS.map((d) => d.href);
-    expect(hrefs.indexOf("/")).toBeLessThan(hrefs.indexOf("/measurements"));
-    expect(hrefs.indexOf("/measurements")).toBeLessThan(hrefs.indexOf("/mood"));
-    expect(hrefs.indexOf("/mood")).toBeLessThan(hrefs.indexOf("/medications"));
+  it("lists the groups of #1113 in order, from the one group map", () => {
+    expect(NAV_GROUPS.map((g) => g.id)).toEqual([
+      "home",
+      "tracking",
+      "record",
+      "analysis",
+    ]);
+    // The list is ordered by the map: a group's entries sit together, and
+    // the groups follow NAV_GROUPS. An entry filed out of place fails here.
+    const rank = (d: { group: string }) =>
+      NAV_GROUPS.findIndex((g) => g.id === d.group);
+    const ranks = NAV_DESTINATIONS.map(rank);
+    expect(ranks.every((r) => r >= 0)).toBe(true);
+    expect([...ranks].sort((a, b) => a - b)).toEqual(ranks);
+    expect(
+      groupNavDestinations(NAV_DESTINATIONS).map((g) => [
+        g.id,
+        g.items.map((d) => d.href),
+      ]),
+    ).toEqual([
+      ["home", ["/"]],
+      [
+        "tracking",
+        [
+          "/measurements",
+          "/medications",
+          "/mood",
+          "/mental-wellbeing",
+          "/cycle",
+        ],
+      ],
+      [
+        "record",
+        [
+          "/care",
+          "/labs",
+          "/imaging",
+          "/profile",
+          "/illness",
+          "/seizures",
+          "/vaccinations",
+          "/documents",
+        ],
+      ],
+      ["analysis", ["/timeline", "/insights", "/coach", "/achievements"]],
+    ]);
+  });
+
+  it("a group whose entries are all switched off loses its heading", () => {
+    const tracking = NAV_DESTINATIONS.filter((d) => d.group === "tracking");
+    const rest = NAV_DESTINATIONS.filter((d) => d.group !== "tracking");
+    expect(tracking.length).toBeGreaterThan(0);
+    const groups = groupNavDestinations(rest).map((g) => g.id);
+    expect(groups).not.toContain("tracking");
+    expect(groupNavDestinations(rest).every((g) => g.items.length > 0)).toBe(
+      true,
+    );
+  });
+
+  it("with every module off, each heading still stands over an entry", () => {
+    const off = Object.fromEntries(
+      [
+        "mood",
+        "mentalHealth",
+        "cycle",
+        "medications",
+        "labs",
+        "illness",
+        "seizures",
+        "vaccinations",
+        "inboundDocuments",
+        "timeline",
+        "coach",
+        "achievements",
+      ].map((key) => [key, false]),
+    );
+    const grouped = groupNavDestinations(visibleNavDestinations(off));
+    expect(grouped.map((g) => g.id)).toEqual([
+      "home",
+      "tracking",
+      "record",
+      "analysis",
+    ]);
+    for (const group of grouped) expect(group.items.length).toBeGreaterThan(0);
+    // Every heading has a name.
+    for (const group of NAV_GROUPS.slice(1)) {
+      expect(navGroupLabelKey(group.id)).toMatch(/^nav\.groups\./);
+    }
   });
 
   it("every destination carries an i18n key under the nav namespace", () => {
@@ -47,15 +136,12 @@ describe("nav-model destination list", () => {
 
   it("gives Checkups a top-level nav home in the clinical spine (N-3)", () => {
     const hrefs = NAV_DESTINATIONS.map((d) => d.href);
-    expect(hrefs).toContain("/checkups");
-    const vorsorge = NAV_DESTINATIONS.find((d) => d.href === "/checkups");
+    expect(hrefs).toContain("/care");
+    const vorsorge = NAV_DESTINATIONS.find((d) => d.href === "/care");
     expect(vorsorge?.tKey).toBe("nav.vorsorge");
-    // v1.19.1 — the fixed spine is Medications → Checkups → Labs →
-    // Illness → Insights, so Checkups sits after Medications and before Labs.
-    expect(hrefs.indexOf("/medications")).toBeLessThan(
-      hrefs.indexOf("/checkups"),
-    );
-    expect(hrefs.indexOf("/checkups")).toBeLessThan(hrefs.indexOf("/labs"));
+    // Checkups opens the Health record group, after the Tracking group.
+    expect(hrefs.indexOf("/medications")).toBeLessThan(hrefs.indexOf("/care"));
+    expect(hrefs.indexOf("/care")).toBeLessThan(hrefs.indexOf("/labs"));
     expect(hrefs.indexOf("/labs")).toBeLessThan(hrefs.indexOf("/insights"));
   });
 
@@ -77,29 +163,28 @@ describe("nav-model utility tail (N-1 — one shared list)", () => {
   it("lists the shared utility surfaces (Settings, Notifications)", () => {
     const hrefs = NAV_UTILITY_DESTINATIONS.map((d) => d.href);
     expect(hrefs).toContain("/settings/account");
-    expect(hrefs).toContain("/notifications");
+    expect(hrefs).toContain("/settings/notifications");
   });
 
   it("keeps a stable order (Settings → Notifications)", () => {
     const hrefs = visibleUtilityDestinations().map((d) => d.href);
     expect(hrefs.indexOf("/settings/account")).toBeLessThan(
-      hrefs.indexOf("/notifications"),
+      hrefs.indexOf("/settings/notifications"),
     );
   });
 });
 
 describe("visibleNavDestinations module gate", () => {
-  it("includes Cycle (between Mood and Medications) only when its module is enabled", () => {
+  it("includes Cycle (after Mood, before Checkups) only when its module is enabled", () => {
     // v1.18.0 — cycle is owned by `cycle` in the surface map and reads the delegated
     // `cycle` key from the same resolved module map every other gate uses.
-    // v1.19.1 — cycle sits in the head block, after Mood and before the
-    // fixed Medications → … → Achievements spine.
+    // #1113 — cycle closes the Tracking group, after Mood.
     const off = visibleNavDestinations({ cycle: false }).map((d) => d.href);
     const on = visibleNavDestinations({ cycle: true }).map((d) => d.href);
     expect(off).not.toContain("/cycle");
     expect(on).toContain("/cycle");
     expect(on.indexOf("/mood")).toBeLessThan(on.indexOf("/cycle"));
-    expect(on.indexOf("/cycle")).toBeLessThan(on.indexOf("/medications"));
+    expect(on.indexOf("/cycle")).toBeLessThan(on.indexOf("/care"));
   });
 
   it("drops a module-gated entry (mood / labs / coach / achievements / medications) when its module is disabled", () => {
@@ -155,11 +240,11 @@ describe("visibleNavDestinations module gate", () => {
       expect(hrefs).toContain("/achievements");
     }
     // Core / fail-open destinations render regardless of the map. Medications
-    // is module-gated (v1.18.1 D3) but fails open on a missing key.
+    // is module-gated but fails open on a missing key.
     expect(emptyMap).toContain("/measurements");
     expect(emptyMap).toContain("/medications");
     expect(emptyMap).toContain("/insights");
-    expect(emptyMap).toContain("/checkups");
+    expect(emptyMap).toContain("/care");
   });
 });
 
@@ -194,11 +279,11 @@ describe("mobileMoreHubDestinations — the F-1 mobile invariant (feature-only h
     // Feature surfaces that left the always-visible strip stay reachable.
     expect(hub).toContain("/measurements");
     expect(hub).toContain("/mood");
-    expect(hub).toContain("/checkups");
+    expect(hub).toContain("/care");
     // Settings + Notifications are account utilities — they live ONLY in the
     // user/avatar menu, never duplicated into the mobile More hub.
     expect(hub).not.toContain("/settings/account");
-    expect(hub).not.toContain("/notifications");
+    expect(hub).not.toContain("/settings/notifications");
   });
 
   it("gates Cycle by the module map, same as the sidebar", () => {
@@ -243,5 +328,50 @@ describe("isNavDestinationActive most-specific resolution", () => {
     expect(isNavDestinationActive("/insights", "/insights/values/WEIGHT")).toBe(
       true,
     );
+  });
+});
+
+describe("the emergency card opens from the account menu", () => {
+  const menu = (opts: Parameters<typeof visibleAccountMenuDestinations>[0]) =>
+    visibleAccountMenuDestinations(opts).map((d) => d.href);
+
+  it("takes no slot in the rail or the phone's More sheet", () => {
+    expect(NAV_DESTINATIONS.map((d) => d.href)).not.toContain(
+      "/emergency-card",
+    );
+    expect(
+      mobileMoreHubDestinations({ modules: {} }).map((d) => d.href),
+    ).not.toContain("/emergency-card");
+  });
+
+  it("is an account-menu entry with the card's name and icon", () => {
+    const card = NAV_ACCOUNT_MENU_DESTINATIONS.find(
+      (d) => d.href === "/emergency-card",
+    );
+    expect(card?.tKey).toBe("nav.emergencyCard");
+    expect(card?.icon).toBe(HeartPulse);
+  });
+
+  it("shows in one's own record, whatever the module map", () => {
+    expect(menu({})).toEqual(["/emergency-card"]);
+    expect(menu({ sharedRecord: false })).toEqual(["/emergency-card"]);
+  });
+
+  it("follows the card's route rule inside a shared record", () => {
+    // The guardian of a managed profile holds the profile's card.
+    expect(
+      menu({
+        sharedRecord: true,
+        record: { recordKind: "managed", level: "manage" },
+      }),
+    ).toEqual(["/emergency-card"]);
+    // An adult's delegate never does, at any level or scope.
+    for (const level of ["read", "write", "manage"] as const) {
+      expect(
+        menu({ sharedRecord: true, record: { recordKind: "shared", level } }),
+      ).toEqual([]);
+    }
+    // A refused or pending switch carries no kind or level: nothing opens.
+    expect(menu({ sharedRecord: true, sections: [] })).toEqual([]);
   });
 });

@@ -2,12 +2,14 @@
  * `GET /api/nutrients/catalog` — the nutrient catalogue as the forms use it.
  *
  * One entry per code: canonical unit, label in the account's language,
- * whether HealthKit may send it (`syncable`), the input units with their
+ * whether the nutrient batch accepts it (`syncable`), whether a supplement's
+ * composition may name it (`ingredient`), the input units with their
  * factor to the canonical unit, and the tolerable upper intake level with its
  * scope and source (or null). Clients build the composition form from this
  * and never convert units themselves.
  */
 import { apiHandler, requireRecordAuth } from "@/lib/api-handler";
+import { resolveServerLocale } from "@/lib/i18n/server-locale";
 import { apiSuccess } from "@/lib/api-response";
 import { annotate } from "@/lib/logging/context";
 import { nutrientLabel } from "@/lib/medications/ingredients/composition";
@@ -21,12 +23,16 @@ export const GET = apiHandler(async () => {
   const gate = await requireModuleEnabled(user.id, "nutrients");
   if (!gate.enabled) return gate.response;
 
+  // The reader's language: the app's on a Bearer request, the account's
+  // otherwise (`resolveServerLocale`).
+  const locale = await resolveServerLocale({ userLocale: user.locale ?? null });
   const entries = NUTRIENT_DEFINITIONS.map((def) => ({
     code: def.code,
     unit: def.unit,
     labelKey: def.labelKey,
-    label: nutrientLabel(def.code, user.locale ?? null),
+    label: nutrientLabel(def.code, locale),
     syncable: def.syncable,
+    ingredient: def.ingredient,
     inputUnits: def.inputUnits.map((u) => ({
       unit: u.unit,
       factorToCanonical: u.factorToCanonical,

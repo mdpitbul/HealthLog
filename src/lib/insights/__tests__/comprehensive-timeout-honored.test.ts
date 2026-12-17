@@ -15,7 +15,6 @@ import { AI_BUDGETS } from "@/lib/ai/ai-budgets";
 const findUnique = vi.fn();
 const userUpdate = vi.fn();
 const resolveProviderChain = vi.fn();
-const resolveProvider = vi.fn();
 const runRawCompletionWithFallback = vi.fn();
 const extractFeatures = vi.fn();
 const recordBriefingFailure = vi.fn();
@@ -63,7 +62,6 @@ vi.mock("@/lib/ai/capabilities/gate", () => ({
 }));
 vi.mock("@/lib/ai/provider", () => ({
   resolveProviderChain: (...a: unknown[]) => resolveProviderChain(...a),
-  resolveProvider: (...a: unknown[]) => resolveProvider(...a),
 }));
 vi.mock("@/lib/ai/provider-runner", () => ({
   AllProvidersFailedError: class extends Error {},
@@ -93,6 +91,7 @@ vi.mock("@/lib/cache/invalidate", () => ({
   invalidateUserInsights: vi.fn(),
 }));
 vi.mock("@/lib/insights/briefing-failure-marker", () => ({
+  briefingFailureFacts: () => ({ httpStatus: null, failureKind: null }),
   recordBriefingFailure: (...a: unknown[]) => recordBriefingFailure(...a),
 }));
 
@@ -122,7 +121,6 @@ beforeEach(() => {
   resolveProviderChain.mockResolvedValue([
     { providerType: "openai", instance: {} },
   ]);
-  resolveProvider.mockResolvedValue({ type: "none" });
   extractFeatures.mockResolvedValue(FEATURES);
   userUpdate.mockResolvedValue({});
   mockUser();

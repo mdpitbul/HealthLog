@@ -15,6 +15,16 @@ import type {
   DashboardLayout,
   DashboardWidgetId,
 } from "@/lib/dashboard-layout";
+import {
+  isTileChoiceDeliberate,
+  MAX_DEFAULT_TILES,
+} from "@/lib/dashboard/default-tiles";
+import { TILE_CAPABLE_WIDGET_IDS } from "@/lib/dashboard/tile-widgets";
+import {
+  HRV_MEASURE_LABEL_KEY,
+  primaryHrvMeasure,
+  type HrvMeasure,
+} from "@/lib/measurements/hrv-measure";
 
 /**
  * v1.7.0 — first-paint gate for the dashboard tile strip.
@@ -43,70 +53,39 @@ export function resolveDashboardFirstPaintGate(input: {
   return { showTileStripSkeleton, showEmptyState };
 }
 
-/**
- * v1.16.8 — widget ids that actually paint a tile in the strip on the
- * web dashboard, mirrored from the per-id render blocks below.
- * `medications` / `recentWorkouts` / `achievements` carry NO strip tile
- * (chart-row cards only), and the iOS-pin-only ids have no web render
- * path at all — counting any of them over-reserved the loading
- * silhouette and made the strip reshuffle when the data landed.
- */
-export const TILE_CAPABLE_WIDGET_IDS = [
-  "weight",
-  "bp",
-  "pulse",
-  "bodyFat",
-  "mood",
-  "sleep",
-  "steps",
-  "glucose",
-  "bpInTarget",
-  "vo2Max",
-  // v1.28.52 — vitals + body-composition strip tiles: each paints one
-  // strip card and self-gates on having a sample of its MeasurementType.
-  "hrv",
-  "oxygenSaturation",
-  "respiratoryRate",
-  "wristTemperature",
-  "muscleMass",
-  "totalBodyWater",
-  "boneMass",
-  // v1.29 — fluid intake strip tile: paints one strip card and self-gates
-  // on having a NUTRIENT_WATER sample.
-  "waterIntake",
-] as const satisfies readonly DashboardWidgetId[];
-
-export type TileCapableWidgetId = (typeof TILE_CAPABLE_WIDGET_IDS)[number];
-
 const TILE_CAPABLE_WIDGET_ID_SET: ReadonlySet<string> = new Set(
   TILE_CAPABLE_WIDGET_IDS,
 );
 
 /**
  * v1.16.8 — silhouette count for the tile-strip skeleton: one card per
- * tile-capable, tile-visible widget. `bp` paints TWO tiles (sys + dia,
- * see the render block below) so it counts double; `glucose` can fan
+ * tile-capable, tile-visible widget (blood pressure is one tile, systolic
+ * over diastolic, since 1.50); `glucose` can fan
  * out to one tile per logged context, but the contexts are unknown
  * until the snapshot lands, so it reserves one card (the sane floor).
  * Pure + exported for direct unit coverage.
  */
 export function resolveConfiguredTileCount(layout: DashboardLayout): number {
-  let count = 0;
-  for (const widget of layout.widgets) {
-    if (!TILE_CAPABLE_WIDGET_ID_SET.has(widget.id)) continue;
-    if (!(widget.tileVisible ?? widget.visible)) continue;
-    count += widget.id === "bp" ? 2 : 1;
-  }
-  return count;
+  const count = layout.widgets.filter(
+    (widget) =>
+      TILE_CAPABLE_WIDGET_ID_SET.has(widget.id) &&
+      (widget.tileVisible ?? widget.visible),
+  ).length;
+  // An account on the default set shows at most six tiles.
+  return isTileChoiceDeliberate(layout)
+    ? count
+    : Math.min(count, MAX_DEFAULT_TILES);
 }
 
 /**
- * v1.16.8 — widget ids with a chart-row surface on the web dashboard,
- * mirrored from the `charts[]` entries below. The achievements +
- * recent-workouts cards stay out: they self-skeleton, carry no
- * chart-shaped footprint, and gate on `layoutResolved`.
+ * Widget ids with a chart-row card on the web dashboard: exactly the
+ * `widget` of every `CHART_TILES` entry in `tiles/chart-tiles.tsx`
+ * (`chart-capable-widget-ids-guard.test.ts` pins the equality). The chart
+ * flag (`visible`) of any other widget is read by nothing, so Settings
+ * offers the chart switch only for these ids and the dashboard reads the
+ * same list; the native client never draws a chart from the flag.
  */
-const CHART_CAPABLE_WIDGET_IDS = new Set<string>([
+export const CHART_CAPABLE_WIDGET_IDS = [
   "weight",
   "bp",
   "pulse",
@@ -115,8 +94,30 @@ const CHART_CAPABLE_WIDGET_IDS = new Set<string>([
   "sleep",
   "steps",
   "medications",
-  // v1.18.2 — Vorsorge preventive-care summary card (chart-row only).
   "vorsorge",
+  "achievements",
+  "recentWorkouts",
+] as const satisfies readonly DashboardWidgetId[];
+
+export type ChartCapableWidgetId = (typeof CHART_CAPABLE_WIDGET_IDS)[number];
+
+const CHART_CAPABLE_WIDGET_ID_SET: ReadonlySet<string> = new Set(
+  CHART_CAPABLE_WIDGET_IDS,
+);
+
+/** Whether the widget has a chart-row card, so its chart switch does something. */
+export function isChartCapableWidget(id: string): boolean {
+  return CHART_CAPABLE_WIDGET_ID_SET.has(id);
+}
+
+/**
+ * Chart-row cards left out of the loading reservation: they skeleton
+ * themselves, carry no chart-shaped footprint, and gate on
+ * `layoutResolved`.
+ */
+const SELF_RESERVING_CHART_WIDGET_IDS: ReadonlySet<string> = new Set([
+  "achievements",
+  "recentWorkouts",
 ]);
 
 /**
@@ -135,7 +136,8 @@ export function resolveChartRowPlaceholderCount(
 ): number {
   let count = 0;
   for (const widget of layout.widgets) {
-    if (!CHART_CAPABLE_WIDGET_IDS.has(widget.id)) continue;
+    if (!isChartCapableWidget(widget.id)) continue;
+    if (SELF_RESERVING_CHART_WIDGET_IDS.has(widget.id)) continue;
     if (!widget.visible) continue;
     count += 1;
     if (widget.id === "weight" && opts?.hasHeightCm) count += 1;
@@ -143,81 +145,47 @@ export function resolveChartRowPlaceholderCount(
   return count;
 }
 
-/** The two measurement types the HRV surface reads, primary first. */
-export type HrvSummaryType = "HEART_RATE_VARIABILITY" | "HRV_RMSSD";
+/** The two measurement types the HRV surface reads (see `hrv-measure.ts`). */
+export type HrvSummaryType = HrvMeasure;
 
 /**
  * The i18n key naming each HRV series. One key per series, never a base
  * label with the measure concatenated on: the tile label paints truncated,
  * uppercase and on a single line, so an appended marker is the first thing
  * dropped in the longer locales — and the marker is the part a reader needs
- * to tell a 40 ms RMSSD night from a collapsed SDNN one. Both keys are
- * translated in all seven locales.
+ * to tell a 40 ms RMSSD night from a collapsed SDNN one.
  */
-export const HRV_LABEL_KEY: Record<HrvSummaryType, string> = {
-  HEART_RATE_VARIABILITY: "measurements.typeHeartRateVariability",
-  HRV_RMSSD: "measurements.typeHrvRmssd",
-};
+export const HRV_LABEL_KEY: Readonly<Record<HrvSummaryType, string>> =
+  HRV_MEASURE_LABEL_KEY;
 
 /**
- * Which HRV series backs the dashboard tile.
- *
- * HRV is stored under two types and they are not the same measure: Apple
- * Health and Health Connect write SDNN as `HEART_RATE_VARIABILITY`, while
- * Oura / Polar / WHOOP / Fitbit / Google Health — and a Garmin-style feed
- * pushed in through a bridge — write nightly RMSSD as `HRV_RMSSD`. Every other HRV surface
- * already unions the two: `/insights/hrv` passes `fallbackMeasurementType`
- * (`app/insights/hrv/page.tsx`), the Coach resolves both
- * (`COACH_SOURCE_MEASUREMENT_TYPES.hrv`), and the MCP reads swap through
- * `withHrvFallback` (`lib/mcp/rich-reads.ts`). The catalogue entry in
- * `lib/insights/sub-page-metric.ts` even says listing both is what "keeps the
- * tab, pill, and dashboard tile lit whichever source the user has" — but the
- * tile read SDNN alone, so an RMSSD-only account got a Settings toggle that
- * silently rendered nothing while the insights page charted the data.
- *
- * Same rule as `withHrvFallback`: the primary wins whenever it has ANY rows,
- * and the fallback is taken only when it has none. Deliberately not a merge —
- * SDNN and RMSSD share `ms` but measure different things, so blending them
- * would invent a number no device reported. That is why the caller is handed
- * the winning `type` back: the freshness caption has to read the series being
- * shown, and the label has to name the measure when it is not SDNN.
+ * Which HRV series backs the dashboard tile: the one HRV rule
+ * (`primaryHrvMeasure`), RMSSD whenever the account has any, SDNN only
+ * without. Deliberately not a merge — SDNN and RMSSD share `ms` but measure
+ * different things, so blending them would invent a number no device
+ * reported. That is why the caller is handed the winning `type` back: the
+ * freshness caption has to read the series being shown, and the label names
+ * the measure.
  *
  * Module gating belongs upstream and must NOT be repeated here. `HRV_RMSSD`
  * is a `recovery`-owned type, so `SUMMARY_TYPE_MODULE` carries it and
  * `gateSummariesByModules()` strips it out of `tiles.summaries` before the
- * client sees anything — a `recovery`-off account has no key to fall back to.
- * That entry was added WITH this helper: while the tile read SDNN alone the
- * omission was inert, and a client-side gate here would be a second source of
- * truth that drifts from the server's.
+ * client sees anything: a `recovery`-off account reads its SDNN here.
  */
 export function pickHrvSummary(
   summaries: Record<string, DataSummary> | undefined,
 ): { summary: DataSummary | null; type: HrvSummaryType; labelKey: string } {
-  const pick = (
-    summary: DataSummary | null,
-    type: HrvSummaryType,
-  ): {
-    summary: DataSummary | null;
-    type: HrvSummaryType;
-    labelKey: string;
-  } => ({
-    summary,
+  const measure = primaryHrvMeasure(
+    (type) => (summaries?.[type]?.count ?? 0) > 0,
+  );
+  // Neither has rows: the tile is hidden either way. Report SDNN so an
+  // account with no HRV at all does not read as a ring user.
+  const type = measure ?? "HEART_RATE_VARIABILITY";
+  return {
+    summary: summaries?.[type] ?? null,
     type,
     labelKey: HRV_LABEL_KEY[type],
-  });
-  const primary = summaries?.HEART_RATE_VARIABILITY;
-  if ((primary?.count ?? 0) > 0) {
-    return pick(primary ?? null, "HEART_RATE_VARIABILITY");
-  }
-  const fallback = summaries?.HRV_RMSSD;
-  if ((fallback?.count ?? 0) > 0) {
-    return pick(fallback ?? null, "HRV_RMSSD");
-  }
-  // Neither has rows. Report the primary type so the caller's stale-days
-  // lookup and label stay on SDNN for the empty case — the tile is hidden
-  // either way, and reporting the fallback here would make an account with
-  // no HRV at all look like a ring user.
-  return pick(primary ?? null, "HEART_RATE_VARIABILITY");
+  };
 }
 
 /**

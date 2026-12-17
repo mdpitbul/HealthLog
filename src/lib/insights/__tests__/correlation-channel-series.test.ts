@@ -8,6 +8,13 @@ const environmentFindMany = vi.fn();
 const userFindUnique = vi.fn(async () => ({
   environmentAirQualityEnabled: true,
 }));
+// The per-type measurement read is raw SQL; serve it from the findMany mock.
+vi.mock("@/lib/measurements/newest-per-type", async () =>
+  (
+    await import("@/__tests__/helpers/newest-per-type-mock")
+  ).newestPerTypeMock(),
+);
+
 vi.mock("@/lib/db", () => ({
   prisma: {
     user: { findUnique: () => userFindUnique() },
@@ -41,7 +48,14 @@ function row(
   sleepStage: SleepStage | null = null,
   deviceType: string | null = null,
 ): MeasurementSeriesRow {
-  return { at: new Date(iso), value, source, deviceType, sleepStage };
+  return {
+    at: new Date(iso),
+    value,
+    source,
+    deviceType,
+    sleepStage,
+    ingestTokenId: null,
+  };
 }
 
 describe("buildMeasurementDailySeries — grain consistency (v1.29.6)", () => {

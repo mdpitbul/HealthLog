@@ -9,8 +9,7 @@
  * declaration: this route serves the caller's own account and keeps working
  * while the caller is acting as someone else. Which routes may say any of the
  * three is the single most security-sensitive list in the product, and it is a
- * judgement — argued in `.planning/2026-08-01-delegable-classification.md`, not
- * derived from anything a machine can check.
+ * judgement, not derived from anything a machine can check.
  *
  * v1.37.0 added the section column and the two newer literals. The column is
  * the one thing here a guard can do the least about, and the file says so at
@@ -450,6 +449,20 @@ const HANDLER_BODY_MODULES: Record<string, readonly string[]> = {
     "lib/medications/update-intake-event.ts",
     "lib/medications/delete-intake-event.ts",
   ],
+  // #1403 — the vault upload stores through the shared ingest, which files
+  // `documents.inbound.store`.
+  "app/api/documents/inbound/route.ts": ["lib/documents/ingest.ts"],
+  // The document AI routes file their rows where the read finishes, in the
+  // run module the route and the background worker share.
+  "app/api/documents/inbound/[id]/extract/route.ts": [
+    "lib/documents/ai-runs/extract-run.ts",
+  ],
+  "app/api/documents/inbound/[id]/suggest/route.ts": [
+    "lib/documents/ai-runs/suggest-run.ts",
+  ],
+  "app/api/documents/inbound/[id]/index/route.ts": [
+    "lib/documents/ai-runs/index-run.ts",
+  ],
 };
 
 /** The route and the service modules carrying its handler bodies. */
@@ -665,7 +678,11 @@ function auditDetailKeysIn(rel: string): string[][] {
 }
 
 /** The bucket-key expressions this module passes to a rate limiter. */
-const RATE_LIMITERS = new Set(["checkRateLimit", "checkAuthSurfaceRateLimit"]);
+const RATE_LIMITERS = new Set([
+  "checkRateLimit",
+  "checkAuthSurfaceRateLimit",
+  "checkImportRateLimit",
+]);
 
 function rateLimitKeysIn(rel: string): string[] {
   const source = read(rel);
@@ -928,6 +945,14 @@ const DELEGABLE_ROUTES: Record<string, DelegableEntry> = {
     domain: "labs",
     why: "One lab result of the record, fetched by id then guarded against the resolved user before anything is serialised.",
   },
+  "app/api/imaging/route.ts": {
+    domain: "labs",
+    why: "The record's imaging exams, and recording one. A finding read beside the lab results. The filed documents are read through the exam's own link rows, both ends narrowed to the resolved user, and their names are withheld from a grant that does not reach the vault. The create arm is a delegable write.",
+  },
+  "app/api/imaging/[id]/route.ts": {
+    domain: "labs",
+    why: "One imaging exam of the record, fetch-then-guard against the resolved user; another record's id is a 404.",
+  },
   "app/api/labs/overview/route.ts": {
     domain: "labs",
     why: "The Labs list's per-marker overview of the record: the newest reading of each biomarker, its count and a short trend. The same rows and the same biomarker include as `GET /api/labs`, grouped server-side; read only. The category order it applies comes from the caller's own list layout, never the owner's, so it reveals nothing about the record.",
@@ -1044,6 +1069,18 @@ const DELEGABLE_ROUTES: Record<string, DelegableEntry> = {
     domain: "measurements",
     why: "One nutrient's daily series over the record, scoped by the resolved user id.",
   },
+  "app/api/nutrition/meals/route.ts": {
+    domain: "measurements",
+    why: "The record's meals in a window, scoped by the resolved user id. The name is opened for the reader; nothing beyond the meal rows.",
+  },
+  "app/api/nutrition/meals/[id]/after/route.ts": {
+    domain: "measurements",
+    why: 'Readings after one of the record\'s meals: its pulse, its glucose while that module is on, all read for the resolved user id; its symptoms only while the illness module is on AND the grant opens the illness section (`actingDomainVisibility(…)("illness")`), else none. Arithmetic only, no generation.',
+  },
+  "app/api/nutrients/energy-balance/route.ts": {
+    domain: "measurements",
+    why: "The record's daily energy balance, read-only: its intake and energy readings plus the profile height, birth date and sex the resting estimate needs, all read for the resolved user id.",
+  },
   "app/api/encounters/route.ts": {
     domain: "profile",
     why: "The record's visits — what happened at a practice and what is booked. Record content in the same sense as the allergies and family history already under this domain: it names no credential, no integration and no notification channel. Carries the honest cost of that classification, which is that a delegate granted `profile` for allergies also sees the visit list; the consent copy names visits for exactly this reason. The create arm is a delegable write.",
@@ -1063,6 +1100,14 @@ const DELEGABLE_ROUTES: Record<string, DelegableEntry> = {
   "app/api/encounters/suggest/route.ts": {
     domain: "profile",
     why: "Which of the record's visits a document or lab panel dated around a given day belongs to. A read over the same rows the visit list serves, reduced to a verdict — the caller learns nothing about the record it could not learn from the list itself, and the anchor it passes is a date rather than an id, so it cannot address a row.",
+  },
+  "app/api/treatment-series/route.ts": {
+    domain: "profile",
+    why: "The record's treatment series, courses of several visits, and starting one. They group the visits under this domain, so they sit with them; the condition each names comes back as an unlabelled placeholder when the grant does not cover illness. The create arm is a delegable write.",
+  },
+  "app/api/treatment-series/[id]/route.ts": {
+    domain: "profile",
+    why: "One treatment series of the record with its sessions, fetch-then-guard against the resolved user. The sessions are the record's own visits, read for the same id.",
   },
   "app/api/vaccinations/route.ts": {
     domain: "profile",
@@ -1122,7 +1167,41 @@ const DELEGABLE_ROUTES: Record<string, DelegableEntry> = {
   },
   "app/api/symptoms/events/[id]/route.ts": {
     domain: "illness",
-    why: "One symptom occurrence of the record, fetch-then-guard against the resolved user. Reached only through this module's MANAGE arm.",
+    why: "One symptom occurrence of the record, fetch-then-guard against the resolved user. The GET is a READ (the save receipt's Edit opens the entry by id); every change is reached only through this module's MANAGE arm.",
+  },
+  // The seizure diary rides the illness section. A
+  // guardian logging for a managed child is the primary user.
+  "app/api/seizures/route.ts": {
+    domain: "illness",
+    why: "The record's seizure diary in one read: types, rule, the period's seizures and the summary derived from them. Module-gated on the record; every query is scoped `userId: user.id`.",
+  },
+  "app/api/seizures/events/route.ts": {
+    domain: "illness",
+    why: "Recording a seizure. Module-gated on the record; the type and every rescue medication the body names are re-narrowed to the resolved user before anything is written. The create arm is a delegable write.",
+  },
+  "app/api/seizures/events/[id]/route.ts": {
+    domain: "illness",
+    why: "One seizure of the record, fetch-then-guard against the resolved user. The GET is a READ (a link to a seizure outside the diary's period opens it by id); every change is reached only through this module's MANAGE arm.",
+  },
+  "app/api/seizures/events/[id]/rescue/route.ts": {
+    domain: "illness",
+    why: "Adding a rescue dose to one seizure of the record; the seizure and the medication are looked up under the resolved user. A delegable write.",
+  },
+  "app/api/seizures/events/[id]/rescue/[doseId]/route.ts": {
+    domain: "illness",
+    why: "One rescue dose, fetch-then-guard on dose, seizure and record together. Reached only through this module's MANAGE arm.",
+  },
+  "app/api/seizures/types/route.ts": {
+    domain: "illness",
+    why: "The record's seizure types. The read is READ; the create arm is MANAGE (see the manage literal), because the types and their rescue plans are set up once with the care team and a delegate who may log a seizure picks from them.",
+  },
+  "app/api/seizures/types/[id]/route.ts": {
+    domain: "illness",
+    why: "One seizure type, fetch-then-guard against the resolved user. Reached only through this module's MANAGE arm.",
+  },
+  "app/api/seizures/settings/route.ts": {
+    domain: "illness",
+    why: "The record's cluster rule. The read is READ; the write is MANAGE.",
   },
   // v1.42 (#613) — the day, its index and the visit preparation are admitted
   // on the readings and narrowed section by section after that: every other
@@ -1149,6 +1228,10 @@ const DELEGABLE_ROUTES: Record<string, DelegableEntry> = {
   "app/api/timeline/route.ts": {
     domain: "record",
     why: "The record over the years: spans and points from every section plus value series. Read-only, scoped to the resolved user, module-gated on the record's own `timeline` switch.",
+  },
+  "app/api/insights/context/route.ts": {
+    domain: "record",
+    why: "The marks a metric chart draws: medication changes, illness episodes and cycle phases, read through the timeline's lane readers, each lane only when its module is on and its section is visible to the grant. Read-only, scoped to the resolved user, no AI-written text.",
   },
   "app/api/timeline/readiness/route.ts": {
     domain: "record",
@@ -1204,7 +1287,7 @@ const DELEGABLE_ROUTES: Record<string, DelegableEntry> = {
   },
   "app/api/medications/categories/route.ts": {
     domain: "medications",
-    why: "The record's own medication category vocabulary, read and added to from the wizard. The labels and the per-category counts are scoped to the resolved id; renaming and deleting live in the owner-only `[key]` sibling.",
+    why: "The record's own medication category vocabulary, read and added to from the wizard. The labels and the per-category counts are scoped to the resolved id; renaming and deleting live in the `[key]` sibling, the owner's and a managed profile's guardian's.",
   },
   "app/api/medications/[id]/route.ts": {
     domain: "medications",
@@ -1212,7 +1295,36 @@ const DELEGABLE_ROUTES: Record<string, DelegableEntry> = {
   },
   "app/api/medications/[id]/courses/end/route.ts": {
     domain: "medications",
-    why: "Ending one medication's running course now (#1280), behind the course write's own ownership check against the resolved record. The POST is the route's only verb and is manage-level, the level the medication's PUT carried the end date at; starting, editing and removing courses stay owner-only.",
+    why: "Ending one medication's running course now (#1280), behind the course write's own ownership check against the resolved record. The POST is the route's only verb and is manage-level, the level the medication's PUT carried the end date at; starting, editing and removing courses are owner or managed-profile guardian only, in the two course modules below.",
+  },
+  // #1408 -- the detail page of a managed profile's medication. Its landing
+  // read, the dose history, the Effect view and the course list all refused
+  // a guardian, so the page showed a cabinet it could not open. The reads are
+  // record reads like the cadence sibling; the course writes and the Effect
+  // target declare `"guardian"` and are frozen again in the guardian literal.
+  "app/api/medications/[id]/compliance/route.ts": {
+    domain: "medications",
+    why: "One medication's compliance for the detail page. The cache cell keys on the resolved record id, the ownership check runs inside the builder against the same id, and the rate bucket keys on the ACTOR, like the batched sibling.",
+  },
+  "app/api/medications/[id]/dose-history/route.ts": {
+    domain: "medications",
+    why: "One medication's dose ledger, behind `assertMedicationOwnership` against the resolved record; every intake query carries the record id. No cache. The rate bucket keys on the ACTOR.",
+  },
+  "app/api/medications/[id]/efficacy/route.ts": {
+    domain: "record",
+    why: "One medication's Effect view: the builder's own `findFirst({ id, userId })` is the ownership gate, and the series, labs, unit preferences and target bands it reads all belong to the resolved record. Declared at the whole record because it returns measurement series, lab history and the biomarker catalogue, which a medications-only grant does not cover. Descriptive numbers only, no model call, no cache. The rate bucket keys on the ACTOR.",
+  },
+  "app/api/medications/[id]/efficacy/target/route.ts": {
+    domain: "record",
+    why: "Which metric or lab the Effect view follows, behind the ownership guard; a pinned biomarker is looked up under the resolved record. Declares `\"guardian\"`: the owner or a managed profile's guardian, never an adult's delegate.",
+  },
+  "app/api/medications/[id]/courses/route.ts": {
+    domain: "medications",
+    why: "A medication's courses: the GET is a record read under the resolved id. Starting a course declares `\"guardian\"`: a managed profile's guardian runs its schedule, an adult's delegate edits the current window through the medication's PUT as before.",
+  },
+  "app/api/medications/[id]/courses/[courseId]/route.ts": {
+    domain: "medications",
+    why: 'Editing or removing one course, through the course service\'s ownership check against the resolved record. Both verbs declare `"guardian"`.',
   },
   "app/api/medications/[id]/ingredients/route.ts": {
     domain: "medications",
@@ -1264,6 +1376,10 @@ const DELEGABLE_ROUTES: Record<string, DelegableEntry> = {
     domain: "record",
     why: "The record's Today hero. Same family and same argument as the snapshot, assembled from already-cached values with no provider on the path; the `insights` module gate now resolves against the RECORD, so a delegate gets the hero only where the owner switched it on.",
   },
+  "app/api/daily/morning/route.ts": {
+    domain: "record",
+    why: "The record's morning read on the start page: one sentence and two cards from the record's own readings, by fixed rules, no provider on the path. Same family and same argument as the digest it sits beside; a switched-off module's facts are filtered by the loader against the RECORD's module map.",
+  },
   "app/api/gamification/achievements/route.ts": {
     domain: "record",
     why: "The record's badges, every one derived from the record's own history. Read-only in fact as well as in declaration since v1.35.3 moved the unlock INSERT onto the sweep job. Spans every module carrying a badge category, so it joins the snapshot and the digest in the per-module-scope re-examination.",
@@ -1284,6 +1400,10 @@ const DELEGABLE_ROUTES: Record<string, DelegableEntry> = {
     domain: "record",
     why: "The record's dashboard layout, read only. Settled by a fact rather than a preference: the snapshot already carries this layout and the client seeds the same cache cell from it, so an actor answer would put two people's arrangements in one key. The PUT and DELETE stay bare — a delegate adds to a record, never redecorates it.",
   },
+  "app/api/medications/resolved-slots/route.ts": {
+    domain: "medications",
+    why: "Every scheduled dose of the record's medications over at most 14 days, the batched form of the dose history: the medications, the intake rows and the takes' origin are all read under the resolved record id, through the same ledger as `dose-history`. No cache. The rate bucket keys on the ACTOR.",
+  },
   "app/api/medications/layout/route.ts": {
     domain: "medications",
     why: "The record's medication-list presentation, read only. The stored `order` is a list of the OWNER's medication ids and unknown ids are dropped at apply time, so the caller's own order resolves to nothing against the owner's cabinet. The PUT and DELETE stay bare, and this is the refusal a delegate can actually walk into, since `/medications` is a shared destination.",
@@ -1292,16 +1412,76 @@ const DELEGABLE_ROUTES: Record<string, DelegableEntry> = {
   // The document vault. Five reads admitted together for the reason the front
   // door's eight were: `/documents` carries `sharedRecord: true`, so the shell
   // offers the destination and every read behind it refused — the same failure
-  // v1.36.1 describes as fixed on `/`. Uploading, retyping, deleting, linking,
-  // indexing and every AI verb stay bare; the split is per-arm, because the
-  // resolver escalates a non-safe method to `"write"` on its own.
+  // v1.36.1 describes as fixed on `/`. The split is per-arm, because the
+  // resolver escalates a non-safe method to `"write"` on its own. #1403 —
+  // uploading, retyping, linking, deleting, restoring, the document AI
+  // actions and the review that confirms their values declare `"guardian"`:
+  // a managed profile's guardian runs the vault, an adult's share at any level
+  // does not. Those arms are frozen a second time in the guardian literal
+  // below. Delete now, share links and the document sources stay bare.
   "app/api/documents/inbound/route.ts": {
     domain: "documents",
-    why: "The record's document list. The GET never selects the encrypted blob column and scopes every predicate to the resolved user id; the POST upload beside it is not delegable and keeps `requireAuth()`.",
+    why: "The record's document list. The GET never selects the encrypted blob column and scopes every predicate to the resolved user id. The POST upload beside it declares `\"guardian\"`: only a managed profile's guardian uploads into somebody else's vault.",
   },
   "app/api/documents/inbound/[id]/route.ts": {
     domain: "documents",
-    why: "One document of the record with its staged facts and condition links, fetched under the resolved user id before anything is serialised. The PATCH and DELETE are edits and stay with the owner.",
+    why: "One document of the record with its staged facts and condition links, fetched under the resolved user id before anything is serialised. The PATCH and DELETE are edits and declare `\"guardian\"`: a managed profile's guardian makes them, an adult's delegate never does.",
+  },
+  "app/api/documents/inbound/[id]/restore/route.ts": {
+    domain: "documents",
+    why: "Bringing a deleted document back, under the resolved record. Declares `\"guardian\"` and nothing else: a managed profile's guardian replaces a bad scan and undoes a slip; an adult's delegate deleted nothing they could restore.",
+  },
+  "app/api/documents/inbound/deleted/route.ts": {
+    domain: "documents",
+    why: "Recently deleted, metadata only, for whoever may restore from it. A GET that declares `\"guardian\"` on purpose: an adult's delegate restores nothing, so they are not shown the owner's decisions in progress at any level.",
+  },
+  "app/api/documents/inbound/[id]/extract/route.ts": {
+    domain: "documents",
+    why: "Reading a document's values into staged facts, under the record's own `documentAi` capability and the provider the record resolves to (the operator's, for a managed profile). Declares `\"guardian\"` only: an adult's delegate starts no model work in somebody else's record.",
+  },
+  "app/api/documents/inbound/[id]/suggest/route.ts": {
+    domain: "documents",
+    why: 'A filing draft (title, kind, date) read by a model, written nowhere. Same capability, provider and egress re-check as extract; `"guardian"` only.',
+  },
+  "app/api/documents/inbound/[id]/summary/route.ts": {
+    domain: "documents",
+    why: 'A document\'s summary or transcribed text on request, optionally stored on the row. Same capability, provider and egress re-check as extract; `"guardian"` only.',
+  },
+  "app/api/documents/inbound/[id]/index/route.ts": {
+    domain: "documents",
+    why: 'Making one document searchable, and the lab staging that follows it. Same capability, provider and egress re-check as extract; `"guardian"` only.',
+  },
+  "app/api/documents/inbound/[id]/lab-values/route.ts": {
+    domain: "documents",
+    why: "Reading a lab report's values into staged facts by rule from the record's own stored text, with no model and no capability to ask. Owner-scoped load under the resolved user id, the same confirmed and partly-confirmed refusals as extract; `\"guardian\"` only, as staging writes into the record's review.",
+  },
+  "app/api/documents/inbound/reindex/route.ts": {
+    domain: "documents",
+    why: "Queueing the record's unindexed documents for search. The worker re-asks the record's capability before every read; `\"guardian\"` only.",
+  },
+  "app/api/documents/inbound/[id]/chat/route.ts": {
+    domain: "documents",
+    why: 'Asking about one document, grounded in its own text only, and the record\'s thread history. Same capability, provider and egress re-check as extract, its own rate bucket; `"guardian"` only.',
+  },
+  "app/api/documents/inbound/[id]/facts/[factId]/route.ts": {
+    domain: "documents",
+    why: 'Correcting a staged value before it is confirmed; nothing reaches a structured store here. `"guardian"` only, with an audit row naming the actor.',
+  },
+  "app/api/documents/inbound/[id]/confirm/route.ts": {
+    domain: "documents",
+    why: 'The one write path out of the staging area: approved values become the record\'s lab results, conditions or medications. Each fact is committed only into a section the grant opens, and the audit row names the actor. `"guardian"` only.',
+  },
+  "app/api/documents/inbound/capability/route.ts": {
+    domain: "documents",
+    why: 'Which document AI transport this record would use, without a model call; the vault needs it to offer the AI actions. `"guardian"`, because it describes actions only the owner or a guardian can take.',
+  },
+  "app/api/ai-runs/[id]/route.ts": {
+    domain: "documents",
+    why: 'Where one background document AI run stands, scoped to the record that queued it. A guardian who queued a read polls it here; `"guardian"`, the same people who can queue one.',
+  },
+  "app/api/documents/inbound/bulk/route.ts": {
+    domain: "documents",
+    why: 'The vault\'s selection actions — retype, link and unlink, delete, restore — batched under the resolved record, every id narrowed to it. Declares `"guardian"`, the same people as the single-document verbs it batches; the link targets are re-checked against the sections the grant opens.',
   },
   "app/api/documents/inbound/[id]/thumbnail/route.ts": {
     domain: "documents",
@@ -1375,6 +1555,10 @@ const DELEGABLE_ROUTES: Record<string, DelegableEntry> = {
     domain: "profile",
     why: "Reopening a deleted visit with its links intact. Reached only through this module's MANAGE arm; the argument for admitting it is the manage literal's reason line, and the entry here is what leg (a) freezes and leg (f) checks the section against.",
   },
+  "app/api/treatment-series/[id]/restore/route.ts": {
+    domain: "profile",
+    why: "Reopening a deleted treatment series; its sessions never lost the reference. Reached only through this module's MANAGE arm; the argument for admitting it is the manage literal's reason line, and the entry here is what leg (a) freezes and leg (f) checks the section against.",
+  },
   "app/api/practitioners/[id]/restore/route.ts": {
     domain: "profile",
     why: "Reopening a deleted address-book entry. Reached only through this module's MANAGE arm; the argument for admitting it is the manage literal's reason line, and the entry here is what leg (a) freezes and leg (f) checks the section against.",
@@ -1418,6 +1602,14 @@ const DELEGABLE_ROUTES: Record<string, DelegableEntry> = {
   "app/api/medications/[id]/glp1/route.ts": {
     domain: "medications",
     why: "Reading the titration history, the recent injections and the supply math, and recording a titration step. The READ arm joined the MANAGE one when the route was published: the write had resolved the record since v1.37.0 while the read still resolved the caller, so a manager could add a dose the history refused them — may write, may not read, which the model does not produce. The read is at the level `/inventory`, `/side-effects` and `/cadence` use for the same medication's data and is strictly narrower than the write already admitted; the argument for the write is the manage literal's reason line.",
+  },
+  "app/api/medications/[id]/glp1/dose-changes/route.ts": {
+    domain: "medications",
+    why: "Removing one titration step by its client id (#169), for a step a device removed before its upload answered. Reached only through this module's MANAGE arm, the level the create on `.../glp1` already asks; the argument for admitting it is the manage literal's reason line, and the entry here is what leg (a) freezes and leg (f) checks the section against.",
+  },
+  "app/api/medications/[id]/glp1/dose-changes/[doseChangeId]/route.ts": {
+    domain: "medications",
+    why: "Correcting and removing one titration step (#169). Reached only through this module's MANAGE arm, the level the create on `.../glp1` already asks; the argument for admitting it is the manage literal's reason line, and the entry here is what leg (a) freezes and leg (f) checks the section against.",
   },
   "app/api/medications/[id]/intake/[eventId]/route.ts": {
     domain: "medications",
@@ -1626,14 +1818,22 @@ const DELEGABLE_WRITE_ROUTES: Record<string, string> = {
     "Entering a reading. Both POST arms — single and batch — land rows under the resolved record; the safety-floor check, the reminder satisfaction and the rollup recompute all address the same record and are correct under substitution. The narrow ingest scope this route also names never reaches the substitution: it is refused a selector outright, so every row it writes is its own holder's.",
   "app/api/labs/route.ts":
     "Entering a lab result. The free-text path may mint a biomarker, and mints it into the RECORD's catalogue — a result added to somebody's record that left the marker on the helper's account would be worse than useless to the owner.",
+  "app/api/imaging/route.ts":
+    "Recording an imaging exam. The document ids the body may carry are re-narrowed to the resolved record by the link service before anything is filed, so a delegate cannot attach one record's report to another's exam.",
   "app/api/biomarkers/route.ts":
     "Adding an analyte to the record's catalogue. A name the record already tracks is the ordinary 409 from the same `(userId, name)` uniqueness the owner would hit themselves.",
   "app/api/illness/episodes/route.ts":
     "Opening an illness episode. The module gate runs against the RECORD before the write, so a delegate cannot create an episode inside a record whose owner switched the module off.",
   "app/api/symptoms/events/route.ts":
     "Logging a symptom occurrence. The definition and the episode the body names are looked up under the RECORD, and an episode must still be open, so a delegate cannot attach an occurrence to an episode the owner closed or to another record's.",
+  "app/api/seizures/events/route.ts":
+    "Recording a seizure, typically a guardian logging for a managed child with a timer running. The type and each rescue medication the body names are looked up under the RECORD. A rescue dose also writes an intake on the RECORD's as-needed medication through the medication's own intake path, which notifies the owner of a delegated dose exactly as marking it taken would; the consent copy for this section names that one write outside it.",
+  "app/api/seizures/events/[id]/rescue/route.ts":
+    "Adding a rescue dose to a seizure already recorded, for the carer who gave it after the timer stopped. Same lookups and the same intake write as the create.",
   "app/api/encounters/route.ts":
     "Filing a visit, or booking one. Every id the body may carry — the practitioner, the checkup it closes, the three link arrays — is re-narrowed to the resolved record before anything is written, so a delegate cannot attach one record's document to another's visit. Booking mints the appointment reminder under the RECORD, which is correct: it is the owner's appointment and the owner's channels that should be nudged about it.",
+  "app/api/treatment-series/route.ts":
+    "Starting a treatment series. The two practitioners and the condition the body names are re-narrowed to the resolved record before anything is written, so a delegate cannot point one record's series at another's address book or condition.",
   "app/api/practitioners/route.ts":
     "Adding a doctor or practice to the record's address book. Nothing is unique across accounts here by design, so a delegate adding a practice the owner already has produces a second row rather than a collision with somebody else's namespace.",
   "app/api/vaccinations/route.ts":
@@ -1723,6 +1923,11 @@ const DELEGABLE_MANAGE_ROUTES: Record<string, ManageEntry> = {
     conditions: ["C4"],
     why: "Editing and deleting a lab result. The delete soft-deletes with a restore route beside it; the edit takes C4.",
   },
+  "app/api/imaging/[id]/route.ts": {
+    domain: "labs",
+    conditions: ["C3", "C4"],
+    why: "Correcting and removing one imaging exam. The delete is hard, so C3 files the model, id, modality and day; the documents stay in the vault. C4 on the edit over the modality, day and side, the sealed text never quoted.",
+  },
   "app/api/labs/restore/route.ts": {
     domain: "labs",
     conditions: ["C1"],
@@ -1783,6 +1988,16 @@ const DELEGABLE_MANAGE_ROUTES: Record<string, ManageEntry> = {
     conditions: [],
     why: "Reopening a deleted visit with its links intact.",
   },
+  "app/api/treatment-series/[id]/route.ts": {
+    domain: "profile",
+    conditions: ["C4"],
+    why: "Editing, ending and deleting a treatment series; the delete soft-deletes and leaves every session standing as the visit it is. C4 on the edit: the count, the window and the kind are filed before and after, and the encrypted title and note deliberately are not.",
+  },
+  "app/api/treatment-series/[id]/restore/route.ts": {
+    domain: "profile",
+    conditions: [],
+    why: "Reopening a deleted treatment series; its sessions name it again.",
+  },
   "app/api/practitioners/[id]/route.ts": {
     domain: "profile",
     conditions: ["C4"],
@@ -1837,6 +2052,31 @@ const DELEGABLE_MANAGE_ROUTES: Record<string, ManageEntry> = {
     domain: "illness",
     conditions: ["C3", "C4"],
     why: "Correcting and removing one occurrence. The delete is hard, so C3 carries its time and intensity; C4 on the edit, the encrypted note named and never quoted.",
+  },
+  "app/api/seizures/events/[id]/route.ts": {
+    domain: "illness",
+    conditions: ["C3", "C4"],
+    why: "Adding details to, correcting and removing one seizure. The delete is hard, so C3 files its time, type id, count and how many intakes it undid; C4 on the edit over the plaintext scalars, the encrypted notes named and never quoted.",
+  },
+  "app/api/seizures/events/[id]/rescue/[doseId]/route.ts": {
+    domain: "illness",
+    conditions: ["C3", "C4"],
+    why: "Recording whether a rescue dose worked, correcting it, or removing it. The delete is hard and undoes the intake the dose wrote on the medication, so C3 names the medication and the time; C4 on the edit.",
+  },
+  "app/api/seizures/types/route.ts": {
+    domain: "illness",
+    conditions: [],
+    why: "Setting up a seizure type with its rescue plan on the record. Capped at twelve active types; the name and plan are encrypted and never filed.",
+  },
+  "app/api/seizures/types/[id]/route.ts": {
+    domain: "illness",
+    conditions: ["C3", "C4"],
+    why: "Editing, archiving and deleting a seizure type. A type any seizure names cannot be deleted, only archived, so no recorded seizure loses its type; C3 on the delete, C4 on the edit with the name and plan named, never quoted.",
+  },
+  "app/api/seizures/settings/route.ts": {
+    domain: "illness",
+    conditions: ["C4"],
+    why: "Setting the record's cluster rule. C4: the rule it had before is filed beside the new one.",
   },
   "app/api/mood-entries/route.ts": {
     domain: "mind",
@@ -1896,7 +2136,7 @@ const DELEGABLE_MANAGE_ROUTES: Record<string, ManageEntry> = {
   "app/api/medications/[id]/route.ts": {
     domain: "medications",
     conditions: ["C4", "C7"],
-    why: "Replacing a medication and its schedule. C4, and C7 because the previous cadence and the tombstoned pending slots are the only unrecoverable part. The DELETE beside it stays refused.",
+    why: "Replacing a medication and its schedule. C4, and C7 because the previous cadence and the tombstoned pending slots are the only unrecoverable part. The DELETE beside it follows the owner rule (`requireAuth`).",
   },
   "app/api/medications/[id]/courses/end/route.ts": {
     domain: "medications",
@@ -1937,6 +2177,16 @@ const DELEGABLE_MANAGE_ROUTES: Record<string, ManageEntry> = {
     domain: "medications",
     conditions: ["C1"],
     why: "Recording a titration step. C1.",
+  },
+  "app/api/medications/[id]/glp1/dose-changes/route.ts": {
+    domain: "medications",
+    conditions: ["C1", "C3"],
+    why: "Removing a titration step by its client id. The removal is hard and files the step's dose and date (C3); it burns the actor's bucket (C1).",
+  },
+  "app/api/medications/[id]/glp1/dose-changes/[doseChangeId]/route.ts": {
+    domain: "medications",
+    conditions: ["C1", "C3", "C4"],
+    why: "Correcting and removing a titration step. The correction files the previous dose, unit and date (C4); the removal is hard and files the step's dose and date (C3); both burn the actor's bucket (C1).",
   },
   "app/api/medications/[id]/intake/[eventId]/route.ts": {
     domain: "medications",
@@ -2162,6 +2412,87 @@ const GUARDIAN_ROUTES: Record<string, string> = {
     "The record's cycle calendar subscription (#1350): status, turning it on, its options, turning it off. A standing credential whose contents land in a third party's calendar cloud, so only the person the dates are about or the guardian of a managed profile may hold one; refused on an adult record at every grant level, MANAGE included. Cookie-only, fresh proof on the mint; the feed re-reads the grant and the marker on every fetch and a handover claim revokes it.",
   "app/api/cycle/feed-subscription/rotate/route.ts":
     "A new link for the record's cycle calendar subscription, the old one revoked in the same transaction (#1350). Same argument as the subscription route: owner or managed-profile guardian only, cookie-only, fresh proof.",
+  "app/api/settings/report-schedule/route.ts":
+    "The scheduled doctor report, a standing instruction that files a report into the record's vault every month, quarter or year. Only the person the record is about sets one, or the guardian of a managed profile, which has nobody who signs in to set it; refused on an adult record at every grant level, MANAGE included. The job re-checks both modules on every run.",
+  "app/api/emergency-card/route.ts":
+    "The emergency card. The person's own card for their own pocket, and for a managed profile (a child, a parent with dementia) the card its guardian carries for it. Refused on an adult record at every grant level: carrying another adult's emergency facts is that adult's decision.",
+  "app/api/emergency-card/offline/route.ts":
+    "The offline copy of the card, a file the holder keeps. The owner's own, or a managed profile's for its guardian; refused on an adult record at every grant level.",
+  "app/api/emergency-card/wallet/route.ts":
+    "The printed wallet card, with the QR code of the record's own link, in the printing person's language. The owner's own, or a managed profile's for its guardian; refused on an adult record at every grant level.",
+  "app/api/emergency-card/link/route.ts":
+    "The emergency card link, a standing URL credential printed on a card a stranger scans. Only the person the card is about, or the guardian of a managed profile, may make one; refused on an adult record at every grant level. Cookie-only, fresh proof of the person at the keyboard on the mint.",
+  "app/api/emergency-card/wallet/apple/route.ts":
+    "The emergency card's Apple Wallet pass (v1.50): its status, making it and withdrawing it. The pass carries its own standing URL credential in its QR code, so only the person the card is about, or the guardian of a managed profile, may make one; refused on an adult record at every grant level. Making and withdrawing are cookie-only, making needs a fresh proof; the status also answers the app's full-access token.",
+  "app/api/emergency-card/wallet/apple/pass/route.ts":
+    "The signed `.pkpass` of that pass, for the owner's Wallet or a managed profile's guardian. Same admission as the pass itself; cookie or the app's full-access token, refused on an adult record at every grant level.",
+  "app/api/emergency-card/wallet/apple/relay-hint/route.ts":
+    "The caller's no to the Wallet relay prompt on the card (v1.50). It writes only the caller's own interface flag, never the record; admitted wherever the card's Wallet action is, so a guardian on a managed profile's card can answer it there, and refused on an adult record at every grant level like the rest of the card.",
+  "app/api/emergency-card/wallet/apple/ready-push/dismiss/route.ts":
+    "The caller's no to the Wallet ready push (v1.50), reported by the app. It writes only the caller's own notification flag, never the record; admitted where the card's other Wallet routes are, and refused on an adult record at every grant level like the rest of the card.",
+  "app/api/onboarding/extras/route.ts":
+    "Presence only (counts, never contents) of the optional parts of a first setup, deprecated and removed in 2.0: the emergency card, care calendar and report schedule a managed profile's guardian holds, plus the person-only parts on one's own record. Read only. Refused on an adult record at every grant level.",
+  "app/api/care/feed-subscription/route.ts":
+    "The record's care calendar subscription (appointments, check-ups, booster dates), a standing URL credential whose contents land in a third party's calendar cloud. Like the cycle feed: the person the dates are about, or the guardian of a managed profile, whose appointments they keep; refused on an adult record at every grant level, MANAGE included. Cookie-only, fresh proof on the mint.",
+};
+
+/**
+ * #1403 — route modules whose arms declare `requireRecordAuth("guardian", …)`:
+ * a change only the record's owner or a managed profile's guardian may make.
+ *
+ * A subset of {@link DELEGABLE_ROUTES} (each is health data in a section, so
+ * the section column lives there) frozen a second time here, because the
+ * people it admits are a different set from every level above: a MANAGE grant
+ * on a record carrying the managed-profile marker, and nobody on an adult's
+ * record at any level. A route joining this list widens what a guardian may do
+ * and is the diff to review; a route that should have joined it and declared
+ * `"manage"` instead would open the vault to every adult manager, which is
+ * what leg (g) and `domain-write-support-guard.test.ts` would show.
+ *
+ * Every member with a mutating guardian arm files its rows through
+ * `auditLog`, for the reason the write literal states: the actor column is the
+ * only trail of who did it.
+ */
+const DELEGABLE_GUARDIAN_ROUTES: Record<string, string> = {
+  "app/api/documents/inbound/route.ts":
+    "The vault upload. The file lands on the resolved record, counts against its quota, and the AI work it queues follows the record's capability under the guardian's authority. The importer's `documents:write` token is refused under any selector before a grant is read.",
+  "app/api/documents/inbound/[id]/route.ts":
+    "Renaming, retyping, re-dating and re-linking a document, and moving it to Recently deleted. Links are narrowed to the record and re-checked against the sections the grant opens.",
+  "app/api/documents/inbound/[id]/restore/route.ts":
+    "Restoring a deleted document, through the shared restore with its duplicate check and import-ledger cleanup.",
+  "app/api/documents/inbound/deleted/route.ts":
+    "The list the restore is chosen from. Read only; it writes nothing and so files nothing.",
+  "app/api/documents/inbound/bulk/route.ts":
+    "The batched form of the single-document verbs above, one audit row per batch.",
+  "app/api/documents/inbound/[id]/extract/route.ts":
+    "Reading a document's values into staged facts. The record's capability, consent and provider, the egress re-check on the pick, the record's budget.",
+  "app/api/documents/inbound/[id]/suggest/route.ts":
+    "A filing draft from a model, written nowhere.",
+  "app/api/documents/inbound/[id]/summary/route.ts":
+    "A summary or the transcribed text, on request.",
+  "app/api/documents/inbound/[id]/index/route.ts":
+    "Making one document searchable, and the lab staging it continues into.",
+  "app/api/documents/inbound/[id]/lab-values/route.ts":
+    "Reading a lab report's values by rule into staged facts, from the record's stored text; no model, no egress.",
+  "app/api/documents/inbound/reindex/route.ts":
+    "Queueing the record's unindexed documents; the worker re-checks the record's capability.",
+  "app/api/documents/inbound/[id]/chat/route.ts":
+    "Asking about one document, and reading the record's threads about it.",
+  "app/api/documents/inbound/[id]/facts/[factId]/route.ts":
+    "Correcting a staged value before confirmation.",
+  "app/api/documents/inbound/[id]/confirm/route.ts":
+    "Confirming staged values into the record's labs, conditions or medications, per section the grant opens.",
+  "app/api/documents/inbound/capability/route.ts":
+    "The AI transport probe the vault needs to offer the actions. Read only.",
+  "app/api/ai-runs/[id]/route.ts":
+    "Polling a background run the guardian queued. Read only.",
+  // #1408 -- a managed profile's guardian runs its medication schedule.
+  "app/api/medications/[id]/courses/route.ts":
+    "Starting a course on the resolved record, through the course service that re-projects the medication's window in the same transaction. Audited; the row names the guardian.",
+  "app/api/medications/[id]/courses/[courseId]/route.ts":
+    "Editing or removing one course, the same service and the same audit as the start.",
+  "app/api/medications/[id]/efficacy/target/route.ts":
+    "Pinning or clearing what the Effect view follows. Audited on both arms; the row names the guardian.",
 };
 
 /**
@@ -2184,6 +2515,10 @@ const ACTOR_ROUTES: Record<string, string> = {
     "The way back out. Every other route refuses under a switch, so if this one did too a browser could enter a record and never leave it. It reads and writes exactly one row — the caller's own session — renders nothing of the owner's, and grants nothing: the account it stamps is validated against a live grant first, and the stamp is re-checked on every request after.",
   "app/api/auth/me/route.ts":
     "The app shell reads it on every boot, including while a switch is on: the switcher, the banner naming whose record is open, and the route back out all bind this payload. Every field it returns is the caller's own — their preferences, their modules, their identity — and the one field about the switch says only which records they may open and which they are inside. It reads no row of the owner's, and its `accountAccess` block grants nothing: the resolver re-checks the grant on every delegated request regardless of what this payload said a moment ago.",
+  "app/api/auth/me/dismissed-hints/route.ts":
+    "The one-time hints the person has put away. `/api/auth/me` publishes the list from the caller's own row, so the write lands on the same row: written to the record's, a guardian's closed hint would come back on reload and the profile's list would hold choices nobody reads. It reads and writes the caller's row only and reveals nothing of the owner's.",
+  "app/api/auth/me/show-nav-counts/route.ts":
+    "Whether the person's navigation shows its counts. Read on `/api/auth/me` from the caller's own row, so written there too; under a switch it changes the guardian's chrome, not a setting of the record.",
   "app/api/auth/me/locale/route.ts":
     "The UI language belongs to the person reading the screen, never to the record on it. Under a record scope this would transplant a delegate's choice onto the owner's row and send the owner's cron mail in a language they may not read. It has to keep working rather than merely refuse safely: the switcher's mount-time backfill fires on every page load, including the shared dashboard.",
   "app/api/settings/module-list-layout/route.ts":
@@ -2311,8 +2646,65 @@ const ACTOR_ROUTES: Record<string, string> = {
  *
  * The Insights presence read joins the record list and the manage literal:
  * the tab strip's gate over the overview, counts and flags only. 277 -> 279.
+ *
+ * The seizure diary (#1368) adds fifteen: eight modules on the
+ * record list in `illness`, the seizure and rescue-dose creates on the write
+ * literal, and the seizure, rescue-dose and type edits/deletes, the type
+ * create and the cluster rule on the manage literal. 279 -> 294.
+ *
+ * Correcting and removing a GLP-1 dose step joins the manage literal: the
+ * step's PATCH and DELETE. With the diary, 279 -> 296.
+ *
+ * #1403 -- a managed profile's guardian runs the vault: the restore, the
+ * Recently deleted list and the bulk actions join the record list, and the
+ * new guardian literal holds the five modules with a `"guardian"` arm.
+ * 279 -> 287.
+ *
+ * #1403 -- the guardian finishes what an upload starts: the document AI
+ * actions, the staged-fact edit and confirm, the AI transport probe and the
+ * background-run poll join the record list and the guardian literal.
+ * 287 -> 307.
+ *
+ * Together, the diary, the dose step and the vault: 279 -> 324.
+ *
+ * #1408 -- a managed profile's medication detail page: the compliance, dose
+ * history and Effect reads join the record list, and the course writes and
+ * the Effect target join both the record list and the guardian literal.
+ * 324 -> 333.
+ *
+ * The care calendar subscription joins the actor list: its feed is only ever
+ * the caller's own. 333 -> 334.
+ *
+ * The energy balance read joins the record list, read-only. 334 -> 335.
+ *
+ * The emergency card's four routes join the actor list: the card, its
+ * offline copy, its wallet PDF and its link are only ever the caller's own.
+ * 336 -> 340.
+ *
+ * Removing a titration step by its client id joins the record list and the
+ * manage literal. 340 -> 342.
+ *
+ * 1.49: the getting-started checklist's optional-row presence read joins the
+ * guardian list. 342 -> 343.
+ *
+ * Reading a lab report's values by rule, with no model (`lab-values`), joins
+ * the record list and the guardian list. 352 -> 354.
+ *
+ * The context marks on metric charts (`insights/context`) join the record
+ * list. 354 -> 355.
+ *
+ * The dismissed hints and the navigation counts join the actor list: both are
+ * read on `/api/auth/me` from the caller's own row, so both are written
+ * there. 358 -> 360.
+ *
+ * #1615 reached the managed profile's guardian through the owner rule
+ * (`requireAuth`), so the medication DELETE and the custom category and
+ * symptom edits join no list here.
+ *
+ * Imaging exams (#1672) join the record, write and manage lists: the list and
+ * detail routes, the create arm, and the edit and delete. 360 -> 364.
  */
-const FROZEN_ENTRY_COUNT = 279;
+const FROZEN_ENTRY_COUNT = 366;
 
 /**
  * The two surfaces that authenticate a Bearer token outside `requireAuth` —
@@ -2782,6 +3174,7 @@ describe("every frozen entry carries a reason", () => {
         ([rel, entry]): [string, string] => [rel, entry.why],
       ),
       ...Object.entries(DELEGABLE_WRITE_ROUTES),
+      ...Object.entries(DELEGABLE_GUARDIAN_ROUTES),
       ...Object.entries(GUARDIAN_ROUTES),
       ...Object.entries(ACTOR_ROUTES),
     ];
@@ -2951,7 +3344,7 @@ describe("(e) the delegable write set is frozen", () => {
     for (const rel of remainder) {
       const needs = recordNeeds(rel);
       expect(
-        needs.has("read") || needs.has("manage"),
+        needs.has("read") || needs.has("manage") || needs.has("guardian"),
         `${rel} resolves no record level at all`,
       ).toBe(true);
       expect(needs.has("write"), `${rel} writes without being listed`).toBe(
@@ -3090,7 +3483,7 @@ describe("(g) the MANAGE route set is frozen", () => {
 
   it("keeps the admitted mutation inventory complete and discoverable", () => {
     expect(ADMITTED_MUTATING_HANDLERS.length).toBeGreaterThan(0);
-    expect(ADMITTED_MUTATING_HANDLERS.length).toBe(93);
+    expect(ADMITTED_MUTATING_HANDLERS.length).toBe(113);
 
     const expected = ADMITTED_MUTATING_HANDLERS.map(
       ({ handlerModule, action, level }) =>
@@ -3370,19 +3763,11 @@ describe("(g) the MANAGE route set is frozen", () => {
       comprehensiveModules.some((m) => callsSymbol(m, "probeProviderPresence")),
     ).toBe(true);
     for (const m of comprehensiveModules) {
-      for (const name of [
-        "resolveProvider",
-        "resolveProviderChain",
-        "probeProviderChain",
-      ]) {
+      for (const name of ["resolveProviderChain", "probeProviderChain"]) {
         expect(callsSymbol(m, name), `${m} calls ${name}`).toBe(false);
       }
     }
-    for (const name of [
-      "resolveProvider",
-      "resolveProviderChain",
-      "probeProviderChain",
-    ]) {
+    for (const name of ["resolveProviderChain", "probeProviderChain"]) {
       const resolver = functionSource("lib/ai/provider.ts", name);
       expect(resolver.length, `${name} not found`).toBeGreaterThan(0);
       expect(resolver, `${name} ignores sharing authority`).toContain(
@@ -3543,15 +3928,89 @@ describe("(h) the guardian route set is frozen", () => {
     expect(guardian).toContain(GUARDIAN_RESOLVER);
     expect(guardian).toContain("managedProfileAt");
 
-    // …and the record resolver must NOT read it. The two resolvers differ in
-    // exactly this fact, so a marker check that drifted into the delegable
-    // path would make the fence meaningless while every list still agreed.
+    // …and the record resolver must NOT read it on the read, write and
+    // manage paths. The two resolvers differ in exactly this fact, so a marker
+    // check that drifted into the delegable path would make the fence
+    // meaningless while every list still agreed. #1403 — the one exception is
+    // the `"guardian"` need, whose admission lives in its own function and is
+    // reached from exactly one branch; leg (j) reads that function.
     const record = functionSource(
       guardModuleOf(RECORD_RESOLVER),
       RECORD_RESOLVER,
     );
     expect(record.length).toBeGreaterThan(0);
     expect(record).not.toContain("managedProfileAt");
+    expect(record.match(/admitGuardianNeed\(/g)).toHaveLength(1);
+    expect(record).toMatch(
+      /if \(need === "guardian"\) \{[^}]*admitGuardianNeed\(domain\)/,
+    );
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* (j) the guardian-need set                                                  */
+/* -------------------------------------------------------------------------- */
+
+describe("(j) the guardian-need route set is frozen", () => {
+  it("equals the frozen guardian-need list", () => {
+    const scanned = routeModules();
+    expect(scanned.length).toBeGreaterThan(ROUTE_MODULE_FLOOR);
+
+    // The evidence the matcher works: `recordNeeds` is the same function that
+    // produces the large read set leg (g) measures, so a blinded matcher fails
+    // there loudly before this one can agree with itself.
+    expect(
+      scanned.filter((rel) => recordNeeds(rel).has("read")).length,
+    ).toBeGreaterThan(20);
+
+    const guarding = scanned.filter((rel) => recordNeeds(rel).has("guardian"));
+    expect(guarding.length).toBeGreaterThan(0);
+    expect(guarding).toEqual(Object.keys(DELEGABLE_GUARDIAN_ROUTES).sort());
+  });
+
+  it("is a subset of the delegable set, every member in a frozen section", () => {
+    for (const rel of Object.keys(DELEGABLE_GUARDIAN_ROUTES)) {
+      expect(DELEGABLE_ROUTES, rel).toHaveProperty([rel]);
+    }
+  });
+
+  it("declares guardian on a verb handler, and every mutating one audits", () => {
+    let mutating = 0;
+    for (const rel of Object.keys(DELEGABLE_GUARDIAN_ROUTES)) {
+      const verbs = resolverVerbsIn(rel, "guardian");
+      expect(
+        verbs.length,
+        `${rel} declares guardian outside a handler`,
+      ).toBeGreaterThan(0);
+      if (verbs.some((verb) => MUTATING_VERBS.has(verb))) {
+        mutating += 1;
+        expect(
+          handlerCallsSymbol(rel, "auditLog"),
+          `${rel} never calls auditLog`,
+        ).toBe(true);
+        expect(
+          handlerDirectAuditWrites(rel),
+          `${rel} writes an audit row without the helper`,
+        ).toEqual([]);
+      }
+    }
+    // Non-zero: the leg above is about the mutating members — the upload,
+    // edit/delete, restore, bulk, the AI actions, the fact edit and confirm.
+    expect(mutating).toBeGreaterThanOrEqual(4);
+  });
+
+  it("the guardian need gates on the grant level and the marker", () => {
+    // The anchor, as leg (h) anchors the guardian resolver: the literal means
+    // "a managed profile's guardian and nobody else", and that is only true
+    // while the admission reads both the MANAGE level and the marker.
+    const admission = functionSource(
+      guardModuleOf(RECORD_RESOLVER),
+      "admitGuardianNeed",
+    );
+    expect(admission.length).toBeGreaterThan(0);
+    expect(admission).toContain('grantAllows(grant, "manage")');
+    expect(admission).toContain("managedProfileAt");
+    expect(admission).toContain("grantCoversDomain(grant, domain)");
   });
 });
 
@@ -3615,5 +4074,42 @@ describe("the guard is quiet on the tree it was written against", () => {
       expect(namesSymbol(rel, ACTOR_RESOLVER), rel).toBe(false);
       expect(namesSymbol(rel, GUARDIAN_RESOLVER), rel).toBe(false);
     }
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* A record's standing link has a guardian path                               */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The class behind the emergency card, the care calendar feed and the report
+ * schedule shipping as actor routes: a new surface that hands out something
+ * standing for a record (a calendar feed, a link a stranger scans) was
+ * declared "the caller's own" without asking whether a managed profile, which
+ * has nobody who signs in, could ever get one. The cycle feed had already
+ * answered it (`requireGuardianAuth`).
+ *
+ * So every route module that mints a URL credential (`mint…Token(`) for a
+ * record resolves through the guardian resolver. A future one that means to
+ * serve only the caller's own account names its reason here.
+ */
+const OWN_ACCOUNT_TOKEN_MINTS: Record<string, string> = {};
+
+describe("a route that mints a standing link for a record", () => {
+  it("resolves through the guardian resolver", () => {
+    const minting = routeModules().filter((rel) =>
+      /\bmint[A-Z]\w*Token\s*\(/.test(readSourceText(join(SRC, rel))),
+    );
+    // The cycle feed, its rotation, the care feed and the emergency card link.
+    expect(minting.length).toBeGreaterThanOrEqual(4);
+    const offenders = minting.filter(
+      (rel) =>
+        !(rel in OWN_ACCOUNT_TOKEN_MINTS) &&
+        !(rel in GUARDIAN_ROUTES && namesSymbol(rel, GUARDIAN_RESOLVER)),
+    );
+    expect(
+      offenders,
+      "A record's standing link is the owner's or a managed profile's guardian's: resolve through requireGuardianAuth and list the route in GUARDIAN_ROUTES.",
+    ).toEqual([]);
   });
 });

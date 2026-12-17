@@ -4,6 +4,12 @@ import { NextRequest } from "next/server";
 // Every module is on for the aggregate assertions below; the gate's own
 // behaviour (which cards a disabled module drops) is pinned in the sibling
 // `module-gate.test.ts`.
+// The month-over-month trend reads the rollup tier; it is proven against
+// Postgres in tests/integration/dashboard-tile-trend.test.ts. Here the cards
+// keep their sparkline trend.
+vi.mock("@/lib/dashboard/summary/month-trend", () => ({
+  withMonthTrends: async (_userId: string, cards: unknown[]) => cards,
+}));
 vi.mock("@/lib/modules/gate", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/modules/gate")>();
   return {
@@ -30,6 +36,9 @@ vi.mock("@/lib/db", () => ({
       // Shared meds-today builder — latest non-skipped intake per
       // medication (next-due re-anchor for rolling cadences).
       groupBy: vi.fn(),
+      // The dose ledger: the newest take before the window, when the tile
+      // resolves a single medication (`anchorOfOne`). No earlier take here.
+      findFirst: vi.fn(async () => null),
     },
     medication: {
       // v1.4.39 — projection source for the today's-
@@ -903,16 +912,19 @@ describe("GET /api/dashboard/summary", () => {
     ) => {
       const a = args as {
         where: { OR?: unknown };
-        select?: { medicationId?: boolean };
+        select?: { medicationId?: boolean; takenAt?: boolean };
       };
       if (a.where.OR) return Promise.resolve([]) as never;
       // The existence probe asks for `(medicationId, scheduledFor)`;
-      // the tally read asks for `(takenAt, skipped)`.
-      if (a.select?.medicationId) return Promise.resolve([]) as never;
+      // the tally read also asks for `(takenAt, skipped)`.
+      if (a.select?.medicationId && !a.select.takenAt) {
+        return Promise.resolve([]) as never;
+      }
       return Promise.resolve([
         {
           takenAt: null,
           skipped: false,
+          scheduledFor: new Date(),
         },
       ]) as never;
     }) as never);
@@ -1060,7 +1072,9 @@ describe("GET /api/dashboard/summary", () => {
         ]) as never;
       }
       // Today tally read — the pre-existing pending row.
-      return Promise.resolve([{ takenAt: null, skipped: false }]) as never;
+      return Promise.resolve([
+        { takenAt: null, skipped: false, scheduledFor },
+      ]) as never;
     }) as never);
 
     const res = await callGet(makeReq());
@@ -1083,8 +1097,13 @@ describe("GET /api/dashboard/summary", () => {
       const a = args as { where: { OR?: unknown } };
       if (!a.where.OR) {
         return Promise.resolve([
-          { takenAt: new Date(), skipped: false },
-          { takenAt: null, skipped: false },
+          // A take on its slot, a minute after the slot instant.
+          {
+            takenAt: new Date(),
+            skipped: false,
+            scheduledFor: new Date(Date.now() - 60_000),
+          },
+          { takenAt: null, skipped: false, scheduledFor: new Date() },
         ]) as never;
       }
       return Promise.resolve([]) as never;
@@ -1153,6 +1172,17 @@ describe("GET /api/dashboard/summary — mood + BMI cards", () => {
       .metrics;
   }
 
+  /** A session, a 180 cm profile and the weight rows `computeBmi` reads. */
+  function mockBmiInputs(weights: Array<{ value: number; measuredAt: Date }>) {
+    vi.mocked(getSession).mockResolvedValue(SESSION_OK as never);
+    vi.mocked(prisma.user.findUnique).mockResolvedValue({
+      dateOfBirth: new Date("1986-01-01"),
+      gender: null,
+      heightCm: 180,
+    } as never);
+    vi.mocked(prisma.measurement.findMany).mockResolvedValue(weights as never);
+  }
+
   it("emits a mood card from the canonical daily series", async () => {
     vi.mocked(getSession).mockResolvedValue(SESSION_OK as never);
     vi.mocked(buildMoodDailySeries).mockResolvedValue({
@@ -1217,18 +1247,19 @@ describe("GET /api/dashboard/summary — mood + BMI cards", () => {
   });
 
   it("emits a BMI card computed from the profile height and latest weight", async () => {
-    vi.mocked(getSession).mockResolvedValue(SESSION_OK as never);
-    // 180 cm profile.
-    vi.mocked(prisma.user.findUnique).mockResolvedValue({
-      dateOfBirth: new Date("1986-01-01"),
-      gender: null,
-      heightCm: 180,
-    } as never);
     // `computeBmi` reads recent weight rows through `measurement.findMany`.
     // 81 kg at 1.80 m => 25.0.
-    vi.mocked(prisma.measurement.findMany).mockResolvedValue([
+    mockBmiInputs([
       { value: 81, measuredAt: new Date("2026-07-03T08:00:00.000Z") },
-    ] as never);
+    ]);
+    // The card's figure is the weight card's latest reading.
+    vi.mocked(prisma.$queryRaw).mockResolvedValueOnce([
+      {
+        type: "WEIGHT",
+        value: 81,
+        measured_at: new Date("2026-07-03T08:00:00.000Z"),
+      },
+    ]);
 
     const res = await callGet(makeReq());
     expect(res.status).toBe(200);
@@ -1239,6 +1270,57 @@ describe("GET /api/dashboard/summary — mood + BMI cards", () => {
     expect(bmi?.latestValue).toBe(25);
     expect(bmi?.titleKey).toBe("dashboard.metric.title.bmi");
     expect(bmi?.unitKey).toBe("dashboard.metric.unit.bmi");
+  });
+
+  it("derives every BMI figure from the weight card's own reads", async () => {
+    // BMI is weight over a constant. The card used to re-read the raw weight
+    // rows, so its sparkline was a run of single readings (here 78, 84, 81)
+    // while the weight card beside it drew the daily means (80, 81).
+    const today = new Date(Date.now() - 3_600_000);
+    const yesterday = new Date(today.getTime() - 86_400_000);
+    mockBmiInputs([
+      { value: 81, measuredAt: today },
+      { value: 84, measuredAt: yesterday },
+      { value: 78, measuredAt: yesterday },
+    ]);
+    vi.mocked(readAllTimeCounts).mockResolvedValue([
+      { type: "WEIGHT", count: 3 },
+    ]);
+    vi.mocked(prisma.$queryRaw)
+      .mockResolvedValueOnce([
+        { type: "WEIGHT", value: 81, measured_at: today },
+      ])
+      .mockResolvedValueOnce([
+        {
+          type: "WEIGHT",
+          bucket_start: yesterday,
+          mean: 81,
+          count: 2,
+          sum_value: null,
+        },
+        {
+          type: "WEIGHT",
+          bucket_start: today,
+          mean: 81,
+          count: 1,
+          sum_value: null,
+        },
+      ])
+      .mockResolvedValueOnce([]);
+
+    const res = await callGet(makeReq());
+    expect(res.status).toBe(200);
+    const cards = cardsOf(await res.json());
+    const weight = cards.find((c) => c.kind === "weight");
+    const bmi = cards.find((c) => c.kind === "bmi");
+
+    // 81 kg at 1.80 m => 25.0, for the reading and for both daily means.
+    expect(weight?.sparkline).toEqual([81, 81]);
+    expect(bmi?.sparkline).toEqual([25, 25]);
+    expect(bmi?.latestValue).toBe(25);
+    expect(bmi?.trend).toBe(weight?.trend);
+    expect(bmi?.updatedAt).toBe(weight?.updatedAt);
+    expect(bmi?.allTimeCount).toBe(weight?.allTimeCount);
   });
 
   it("omits the BMI card when the profile carries no height", async () => {

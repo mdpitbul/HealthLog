@@ -11,14 +11,14 @@ setup.
 
 ## Create a key
 
-1. Open [Garmin Connect → Settings → Personal API](https://connect.garmin.com/app/settings/personalApiToken).
+1. Open [Garmin Connect > Settings > Personal API](https://connect.garmin.com/app/settings/personalApiToken).
 2. Create a key and choose how long it stays valid: 30, 90, 180 days or one
    year.
 3. Copy it right away. Garmin shows the key once.
 
 ## Connect
 
-Open **Settings → Integrations → Garmin**, paste the key, and pick the same
+Open **Settings > Integrations > Garmin**, paste the key, and pick the same
 validity you chose in Garmin Connect. HealthLog checks the key with Garmin
 before storing anything, so a mistyped or revoked key is refused on the spot.
 The key is stored encrypted at rest and is never shown again, logged or sent
@@ -56,6 +56,7 @@ refusal that passes on its own clears without you doing anything.
 | Step distance                                                         | `WALKING_RUNNING_DISTANCE` | m             |
 | Floors climbed                                                        | `FLIGHTS_CLIMBED`          | flights       |
 | Active calories                                                       | `ACTIVE_ENERGY_BURNED`     | kcal          |
+| Resting calories                                                      | `BASAL_ENERGY_BURNED`      | kcal          |
 | Resting heart rate                                                    | `RESTING_HEART_RATE`       | bpm           |
 | All-day average stress level                                          | `STRESS_LEVEL`             | 0–100         |
 | Body Battery (the day's high)                                         | `BODY_BATTERY`             | 0–100         |
@@ -66,6 +67,7 @@ refusal that passes on its own clears without you doing anything.
 | Overnight HRV (RMSSD)                                                 | `HRV_RMSSD`                | ms            |
 | Weight, BMI, body fat, body water, muscle and bone mass, visceral fat | the body-composition types | kg, %, rating |
 | Activities                                                            | workouts                   |               |
+| Heart rate over each new activity, from its original file             | the workout's series       | bpm           |
 | Logged period days                                                    | the cycle tracker          |               |
 
 Notes:
@@ -75,6 +77,13 @@ Notes:
 - Stress and Body Battery are Garmin's own scores and keep types of their own.
   They are not mixed into HealthLog's computed stress score.
 - Days you did not wear the watch import nothing, not zeros.
+- Steps, floors, distance, active and resting calories arrive as one total
+  per day; the Personal API has no hourly figures for them. "Today so far"
+  on Insights therefore sets today's total, as last synced, against your
+  usual full day instead of what is usual by this hour.
+- The breathing rate is the night's average from the sleep summary. Garmin's
+  all-day respiration is not imported, so daytime breathing never mixes into
+  the overnight rate the sleep views show.
 - Period days are only added on days you have not logged yourself; your own
   entries are never changed. Cycles Garmin only predicts are not imported.
 - Weigh-ins are read back to the start of Garmin Connect, also from before
@@ -85,8 +94,31 @@ Notes:
   when you track none, for example) is skipped, does not count as an error,
   and is listed under **Details for a bug report** on the card.
 - When the same data also arrives through Apple Health or Health Connect, the
-  source order in **Settings → Sources** decides which one a chart shows.
+  source order in **Settings > Sources** decides which one a chart shows.
   Garmin ranks with the other watches.
+
+## Heart rate over an activity
+
+The activity list gives a summary per workout: duration, distance, energy,
+average and peak heart rate. The curve over the session is only in the
+activity's original FIT file, which the Personal API serves as well. After
+each hourly sync, HealthLog downloads the files of activities that arrived
+in the last day (up to five per run), reads them with the same importer as
+the **Activity file (FIT)** card, and adds the heart-rate, speed, power and
+cadence series to the Garmin workout, together with the figures the watch
+computed for the session (recovery time, sweat loss, training load and the
+running dynamics). A figure Garmin's summary already carried, such as the
+training effect, keeps Garmin's value. The workout itself is still the
+summary Garmin sent. The GPS track in the file is kept only when **Workout
+routes** is switched on.
+
+A file Garmin does not serve, or one that cannot be read, is skipped and not
+asked for again that day; a refusal of the downloads does not count as a
+sync error. Activities from before you connected keep their summary only.
+To add the curve to one of them, export it in Garmin Connect (**Export
+original**) and drop the ZIP onto the **Activity file (FIT)** card: it finds
+the Garmin workout and adds the curve there instead of creating a second one.
+See [Data import](./data-import.md#4-activity-files-fit).
 
 ## What the Personal API does not carry
 

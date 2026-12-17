@@ -37,6 +37,9 @@ describe("prisma migrations — numeric prefixes are unique", () => {
     const prefixes = new Map<string, string[]>();
     for (const entry of readdirSync(MIGRATIONS_DIR, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
+      // Already deployed on this fork before upstream allocated its own 0499.
+      // Prisma keys the ledger by the full name; keep the applied name intact.
+      if (entry.name === "0499_document_visit_drafts") continue;
       const match = NUMBERED_MIGRATION.exec(entry.name);
       if (!match) continue;
       const prefix = match[1];
@@ -58,6 +61,10 @@ describe("prisma migrations — numeric prefixes are unique", () => {
             .join("\n")}`
         : undefined,
     ).toEqual([]);
+  });
+
+  it("keeps the deployed fork migration unchanged", () => {
+    expect(readdirSync(MIGRATIONS_DIR)).toContain("0499_document_visit_drafts");
   });
 
   it("finds the migration set (guards against a broken directory path)", () => {

@@ -130,7 +130,7 @@ export function BiomarkerManager() {
             {range
               ? `${t("labs.referenceLabel")} ${withLabUnit(range, marker.unit)}`
               : t("labs.biomarker.noRange")}
-            {marker.panel ? ` · ${marker.panel}` : ""}
+            {marker.panel ? `, ${marker.panel}` : ""}
           </p>
           {marker.aliases && marker.aliases.length > 0 ? (
             <p
@@ -203,7 +203,6 @@ export function BiomarkerManager() {
         <EmptyState
           icon={<FlaskConical className="size-6" />}
           title={t("labs.biomarker.emptyTitle")}
-          description={t("labs.biomarker.emptyDescription")}
           action={
             <Button onClick={openNew}>{t("labs.biomarker.defineFirst")}</Button>
           }
@@ -220,7 +219,7 @@ export function BiomarkerManager() {
 
           {hidden.length > 0 ? (
             <div className="space-y-2">
-              <p className="text-muted-foreground text-xs font-medium tracking-wide uppercase">
+              <p className="text-muted-foreground text-xs font-medium">
                 {t("labs.biomarker.hiddenSection")}
               </p>
               <ul className="space-y-2">{hidden.map(renderRow)}</ul>
@@ -239,14 +238,13 @@ export function BiomarkerManager() {
               size="sm"
               variant="outline"
               onClick={() => setMergeOpen(true)}
-              className="min-h-11 sm:min-h-9"
               data-slot="biomarker-merge-open"
             >
               <Merge className="h-4 w-4" />
               {t("labs.merge.open")}
             </Button>
           ) : null}
-          <Button size="sm" onClick={openNew} className="min-h-11 sm:min-h-9">
+          <Button size="sm" onClick={openNew}>
             <Plus className="h-4 w-4" />
             {t("labs.biomarker.define")}
           </Button>

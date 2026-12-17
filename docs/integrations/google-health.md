@@ -2,19 +2,23 @@
 
 HealthLog reads Fitbit, Pixel Watch and Fitbit Air data through the **Google
 Health API** (`health.googleapis.com/v4`), the successor to the classic Fitbit
-Web API. Google ended support for the classic Fitbit Web API on 30 September
-2026 and turns it off on **30 October 2026**
-([migration guide](https://developers.google.com/health/migration)); from that
-day HealthLog's `fitbit` connection stops syncing and keeps what it imported.
-Fitbit access/refresh tokens do not carry over, so every account consents once
-more through Google OAuth. This integration is that path.
+Web API.
+
+> **Coming from the Fitbit integration?** Google turned the classic Fitbit Web
+> API off on 30 October 2026
+> ([migration guide](https://developers.google.com/health/migration)), and
+> HealthLog v1.48.0 removed the integration that used it. Everything it
+> imported stays: charts, exports, backups and the doctor report keep it,
+> still marked as Fitbit. To keep Fitbit and Pixel data coming, connect Google
+> Health as described below. Google asks for consent once more, because the
+> old Fitbit tokens cannot be carried over. On Android, a
+> [Health Connect export](health-connect.md) works too, since the Fitbit app
+> writes to Health Connect.
 
 The OAuth app is a **Google Cloud** OAuth client, not a Fitbit developer-console
 app. Credentials are brought **per user**: each user registers their own Google
 Cloud OAuth client and pastes the client id/secret into Settings. The internal
-integration key is `google-health`; it runs alongside the classic `fitbit`
-integration without touching it. For the classic connection (a developer app
-registered on the Fitbit side), see [fitbit.md](./fitbit.md).
+integration key is `google-health`.
 
 > **Beta.** Field mapping is still being verified against live Google Health
 > accounts, so some values may be missing or shift in a later update.
@@ -35,16 +39,35 @@ Two honest limits, set by the API itself:
 There is **no webhook** at launch: Google Health syncs on the safety-net cron
 pull, the same model as Oura and Polar.
 
+## Before you start: the Google account needs a Google Health profile
+
+The Google account you connect must already have an active Google Health
+profile. It gets one when its owner signs in to the Google Health mobile app
+with that Google account and either creates a profile there or migrates an
+existing Fitbit account to it. A classic Fitbit login that has not been
+migrated to a Google account is not visible to the API.
+
+Without that profile, Google's consent screen still completes, but the first
+API call answers `400 FAILED_PRECONDITION` with the reason
+`ACCOUNT_NOT_LINKED` ("The account is not linked to Google Health"). HealthLog
+then returns to Settings with "The token exchange with Google failed" and
+stores no connection. Create or migrate the profile in the app, then click
+**Connect with Google** again. If Google shows "Can't use Fitbit with this
+Google Account", the email address is still registered as a classic Fitbit
+account and needs migrating first. Sources:
+[Troubleshooting](https://developers.google.com/health/troubleshooting),
+[error catalog](https://developers.google.com/health/reference/rest/v4/errors).
+
 ## 1. Create a Google Cloud project and enable the Health API
 
 1. In the **Google Cloud console** (<https://console.cloud.google.com>) create a
    project (or pick an existing one).
-2. Under **APIs & Services → Library**, find and **enable the Google Health
+2. Under **APIs & Services > Library**, find and **enable the Google Health
    API** for that project.
 
 ## 2. Configure the OAuth consent screen — keep it in "Testing"
 
-1. Under **APIs & Services → OAuth consent screen**, configure the screen for
+1. Under **APIs & Services > OAuth consent screen**, configure the screen for
    the project.
 2. Leave the publishing status on **Testing**. This is the deliberate choice for
    a self-hoster: a Testing-mode client avoids Google verification and the
@@ -60,7 +83,7 @@ every Google Health scope is Restricted.
 
 ## 3. Create a "Web Server" OAuth client
 
-1. Under **APIs & Services → Credentials**, create an **OAuth 2.0 Client ID** of
+1. Under **APIs & Services > Credentials**, create an **OAuth 2.0 Client ID** of
    type **Web application** (a "Web Server" client).
 2. **Authorized redirect URI:**
    `https://your-instance.example.com/api/google-health/callback`
@@ -94,10 +117,10 @@ a **planned** future addition, not a current option — there is no reader for t
 yet, so no scope is requested for either. When that support lands the runbook
 will document how to opt in; until then leave them out of your OAuth client.
 
-## 5. Wire the credentials in Settings → Integrations
+## 5. Wire the credentials in Settings > Integrations
 
 Credentials are stored per user, not in `.env`. Sign in as the target user, open
-**Settings → Integrations → Google Health**, and paste the Client ID and Client
+**Settings > Integrations > Google Health**, and paste the Client ID and Client
 Secret. They are encrypted AES-256-GCM at rest.
 
 ## 6. Connect
@@ -113,6 +136,10 @@ The resolved `redirect_uri` is asserted at connect time to be absolute, `https`
 when `GOOGLE_HEALTH_REDIRECT_URI` is set alongside `NEXT_PUBLIC_APP_URL` — to
 share its origin. A misconfigured value fails closed rather than redirecting
 elsewhere.
+
+Set `NEXT_PUBLIC_APP_URL` exactly once in `.env`: when the variable appears
+twice, the later line wins, and a stale value there sends Google's callback to
+the wrong address.
 
 ## Optional instance env var
 
@@ -305,7 +332,7 @@ triggers the verification + CASA requirements above.)
 
 If Google Health and another source (Withings, WHOOP, Apple Health) both supply
 the same vital — resting heart rate, blood oxygen, respiratory rate — the source
-priority ladder in **Settings → Source priority** decides which one wins
+priority ladder in **Settings > Source priority** decides which one wins
 per metric.
 
 ## Disconnect

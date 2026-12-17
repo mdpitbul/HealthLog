@@ -12,6 +12,12 @@ vi.mock("@/lib/db", () => ({
   },
 }));
 
+// A zone change queues the supplement nutrient recompute; nothing here is
+// about that job.
+vi.mock("@/lib/medications/ingredients/recompute-job", () => ({
+  enqueueSupplementNutrientRecompute: vi.fn(async () => ({ queued: true })),
+}));
+
 vi.mock("@/lib/auth/audit", () => ({
   auditLog: vi.fn().mockResolvedValue(undefined),
 }));
@@ -19,6 +25,11 @@ vi.mock("@/lib/auth/audit", () => ({
 import { applyProfileUpdate as applyWithProof } from "../profile-update";
 import { DISPLAY_NAME_MAX_LENGTH } from "@/lib/validations/display-name";
 import { onboardingCompleteSchema } from "@/lib/validations/onboarding";
+
+import {
+  expectPrototypesUntouched,
+  snapshotPrototypes,
+} from "../../../../tests/property/prototype-keys";
 
 /** These suites are about validation and the email budget, not the proof:
  *  every call is made as an owner who has just proved themselves. */
@@ -111,11 +122,25 @@ describe("applyProfileUpdate date of birth", () => {
     );
   });
 
-  it("clears on null and leaves the column alone for a string that names no date", async () => {
+  it("clears on null and refuses a string that names no date", async () => {
     await applyProfileUpdate(USER_ID, { dateOfBirth: null });
     expect(writtenDateOfBirth()).toBeNull();
     vi.mocked(prisma.user.update).mockClear();
-    await applyProfileUpdate(USER_ID, { dateOfBirth: "2012-02-30" });
+    const result = await applyProfileUpdate(USER_ID, {
+      dateOfBirth: "2012-02-30",
+    });
+    expect(result.ok).toBe(false);
+    expect(vi.mocked(prisma.user.update)).not.toHaveBeenCalled();
+  });
+
+  it("refuses a day after today and still saves the other fields", async () => {
+    const result = await applyProfileUpdate(USER_ID, {
+      dateOfBirth: "2999-01-01",
+      heightCm: 180,
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.rejectedFields?.map((f) => f.path)).toEqual(["dateOfBirth"]);
     expect(writtenDateOfBirth()).toBeUndefined();
   });
 });
@@ -203,13 +228,19 @@ describe("applyProfileUpdate display name", () => {
   it("takes a name the setup flow accepts, at the same bound", () => {
     const name = "x".repeat(DISPLAY_NAME_MAX_LENGTH);
     expect(
-      onboardingCompleteSchema.shape.displayName.safeParse(name).success,
+      onboardingCompleteSchema("Europe/Berlin").shape.displayName.safeParse(
+        name,
+      ).success,
     ).toBe(true);
     expect(
-      onboardingCompleteSchema.shape.displayName.safeParse(`${name}x`).success,
+      onboardingCompleteSchema("Europe/Berlin").shape.displayName.safeParse(
+        `${name}x`,
+      ).success,
     ).toBe(false);
     // Only spaces reaches the route as "", which it leaves unset.
-    expect(onboardingCompleteSchema.shape.displayName.parse("   ")).toBe("");
+    expect(
+      onboardingCompleteSchema("Europe/Berlin").shape.displayName.parse("   "),
+    ).toBe("");
   });
 });
 
@@ -321,6 +352,27 @@ describe("applyProfileUpdate partial-field save", () => {
     expect("gender" in arg.data).toBe(false);
   });
 
+  // A body key the schema does not declare is dropped on the salvage path
+  // too, whatever its name: a key that names a member of every plain object
+  // ("constructor", "__proto__") used to be looked up as a field schema.
+  it.each(["__proto__", "constructor", "toString", "hasOwnProperty"])(
+    "drops an undeclared %s key while salvaging the valid fields",
+    async (key) => {
+      const before = snapshotPrototypes();
+      const body = JSON.parse(
+        `{"heightCm": 180, "gender": "male", ${JSON.stringify(key)}: {"heightCm": 1}}`,
+      ) as unknown;
+      const result = await applyProfileUpdate(USER_ID, body);
+      expect(result.ok).toBe(true);
+      const arg = vi.mocked(prisma.user.update).mock.calls[0][0] as {
+        data: Record<string, unknown>;
+      };
+      expect(arg.data.heightCm).toBe(180);
+      expect(Object.hasOwn(arg.data, key)).toBe(false);
+      expectPrototypesUntouched(before);
+    },
+  );
+
   it("omits `rejectedFields` entirely when every touched field is valid", async () => {
     const result = await applyProfileUpdate(USER_ID, {
       heightCm: 175,
@@ -392,9 +444,14 @@ describe("applyProfileUpdate top-level error message", () => {
 
 describe("applyProfileUpdate email conflict", () => {
   it("carries an errorCode alongside the specific 409 message", async () => {
-    vi.mocked(prisma.user.findUnique).mockResolvedValue({
-      id: "someone-else",
-    } as never);
+    // The email budget answers first, then the case-blind address probe.
+    const rows = (value: unknown) =>
+      value as unknown as Awaited<ReturnType<typeof prisma.$queryRaw>>;
+    vi.mocked(prisma.$queryRaw)
+      .mockResolvedValueOnce(
+        rows([{ count: 1, reset_at: new Date(Date.now() + 60_000) }]),
+      )
+      .mockResolvedValueOnce(rows([{ id: "someone-else" }]));
 
     const result = await applyProfileUpdate(USER_ID, {
       email: "taken@example.com",

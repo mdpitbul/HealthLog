@@ -27,6 +27,15 @@ import { reasoningEffortFor } from "@/lib/ai/reasoning-effort";
 import { forgetProviderHealth } from "@/lib/ai/provider-health-ledger";
 import type { ProviderChainType } from "@/lib/ai/provider-chain";
 import { clearStatusNegativeWindows } from "@/lib/insights/status-negative-window";
+import {
+  coachBudgetsAfterWrite,
+  parseCoachBudgets,
+} from "@/lib/ai/coach/coach-budgets";
+import { Prisma } from "@/generated/prisma/client";
+import { withUserRowLock } from "@/lib/user-row-lock";
+
+/** The client a settings read or write goes through: the row lock's. */
+type Db = Pick<Prisma.TransactionClient, "user">;
 
 export const dynamic = "force-dynamic";
 
@@ -39,22 +48,46 @@ const USER_SETTINGS_PROVIDERS: readonly ProviderChainType[] = [
 ];
 
 /**
- * Write the changed provider settings. #1279 — and start background work
- * afresh: it skips a provider the health ledger benched, and a status note
- * waits out its negative window, so without this a fixed setup would sit out
- * a pause the old one earned.
+ * #1279 — after the changed provider settings are written, start background
+ * work afresh: it skips a provider the health ledger benched, and a status
+ * note waits out its negative window, so without this a fixed setup would sit
+ * out a pause the old one earned.
  */
-async function saveProviderSettings(
-  userId: string,
-  updates: Record<string, unknown>,
-): Promise<void> {
-  await prisma.user.update({ where: { id: userId }, data: updates });
+async function startProviderWorkAfresh(userId: string): Promise<void> {
   await Promise.all([
     ...USER_SETTINGS_PROVIDERS.map((providerType) =>
       forgetProviderHealth({ userId, providerType }),
     ),
     clearStatusNegativeWindows(userId),
   ]);
+}
+
+/** Whether a stored or requested provider value is the Local provider. */
+function isLocal(provider: string | null | undefined): boolean {
+  return (provider ?? "").toUpperCase() === "LOCAL";
+}
+
+/**
+ * #1417 — the column `model` writes: the model of the provider this request
+ * saves, which is Local's own column when that is Local and the shared one
+ * otherwise. The provider is the one in the body, or the saved one when the
+ * body names none.
+ */
+async function modelColumn(
+  db: Db,
+  userId: string,
+  requested: string | null | undefined,
+): Promise<"aiLocalModel" | "aiModel"> {
+  const provider =
+    requested !== undefined
+      ? requested
+      : (
+          await db.user.findUnique({
+            where: { id: userId },
+            select: { aiProvider: true },
+          })
+        )?.aiProvider;
+  return isLocal(provider) ? "aiLocalModel" : "aiModel";
 }
 
 export const GET = apiHandler(async () => {
@@ -66,7 +99,8 @@ export const GET = apiHandler(async () => {
     select: {
       aiProvider: true,
       aiModel: true,
-      aiBaseUrl: true,
+      aiLocalBaseUrl: true,
+      aiLocalModel: true,
       aiAnthropicKeyEncrypted: true,
       aiLocalKeyEncrypted: true,
       aiOpenaiKeyEncrypted: true,
@@ -78,6 +112,7 @@ export const GET = apiHandler(async () => {
       aiResponseTimeoutSeconds: true,
       // #1126 — the reasoning settings live on the chain entries.
       aiProviderChain: true,
+      aiCoachBudgets: true,
       // v1.38.19 — a managed profile is never the party that gives
       // consent for itself; the offer below has to know.
       managedProfileAt: true,
@@ -157,8 +192,13 @@ export const GET = apiHandler(async () => {
 
   return apiSuccess({
     provider: u?.aiProvider ?? null,
-    model: u?.aiModel ?? null,
-    baseUrl: u?.aiBaseUrl ?? null,
+    // The selected provider's model: Local's own column when Local is
+    // selected, the shared one otherwise (#1417).
+    model: (isLocal(u?.aiProvider) ? u?.aiLocalModel : u?.aiModel) ?? null,
+    // The Local provider's base URL and model, whichever provider is
+    // selected, so the Local card always shows what is saved for it.
+    baseUrl: u?.aiLocalBaseUrl ?? null,
+    localModel: u?.aiLocalModel ?? null,
     aiAvailable,
     managedBy,
     hasAnthropicKey: Boolean(u?.aiAnthropicKeyEncrypted),
@@ -184,6 +224,11 @@ export const GET = apiHandler(async () => {
       u?.aiProviderChain,
       "openai-compatible",
     ),
+    // The Coach budget of each self-hosted provider, clamped as a turn
+    // reads it; a field it does not carry runs on the built-in value.
+    localCoachBudget: parseCoachBudgets(u?.aiCoachBudgets).local ?? null,
+    compatCoachBudget:
+      parseCoachBudgets(u?.aiCoachBudgets)["openai-compatible"] ?? null,
     // v1.38.19 — see the block above. A tri-state and two booleans;
     // no count, no timestamp and no other account is inferable from them.
     serverProviderHealth,
@@ -201,6 +246,7 @@ export const GET = apiHandler(async () => {
  * provider absent from the chain, holds the value.
  */
 async function chainAfterReasoningSave(
+  db: Db,
   userId: string,
   body: Pick<
     z.infer<typeof aiProviderPatchSchema>,
@@ -208,7 +254,7 @@ async function chainAfterReasoningSave(
   >,
   pickedNow: unknown,
 ): Promise<unknown> {
-  const current = await prisma.user.findUnique({
+  const current = await db.user.findUnique({
     where: { id: userId },
     select: { aiProviderChain: true, aiProvider: true },
   });
@@ -235,6 +281,133 @@ async function chainAfterReasoningSave(
   return serializeProviderChain(parseProviderChain(chain)) !== before
     ? chain
     : undefined;
+}
+
+/** The four stored provider keys: the slot the audit names, the body
+ *  field, and the column. */
+function keySlotsOf(body: z.infer<typeof aiProviderPatchSchema>) {
+  return [
+    ["anthropic", body.anthropicKey, "aiAnthropicKeyEncrypted"],
+    ["openai", body.openaiKey, "aiOpenaiKeyEncrypted"],
+    ["local", body.localKey, "aiLocalKeyEncrypted"],
+    ["openai-compatible", body.compatKey, "aiCompatKeyEncrypted"],
+  ] as const;
+}
+
+/**
+ * The Coach budgets column after the body's budget fields, or undefined when
+ * the body carries none. Local and the gateway share one column; each write
+ * merges into what is stored, and an empty result clears it.
+ */
+async function coachBudgetsAfterPatch(
+  db: Db,
+  userId: string,
+  body: Pick<
+    z.infer<typeof aiProviderPatchSchema>,
+    "localCoachBudget" | "compatCoachBudget"
+  >,
+): Promise<unknown> {
+  if (
+    body.localCoachBudget === undefined &&
+    body.compatCoachBudget === undefined
+  ) {
+    return undefined;
+  }
+  const stored = await db.user.findUnique({
+    where: { id: userId },
+    select: { aiCoachBudgets: true },
+  });
+  let next: unknown = stored?.aiCoachBudgets ?? null;
+  if (body.localCoachBudget !== undefined) {
+    next = coachBudgetsAfterWrite(next, "local", body.localCoachBudget);
+  }
+  if (body.compatCoachBudget !== undefined) {
+    next = coachBudgetsAfterWrite(
+      next,
+      "openai-compatible",
+      body.compatCoachBudget,
+    );
+  }
+  return next === null ? Prisma.DbNull : next;
+}
+
+/** A key slot value that removes the stored key. */
+function isKeyRemoval(value: string | null | undefined): boolean {
+  return value === null || value === "";
+}
+
+/**
+ * Merge the read-dependent fields into `updates` and write them.
+ *
+ * The model column, the Coach budgets and the reasoning settings are read
+ * from the row and merged before the write, and the budgets and the reasoning
+ * settings are documents another field of which a second save may be writing
+ * at the same moment (the Local form and the gateway form, or the chain
+ * editor). The reads and the write run under the account's row lock, so each
+ * save reads what the one before it committed. Returns null when the body
+ * carried nothing to save, otherwise the stored keys a removal names (read
+ * before the write, for the audit) and whether a write happened.
+ */
+async function saveUnderRowLock(
+  userId: string,
+  body: z.infer<typeof aiProviderPatchSchema>,
+  updates: Record<string, unknown>,
+) {
+  const reasoningTouched =
+    body.localReasoningEffort !== undefined ||
+    body.compatReasoningEffort !== undefined;
+  return withUserRowLock(userId, async (tx) => {
+    if (body.model !== undefined) {
+      updates[await modelColumn(tx, userId, body.provider)] =
+        body.model === null ? null : body.model.trim() || null;
+    }
+
+    const coachBudgets = await coachBudgetsAfterPatch(tx, userId, body);
+    if (coachBudgets !== undefined) updates.aiCoachBudgets = coachBudgets;
+
+    if (reasoningTouched) {
+      const chain = await chainAfterReasoningSave(
+        tx,
+        userId,
+        body,
+        updates.aiProvider,
+      );
+      if (chain !== undefined) updates.aiProviderChain = chain;
+    }
+
+    if (Object.keys(updates).length === 0 && !reasoningTouched) return null;
+
+    // #1417 — Local's base URL and model are NOT cleared when another
+    // provider is selected. They used to be, because the URL column read as
+    // shared; that wiped a working Local setup whenever the gateway was saved,
+    // and a Local entry in a chain lost its address with it. A cloud key
+    // cannot reach the address: only the Local resolution reads
+    // `aiLocalBaseUrl` (`src/lib/ai/provider.ts`, frozen by
+    // `local-endpoint-isolation.test.ts`).
+
+    // A stored provider key is a credential: setting or removing one is
+    // audited like every other credential change, with the slot it went into
+    // and never the value. A removal used to leave no trace at all. Clearing a
+    // slot that held no key removes nothing and is not audited, so the slots a
+    // removal names are read before the write.
+    const storedKeys = keySlotsOf(body).some(([, value]) => isKeyRemoval(value))
+      ? await tx.user.findUnique({
+          where: { id: userId },
+          select: {
+            aiAnthropicKeyEncrypted: true,
+            aiOpenaiKeyEncrypted: true,
+            aiLocalKeyEncrypted: true,
+            aiCompatKeyEncrypted: true,
+          },
+        })
+      : null;
+
+    const wrote = Object.keys(updates).length > 0;
+    if (wrote) {
+      await tx.user.update({ where: { id: userId }, data: updates });
+    }
+    return { storedKeys, wrote };
+  });
 }
 
 export const PATCH = apiHandler(async (request: NextRequest) => {
@@ -290,13 +463,9 @@ export const PATCH = apiHandler(async (request: NextRequest) => {
       body.provider === null || body.provider === "" ? null : body.provider;
   }
 
-  if (body.model !== undefined) {
-    updates.aiModel = body.model === null ? null : body.model.trim() || null;
-  }
-
   if (body.baseUrl !== undefined) {
     if (body.baseUrl === null || body.baseUrl === "") {
-      updates.aiBaseUrl = null;
+      updates.aiLocalBaseUrl = null;
     } else {
       const trimmed = body.baseUrl.trim();
       // SSRF guard: by default reject private/internal hostnames so a
@@ -314,15 +483,14 @@ export const PATCH = apiHandler(async (request: NextRequest) => {
           { errorCode: "ai_provider.private_host" },
         );
       }
-      updates.aiBaseUrl = trimmed;
+      updates.aiLocalBaseUrl = trimmed;
     }
   }
 
   // ── v1.33.1 (#470) — the OpenAI-compatible gateway's three fields ──
-  // Deliberately a separate block from `baseUrl` above: that column is shared
-  // with LOCAL and is cleared when the provider switches away from it. This
-  // one belongs to a single provider and to no other, which is what keeps the
-  // OpenAI key from ever being sendable to a user-supplied host.
+  // Deliberately a separate block from `baseUrl` above: each address belongs
+  // to a single provider and to no other, which is what keeps the OpenAI key
+  // from ever being sendable to a user-supplied host.
   if (body.compatBaseUrl !== undefined) {
     if (body.compatBaseUrl === null || body.compatBaseUrl === "") {
       updates.aiCompatBaseUrl = null;
@@ -348,32 +516,11 @@ export const PATCH = apiHandler(async (request: NextRequest) => {
       body.compatModel === null ? null : body.compatModel.trim() || null;
   }
 
-  if (body.compatKey !== undefined) {
-    updates.aiCompatKeyEncrypted =
-      body.compatKey === null || body.compatKey === ""
-        ? null
-        : encrypt(body.compatKey.trim());
-  }
-
-  if (body.anthropicKey !== undefined) {
-    updates.aiAnthropicKeyEncrypted =
-      body.anthropicKey === null || body.anthropicKey === ""
-        ? null
-        : encrypt(body.anthropicKey.trim());
-  }
-
-  if (body.localKey !== undefined) {
-    updates.aiLocalKeyEncrypted =
-      body.localKey === null || body.localKey === ""
-        ? null
-        : encrypt(body.localKey.trim());
-  }
-
-  if (body.openaiKey !== undefined) {
-    updates.aiOpenaiKeyEncrypted =
-      body.openaiKey === null || body.openaiKey === ""
-        ? null
-        : encrypt(body.openaiKey.trim());
+  // Each key slot: `null` / `""` clears it, anything else is encrypted.
+  for (const [, value, column] of keySlotsOf(body)) {
+    if (value === undefined) continue;
+    updates[column] =
+      value === null || value === "" ? null : encrypt(value.trim());
   }
 
   // ── v1.22 (#89) — response timeout (seconds) ──────────────────
@@ -383,72 +530,21 @@ export const PATCH = apiHandler(async (request: NextRequest) => {
     updates.aiResponseTimeoutSeconds = body.responseTimeoutSeconds;
   }
 
-  const reasoningTouched =
-    body.localReasoningEffort !== undefined ||
-    body.compatReasoningEffort !== undefined;
-  if (reasoningTouched) {
-    const chain = await chainAfterReasoningSave(
-      user.id,
-      body,
-      updates.aiProvider,
-    );
-    if (chain !== undefined) updates.aiProviderChain = chain;
-  }
-
-  if (Object.keys(updates).length === 0 && !reasoningTouched) {
+  const keySlots = keySlotsOf(body);
+  const saved = await saveUnderRowLock(user.id, body, updates);
+  if (saved === null) {
     return apiError("No valid fields", 422, {
       errorCode: "ai_provider.no_fields",
     });
   }
-
-  // When the provider switches away from LOCAL, drop any stored
-  // `aiBaseUrl`. The column is shared across providers, so without
-  // this a user who once configured LOCAL → http://192.168.x.x and
-  // then switched to OPENAI/ANTHROPIC would have their cloud key
-  // sent to that URL on the next request. Only LOCAL legitimately
-  // uses a custom base URL.
-  if (
-    typeof updates.aiProvider === "string" &&
-    updates.aiProvider !== "LOCAL" &&
-    !("aiBaseUrl" in updates)
-  ) {
-    updates.aiBaseUrl = null;
-  }
-
-  // A stored provider key is a credential: setting or removing one is
-  // audited like every other credential change, with the slot it went into
-  // and never the value. A removal used to leave no trace at all. Clearing a
-  // slot that held no key removes nothing and is not audited, so the slots a
-  // removal names are read before the write.
-  const keySlots = [
-    ["anthropic", body.anthropicKey, "aiAnthropicKeyEncrypted"],
-    ["openai", body.openaiKey, "aiOpenaiKeyEncrypted"],
-    ["local", body.localKey, "aiLocalKeyEncrypted"],
-    ["openai-compatible", body.compatKey, "aiCompatKeyEncrypted"],
-  ] as const;
-  const isRemoval = (value: string | null | undefined) =>
-    value === null || value === "";
-  const storedKeys = keySlots.some(([, value]) => isRemoval(value))
-    ? await prisma.user.findUnique({
-        where: { id: user.id },
-        select: {
-          aiAnthropicKeyEncrypted: true,
-          aiOpenaiKeyEncrypted: true,
-          aiLocalKeyEncrypted: true,
-          aiCompatKeyEncrypted: true,
-        },
-      })
-    : null;
-
-  if (Object.keys(updates).length > 0) {
-    await saveProviderSettings(user.id, updates);
-  }
+  const { storedKeys } = saved;
+  if (saved.wrote) await startProviderWorkAfresh(user.id);
 
   for (const [slot, value, column] of keySlots) {
     if (value === undefined) continue;
-    if (isRemoval(value) && storedKeys?.[column] == null) continue;
+    if (isKeyRemoval(value) && storedKeys?.[column] == null) continue;
     await auditLog(
-      isRemoval(value)
+      isKeyRemoval(value)
         ? "user.ai-provider.key.remove"
         : "user.ai-provider.key.set",
       {

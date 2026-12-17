@@ -29,6 +29,7 @@ import {
   encounterStatusText,
 } from "./encounter-labels";
 import { TileHeader } from "@/components/insights/tile-header";
+import { sessionText } from "./treatment-series-labels";
 
 /** The two statuses worth calling out on a row; the rest the section implies. */
 function isNoteworthy(status: EncounterStatus): boolean {
@@ -121,7 +122,7 @@ export function VisitCard({
                 const value = encounter.clinical?.[key];
                 return value ? (
                   <p key={key} className="line-clamp-2">
-                    <span className="text-muted-foreground">
+                    <span>
                       {t(`visitExtraction.fields.${key}`)}:{" "}
                     </span>
                     {value}
@@ -147,6 +148,26 @@ export function VisitCard({
               data-slot="visit-card-body-site"
             >
               {site}
+            </p>
+          ) : null}
+
+          {encounter.series ? (
+            <p
+              className="text-foreground line-clamp-1 text-sm"
+              data-slot="visit-card-series"
+            >
+              {[
+                encounter.series.title,
+                encounter.series.sessionNumber
+                  ? sessionText(
+                      t,
+                      encounter.series.sessionNumber,
+                      encounter.series.plannedSessions,
+                    )
+                  : null,
+              ]
+                .filter(Boolean)
+                .join(", ")}
             </p>
           ) : null}
 

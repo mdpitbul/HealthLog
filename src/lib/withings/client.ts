@@ -44,7 +44,7 @@ export const MEASURE_TYPE_MAP: Record<
   // v1.4.25 — VO2 max from the ScanWatch family. Withings reports
   // mL/(kg·min) directly, matching the canonical DB unit.
   123: { type: "VO2_MAX" },
-  // ── v1.4.25 W5d — Withings full coverage ──
+  // ── v1.4.25 — Withings full coverage ──
   // Body composition expansion (Body+, Body Cardio, Body Comp, Body
   // Scan ship these values on every measurement). All canonical kg.
   5: { type: "FAT_FREE_MASS" }, // Fat-free mass
@@ -103,22 +103,36 @@ export function withingsNextOffset(
  * `measTypes` narrows the request to a subset of `MEASURE_TYPE_MAP` (the sync
  * leaves out what the account's API plan refuses); omitted, every mapped type
  * is asked for.
+ *
+ * `updatedSince` asks for the groups created or changed in the Withings cloud
+ * after that instant (`lastupdate`), whatever their measure date. That is the
+ * filter an incremental sync needs: a cuff or scale that reaches the cloud
+ * through the phone hours later keeps its original measure date, so a
+ * `startdate` window that follows the sync watermark never sees it. Withings
+ * documents `lastupdate` as an alternative to `startdate` / `enddate`, so
+ * when it is given the measure-date bounds are not sent.
  */
 export async function fetchMeasurements(
   accessToken: string,
   startDate?: Date,
   endDate?: Date,
-  opts: { measTypes?: readonly number[] } = {},
+  opts: { measTypes?: readonly number[]; updatedSince?: Date } = {},
 ): Promise<WithingsMeasure[]> {
   const baseParams: Record<string, string> = {
     action: "getmeas",
     meastypes: (opts.measTypes ?? WITHINGS_MEASTYPES).join(","),
   };
-  if (startDate) {
-    baseParams.startdate = String(Math.floor(startDate.getTime() / 1000));
-  }
-  if (endDate) {
-    baseParams.enddate = String(Math.floor(endDate.getTime() / 1000));
+  if (opts.updatedSince) {
+    baseParams.lastupdate = String(
+      Math.floor(opts.updatedSince.getTime() / 1000),
+    );
+  } else {
+    if (startDate) {
+      baseParams.startdate = String(Math.floor(startDate.getTime() / 1000));
+    }
+    if (endDate) {
+      baseParams.enddate = String(Math.floor(endDate.getTime() / 1000));
+    }
   }
 
   const walk = await walkPages<number, WithingsMeasure>(
@@ -170,8 +184,12 @@ export async function fetchMeasurements(
         for (const m of group.measures) {
           const mapping = MEASURE_TYPE_MAP[m.type];
           if (!mapping) continue;
-          // Withings stores value * 10^unit (unit is usually negative)
-          const value = m.value * Math.pow(10, m.unit);
+          // Withings stores value * 10^unit (unit is usually negative). A
+          // negative unit divides by an exact power of ten: Math.pow(10, -4)
+          // and (10, -5) are a last bit off on Node 22, which moves a value
+          // on a half to the other side of importValue's rounding.
+          const value =
+            m.unit < 0 ? m.value / 10 ** -m.unit : m.value * 10 ** m.unit;
           items.push({
             type: mapping.type,
             value: importValue(value),

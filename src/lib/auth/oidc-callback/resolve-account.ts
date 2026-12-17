@@ -11,6 +11,12 @@
  *
  * A refusal names the reason the callback redirects with.
  */
+import * as firstAccount from "@/lib/auth/setup-token";
+import {
+  findUserIdByEmail,
+  findUserIdByUsername,
+} from "@/lib/auth/identity-lookup";
+import { isP2002 } from "@/lib/prisma-errors";
 import { prisma } from "@/lib/db";
 import type { User } from "@/generated/prisma/client";
 import { annotate } from "@/lib/logging/context";
@@ -56,14 +62,10 @@ async function refreshDisplayEmail(
   ) {
     return user;
   }
-  const emailTaken = await prisma.user.findFirst({
-    where: {
-      email: { equals: displayEmail, mode: "insensitive" },
-      NOT: { id: user.id },
-    },
-    select: { id: true },
+  const emailTaken = await findUserIdByEmail(displayEmail, {
+    excludeId: user.id,
   });
-  if (emailTaken) return user;
+  if (emailTaken !== null) return user;
   return prisma.user.update({
     where: { id: user.id },
     data: { email: displayEmail },
@@ -97,19 +99,13 @@ async function registrationOpen(): Promise<boolean> {
  * racing a password first registration is serialised against the same lock,
  * so only one ADMIN can ever be minted.
  */
-async function provision(
+async function createProvisionedUser(
   subject: OidcSubject & { email: string },
+  username: string,
+  timezone: string,
+  setupProven: boolean,
 ): Promise<User> {
-  const username = await deriveUniqueUsername(subject.email, (candidate) =>
-    prisma.user
-      .findUnique({ where: { username: candidate } })
-      .then((u: unknown) => u !== null),
-  );
-  // Same server-default resolution the register route uses: an
-  // SSO-provisioned account has no registration form to carry the
-  // browser-detected timezone.
-  const timezone = await resolveServerDefaultTimezone();
-  const user = await prisma.$transaction(async (tx) => {
+  return prisma.$transaction(async (tx) => {
     // `pg_advisory_xact_lock` returns void, which the client cannot
     // deserialize as a column; selecting FROM it yields a plain int row.
     await tx.$queryRaw`
@@ -117,6 +113,9 @@ async function provision(
       FROM pg_advisory_xact_lock(hashtextextended('register:first-admin', 0))
     `;
     const priorUsers = await tx.user.count();
+    // The first account becomes the admin: only a browser that showed the
+    // setup token may create it, as with the password registration.
+    firstAccount.claimIfFirst(priorUsers, setupProven);
     const role = priorUsers === 0 ? "ADMIN" : "USER";
     return tx.user.create({
       data: {
@@ -130,11 +129,49 @@ async function provision(
       },
     });
   });
-  await auditLog("auth.oidc.provisioned", {
-    userId: user.id,
-    ipAddress: subject.ip,
-  });
-  return user;
+}
+
+async function provision(
+  subject: OidcSubject & { email: string },
+  setupProven: boolean,
+): Promise<User> {
+  // Same server-default resolution the register route uses: an
+  // SSO-provisioned account has no registration form to carry the
+  // browser-detected timezone.
+  const timezone = await resolveServerDefaultTimezone();
+  // The name is checked regardless of case, like the unique key it is held
+  // to (migration 0517). A second login that takes the same name between
+  // the check and the insert loses on the key, and the name is derived
+  // again, so it takes the next free suffix instead of failing the sign-in.
+  for (let attempt = 0; ; attempt += 1) {
+    const username = await deriveUniqueUsername(
+      subject.email,
+      async (candidate) => (await findUserIdByUsername(candidate)) !== null,
+    );
+    let user: User;
+    try {
+      user = await createProvisionedUser(
+        subject,
+        username,
+        timezone,
+        setupProven,
+      );
+    } catch (err) {
+      const nameTaken =
+        isP2002(err) && (await findUserIdByUsername(username)) !== null;
+      if (!nameTaken || attempt >= 4) throw err;
+      continue;
+    }
+    await auditLog("auth.oidc.provisioned", {
+      userId: user.id,
+      ipAddress: subject.ip,
+    });
+    // The first account, as the password registration does it: the setup
+    // proof is spent and the claim audited.
+    if (user.role === "ADMIN")
+      await firstAccount.afterClaim(user.id, subject.ip);
+    return user;
+  }
 }
 
 export async function resolveOidcAccount(
@@ -163,9 +200,10 @@ export async function resolveOidcAccount(
     return refuse("oidc_email_unverified");
   }
 
-  const byEmail = await prisma.user.findFirst({
-    where: { email: { equals: email, mode: "insensitive" } },
-  });
+  const byEmailId = await findUserIdByEmail(email);
+  const byEmail = byEmailId
+    ? await prisma.user.findUnique({ where: { id: byEmailId } })
+    : null;
   if (byEmail) {
     // (2) Link ONCE. An account already pinned to a different IdP identity
     // is never silently re-bound: a rebind would let a second IdP identity
@@ -198,5 +236,15 @@ export async function resolveOidcAccount(
     annotate({ meta: { reason: "registration_disabled" } });
     return refuse("oidc_registration_disabled");
   }
-  return { kind: "user", user: await provision({ ...subject, email }) };
+  const setupProven = await firstAccount.isProven(undefined);
+  try {
+    return {
+      kind: "user",
+      user: await provision({ ...subject, email }, setupProven),
+    };
+  } catch (err) {
+    if (!(err instanceof firstAccount.SetupRequired)) throw err;
+    annotate({ meta: { reason: "setup_required" } });
+    return refuse("oidc_setup_required");
+  }
 }

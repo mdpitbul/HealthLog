@@ -7,9 +7,14 @@ import {
 } from "@/lib/auth/second-factor";
 import { REPROOF_REQUIRED_CODE, StepUpRequiredError } from "@/lib/api-errors";
 
-import { requireAuth } from "./caller";
+import { requireSelfAuth } from "./caller";
+import { requireAuth } from "./record";
+import type { AuthContext } from "./context";
 import { resolveBearerElevation } from "./elevation";
-import { MFA_STEP_UP_MAX_AGE_SECONDS } from "./fresh-factor";
+import {
+  canProveFreshFactor,
+  MFA_STEP_UP_MAX_AGE_SECONDS,
+} from "./fresh-factor";
 import type { ErasureAuthContext } from "./fresh-mfa";
 
 /**
@@ -26,6 +31,15 @@ import type { ErasureAuthContext } from "./fresh-mfa";
  *   route the shipped app calls, where the second-factor arm was already
  *   refused before and the other arm must keep working.
  *
+ *   `elevation-if-possession` — the same, but a primary passkey counts as
+ *   something to prove: an account with a second factor OR a passkey presents
+ *   a fresh-factor elevation (a passkey-proved one clears it on a passkey-only
+ *   account), an account holding neither passes on the token. For a mint whose
+ *   result outlives the session (the MCP connector token), where an SSO-only
+ *   account has nothing it could prove in the app and must not be sent to the
+ *   web for it. `hasSecondFactorEnrolled` keeps its narrow meaning; the wider
+ *   question is `canProveFreshFactor(..., "any-possession")`.
+ *
  *   `token` — the token is the proof, as before. Only for routes the shipped
  *   app calls without an elevation, where a refusal would sign the app out (it
  *   reads a 401 outside its known paths as a dead session). Each one is named
@@ -33,7 +47,7 @@ import type { ErasureAuthContext } from "./fresh-mfa";
  *   it later is a visible edit.
  */
 export type RecentProofBearerRule =
-  "elevation" | "elevation-if-enrolled" | "token";
+  "elevation" | "elevation-if-enrolled" | "elevation-if-possession" | "token";
 
 /**
  * The fresh-proof gate in front of the actions that hand the record, or a
@@ -63,29 +77,58 @@ export type RecentProofBearerRule =
  */
 export async function requireRecentProof(options: {
   bearer: RecentProofBearerRule;
+  /**
+   * #1615 — `"owner"` resolves the record by the owner rule (`requireAuth()`),
+   * so a managed profile's guardian reaches the route inside the profile. The
+   * proof is still the person at the keyboard's: the guardian's own session,
+   * factors and token are what is checked. Without it the route is the
+   * caller's own account only (`requireSelfAuth()`), which is what every
+   * identity and credential surface wants.
+   */
+  record?: "owner";
 }): Promise<ErasureAuthContext> {
-  const auth = await requireAuth();
+  const resolved: AuthContext & { actor?: SessionUser } =
+    options.record === "owner" ? await requireAuth() : await requireSelfAuth();
+  // The account whose proof counts: the actor, who is the caller either way.
+  const auth: AuthContext = {
+    ...resolved,
+    user: resolved.actor ?? resolved.user,
+  };
   const noop = async () => {};
 
   if (auth.authMethod === "cookie") {
     await assertRecentCookieProof(auth.user, auth.session.id);
-    return { ...auth, commitElevation: noop };
+    return { ...resolved, commitElevation: noop };
   }
 
   const enrolled = await hasSecondFactorEnrolled(auth.user);
   if (options.bearer === "token") {
     annotate({ meta: { recent_proof: "bearer_token" } });
-    return { ...auth, commitElevation: noop };
+    return { ...resolved, commitElevation: noop };
   }
   if (options.bearer === "elevation-if-enrolled" && !enrolled) {
     annotate({ meta: { recent_proof: "bearer_token" } });
-    return { ...auth, commitElevation: noop };
+    return { ...resolved, commitElevation: noop };
+  }
+  if (options.bearer === "elevation-if-possession") {
+    if (
+      !enrolled &&
+      !(await canProveFreshFactor(auth.user, "any-possession"))
+    ) {
+      annotate({ meta: { recent_proof: "bearer_token" } });
+      return { ...resolved, commitElevation: noop };
+    }
+    const commitElevation = await resolveBearerElevation(
+      { user: auth.user, apiTokenId: auth.session.id },
+      { freshFactor: true, proofSource: "any-possession" },
+    );
+    return { ...resolved, commitElevation };
   }
   const commitElevation = await resolveBearerElevation(
     { user: auth.user, apiTokenId: auth.session.id },
     { freshFactor: enrolled, proofSource: "second-factor" },
   );
-  return { ...auth, commitElevation };
+  return { ...resolved, commitElevation };
 }
 
 /**

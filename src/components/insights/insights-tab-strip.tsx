@@ -19,6 +19,11 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
+import {
+  SubNavLink,
+  SubNavRow,
+  subNavItemClass,
+} from "@/components/ui/sub-nav";
 import { useMounted } from "@/hooks/use-mounted";
 import { useTranslations } from "@/lib/i18n/context";
 import { cn } from "@/lib/utils";
@@ -43,7 +48,7 @@ import { isSurfaceVisible } from "@/lib/modules/surface";
 /**
  * v1.4.25 — routed tab strip for `/insights`.
  *
- * Behaviour evolved from the v1.4.25 W3 scroll-anchor version: each pill
+ * Behaviour evolved from the v1.4.25 scroll-anchor version: each pill
  * is now a `<Link>` to a routed sub-page (`/insights/blood-pressure` …),
  * `usePathname()` decides the active pill, and the strip is mounted in
  * `src/app/insights/layout.tsx` so it persists across navigation
@@ -423,7 +428,7 @@ function isSlugModuleEnabled(
  * adds the body / activity / hearing / environment / metabolic clusters
  * as the previously-orphan metrics each get a sub-page; collapsing them
  * behind a parent pill keeps the strip scannable. The 2026-07-17 UX/IA
- * audit (H2) replaced the old "Cardiovascular" group — which only ever
+ * audit replaced the old "Cardiovascular" group — which only ever
  * held three rare Withings markers — with a unified "Heart" group that
  * also carries pulse, resting HR, HRV and cardio recovery.
  */
@@ -545,7 +550,7 @@ function buildTabs(
   const emittedGroups = new Set<SubPageGroup>();
 
   for (const slug of orderedSlugs) {
-    // 2026-07-17 UX/IA audit (H2/M1) — a pinned slug always renders as
+    // 2026-07-17 UX/IA audit — a pinned slug always renders as
     // its own flat pill, even if it carries a `SUB_PAGE_GROUP` entry (for
     // manager/catalog purposes). It is also excluded below from its
     // group's popover children so it never appears twice.
@@ -615,7 +620,7 @@ function buildTabs(
     });
   }
 
-  // 2026-07-17 discoverability audit (R1) — a quiet, always-present pill
+  // 2026-07-17 discoverability audit — a quiet, always-present pill
   // trailing every other pill, linking to the "what can HealthLog track"
   // catalog. Unlike every metric pill above, it carries no availability
   // gate (like Overview / Recovery): the catalog's whole purpose is
@@ -677,8 +682,7 @@ function InsightsTabStripImpl({
   // strip is wrapped in `React.memo` (see export below); the memo
   // here keeps the inner `<Link>` references stable so React's
   // reconciliation short-circuits when neither pathname nor
-  // availability changed. Per
-  // `.planning/research/v15-insights-blocking-bug.md` fix 2.
+  // availability changed.
   //
   // v1.15.14 — the saved-layout visibility set + order map join the
   // deps so the strip re-derives when the user toggles a sub-page in
@@ -748,7 +752,7 @@ function InsightsTabStripImpl({
   //   • a native non-passive wheel listener that turns a dominant vertical
   //     wheel delta into horizontal scroll (React's synthetic onWheel is
   //     passive at the root, so `preventDefault()` must bind natively);
-  //   • the existing `<sm` right-edge fade stays as the mobile signal.
+  //   • the row's own edge fade (`SubNavRow`) is the signal on every width.
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const [canScrollLeft, setCanScrollLeft] = useState(false);
   const [canScrollRight, setCanScrollRight] = useState(false);
@@ -809,16 +813,8 @@ function InsightsTabStripImpl({
       // `<div>` below; the outer `<nav>` stays sticky but no longer
       // owns the gesture.
       style={{ touchAction: "pan-y" }}
-      className={cn(
-        // v1.4.27 — relative wrapper hosts the right-edge
-        // fade overlay below so the user reads "there's more to
-        // scroll" when the pill row overflows. The fade is a tiny
-        // pointer-events-none pseudo-strip painted onto the inner
-        // strip via a sibling div; it sits only on `<sm` because the
-        // wider viewport above already shows every pill.
-        "relative",
-        "bg-background/95 sticky top-0 z-30 border-b py-2 backdrop-blur",
-      )}
+      // The pill row fades at the edge it continues past (`SubNavRow`).
+      className="bg-background/95 sticky top-0 z-30 border-b py-2 backdrop-blur"
     >
       <div className="flex items-center gap-2">
         {/* Both arrows always hold their slot (sm+) and only hide while the
@@ -842,7 +838,7 @@ function InsightsTabStripImpl({
         >
           <ChevronLeft className="h-4 w-4" aria-hidden="true" />
         </button>
-        <div
+        <SubNavRow
           ref={scrollerRef}
           onScroll={updateScrollAffordance}
           data-slot="insights-tab-strip-scroller"
@@ -855,7 +851,7 @@ function InsightsTabStripImpl({
           // gives that room back to the layout so the strip height is
           // unchanged. `px-1 -mx-1` does the same horizontally so the
           // first/last pill's focus ring isn't clipped at the row edges.
-          className="scroll-touch -mx-1 -my-1 flex min-w-0 flex-1 [scrollbar-width:none] gap-2 overflow-x-auto px-1 py-1 [&::-webkit-scrollbar]:hidden"
+          className="flex-1"
         >
           {tabs.map((tab) => {
             if (tab.kind === "link") {
@@ -869,9 +865,10 @@ function InsightsTabStripImpl({
                   : pathname === tab.href ||
                     pathname.startsWith(`${tab.href}/`);
               return (
-                <Link
+                <SubNavLink
                   key={tab.href}
                   href={tab.href}
+                  active={isActive}
                   // Full route prefetch (RSC payload incl. the dynamic
                   // sub-page, not just the loading boundary) the moment
                   // the pill scrolls into view. The insights sub-pages
@@ -879,22 +876,10 @@ function InsightsTabStripImpl({
                   // only warms `loading.tsx`; the full prefetch removes
                   // the route-payload round-trip from the pill switch.
                   prefetch={true}
-                  aria-current={isActive ? "page" : undefined}
                   data-slot="insights-tab-strip-pill"
-                  data-active={isActive ? "true" : undefined}
-                  className={cn(
-                    // 44px touch-target floor (W8.3) — pills are primary
-                    // navigation; the regenerate icon-button to the right
-                    // already meets the same minimum.
-                    "inline-flex min-h-11 shrink-0 items-center rounded-full border px-3 py-1 text-xs font-medium transition-colors",
-                    "focus-visible:ring-ring/50 focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:outline-none",
-                    isActive
-                      ? "border-primary bg-primary/10 text-primary"
-                      : "border-border text-muted-foreground hover:text-foreground",
-                  )}
                 >
                   {t(tab.labelKey)}
-                </Link>
+                </SubNavLink>
               );
             }
             // v1.4.34 — group parent pill. Renders as a popover
@@ -917,13 +902,7 @@ function InsightsTabStripImpl({
                     data-slot="insights-tab-strip-group"
                     data-group={tab.group}
                     data-active={isGroupActive ? "true" : undefined}
-                    className={cn(
-                      "inline-flex min-h-11 shrink-0 items-center gap-1 rounded-full border px-3 py-1 text-xs font-medium transition-colors",
-                      "focus-visible:ring-ring/50 focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:outline-none",
-                      isGroupActive
-                        ? "border-primary bg-primary/10 text-primary"
-                        : "border-border text-muted-foreground hover:text-foreground",
-                    )}
+                    className={cn(subNavItemClass(isGroupActive), "gap-1")}
                   >
                     {t(tab.labelKey)}
                     <ChevronDown
@@ -937,7 +916,7 @@ function InsightsTabStripImpl({
                   data-slot="insights-tab-strip-group-popover"
                   className="w-56 p-2 text-sm"
                 >
-                  <p className="text-muted-foreground px-2 py-1 text-xs font-semibold tracking-wide uppercase">
+                  <p className="text-muted-foreground px-2 py-1 text-xs font-semibold">
                     {t(tab.headerKey)}
                   </p>
                   <ul className="space-y-1" role="list">
@@ -973,7 +952,7 @@ function InsightsTabStripImpl({
               </Popover>
             );
           })}
-        </div>
+        </SubNavRow>
         <button
           type="button"
           onClick={() => scrollPills(1)}
@@ -992,20 +971,6 @@ function InsightsTabStripImpl({
         >
           <ChevronRight className="h-4 w-4" aria-hidden="true" />
         </button>
-        {/* v1.4.27 — right-edge fade. The gradient
-            absolute-positions over the rightmost ~24 px of the strip
-            so the last visible pill softly fades into the background
-            colour, signalling "scroll for more" without a scrollbar.
-            Only paints on `<sm` because the wider viewports above
-            already fit every pill. The fade is a sibling of the
-            scrollable inner row + the regenerate button so it
-            visually overlays both without trapping pointer events. */}
-        <div
-          aria-hidden="true"
-          className={cn(
-            "from-background/95 pointer-events-none absolute inset-y-0 right-0 w-8 bg-gradient-to-l to-transparent sm:hidden",
-          )}
-        />
         {/* v1.18.6 — per-module tour re-entry, travelling with the
             top-right control cluster. Anchors to this strip's
             `insights-hero` and opens the Insights tour card on the spot. */}
@@ -1078,7 +1043,6 @@ function InsightsTabStripImpl({
  * same window the iOS touch handler is sitting in. The memo, paired
  * with the `useMemo` on `availability` in the shell, collapses that
  * cascade so the strip only re-renders when the operator-visible
- * pill set actually changed. Per
- * `.planning/research/v15-insights-blocking-bug.md` fix 2.
+ * pill set actually changed.
  */
 export const InsightsTabStrip = memo(InsightsTabStripImpl);

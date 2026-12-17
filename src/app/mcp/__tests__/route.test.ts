@@ -26,7 +26,7 @@ const { createMcpServerSpy, executeCoachTool } = vi.hoisted(() => ({
   executeCoachTool: vi.fn(async () => ({ present: false, reason: "no_data" })),
 }));
 
-// The surface fails closed without a pinned origin (M1); pin it for the suite.
+// The surface fails closed without a pinned origin; pin it for the suite.
 process.env.APP_URL = "http://localhost";
 
 vi.mock("@/lib/logging/transports", () => ({ emitIfSampled: vi.fn() }));
@@ -49,8 +49,8 @@ vi.mock("@/lib/rate-limit", () => ({
 // heavy executor + inventory so importing the route never reaches a DB. The
 // list/reject paths never execute a tool, so the stubs are never called.
 vi.mock("@/lib/ai/coach/tools/executor", () => ({ executeCoachTool }));
-vi.mock("@/lib/ai/coach/tools/inventory", () => ({
-  buildCoachDataInventory: vi.fn(),
+vi.mock("@/lib/mcp/data-inventory", () => ({
+  buildMcpDataInventory: vi.fn(),
 }));
 // `get_labs` builds its labs block first and asks the Coach only on a miss;
 // a miss keeps the health-reader case on the executor it asserts.
@@ -122,6 +122,8 @@ const READ_TOOLS = [
   "get_day",
   // v1.38 — the bounded visit history.
   "get_visits",
+  // The seizure diary.
+  "get_seizures",
 ].sort();
 
 /** A valid, narrow-scope (`health:read`) token resolution. */

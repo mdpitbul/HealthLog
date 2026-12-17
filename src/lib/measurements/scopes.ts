@@ -6,9 +6,22 @@
  * beside the surface that consumes it, and a central scope registry would
  * invite a route to pick one off a menu — the opposite of the closed vocabulary
  * `bearer-scope-enforcement-guard.test.ts` freezes. Zero imports because the
- * mint route, both write routes, the settings card (a client component) and the
+ * mint route, the write routes, the settings card (a client component) and the
  * guards all read it, and none of them should inherit an import graph for a
  * string.
+ *
+ * It opens five doors, all writes on the holder's own record: the single and
+ * batch measurement writes, a custom metric's value write, the nutrient
+ * day-total batch (`POST /api/nutrients/batch`, #1402) and the meal batch
+ * (`POST /api/nutrition/meals/batch`, #1116). The last two are a
+ * deliberate reuse rather than a scope of its own, unlike `workouts:write`
+ * (`@/lib/workouts/scopes`). That precedent guards against a token pasted into
+ * a scale quietly accepting a different kind of record; a food tracker's day
+ * totals are the same kind of thing a scale sends, numbers about the day,
+ * written as source EXTERNAL and never read back, and a bridge that already
+ * posts weight should not need a second credential for calories, and one
+ * that posts a day's calories should not need a third for the meals behind
+ * them. Both routes still refuse while the nutrients module is off.
  *
  * Deliberately alone. There is no read counterpart and must not be one: the
  * measurement read legs stay cookie-equivalent, so a credential minted for a

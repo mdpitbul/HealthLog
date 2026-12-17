@@ -1,3 +1,5 @@
+import { ageInYears } from "@/lib/tz/date-only";
+
 /**
  * Automatic BP target calculation based on ESH 2023 guidelines (the
  * last *joint* ESC/ESH document was 2018; ESC withdrew from the 2023
@@ -12,6 +14,14 @@
  * - <65:  Sys 120–129, Dia 70–79
  * - 65–79: Sys 130–139, Dia 70–79
  * - ≥80:  Sys 130–139, Dia 70–79
+ *
+ * These are the guideline's office treatment-target ranges, not its
+ * classification table (optimal <120/<80, normal 120–129/80–84,
+ * high-normal 130–139/85–89, which `classifyBP` implements). The two
+ * answer different questions, so a reading below the target band can
+ * still classify as "Optimal". For 80 and over ESH 2023 names 140–150 as
+ * the primary systolic range and 130–139 as acceptable when tolerated;
+ * the band here keeps the 130–139 arm for every age from 65.
  *
  * Cross-checked against:
  * - ACC/AHA 2017 hypertension guideline (≥130/80 stage 1) — HealthLog
@@ -40,27 +50,17 @@ export function bpTargetsEqual(
   );
 }
 
-function getAge(dateOfBirth: Date): number {
-  const today = new Date();
-  let age = today.getFullYear() - dateOfBirth.getFullYear();
-  const monthDiff = today.getMonth() - dateOfBirth.getMonth();
-  if (
-    monthDiff < 0 ||
-    (monthDiff === 0 && today.getDate() < dateOfBirth.getDate())
-  ) {
-    age--;
-  }
-  return age;
-}
-
-export function getBpTargets(dateOfBirth: Date | null): BpTargets | null {
-  if (!dateOfBirth) return null;
-
-  const age = getAge(dateOfBirth);
+export function getBpTargets(
+  dateOfBirth: Date | null,
+  timezone: string,
+  now: Date = new Date(),
+): BpTargets | null {
+  const age = ageInYears(dateOfBirth, timezone, now);
+  if (age === null) return null;
 
   if (age < 65) {
     return { sysLow: 120, sysHigh: 129, diaLow: 70, diaHigh: 79 };
   }
-  // 65+ (both 65–79 and ≥80 have the same targets per ESH 2023)
+  // 65+ (80 and over keeps the 130–139 arm ESH 2023 accepts when tolerated)
   return { sysLow: 130, sysHigh: 139, diaLow: 70, diaHigh: 79 };
 }

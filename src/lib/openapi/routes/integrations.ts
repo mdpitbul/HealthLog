@@ -5,7 +5,7 @@
  *
  *   * the HealthKit config the iOS client drives,
  *   * the per-provider surfaces under `/api/<provider>/*` — credentials,
- *     status, disconnect, sync and the token probe, for Fitbit, Google Health,
+ *     status, disconnect, sync and the token probe, for Google Health,
  *     Nightscout, Oura, Polar, Strava, WHOOP and Withings,
  *   * the cross-provider surfaces under `/api/integrations/*` — the
  *     consolidated status envelope, the park-resume endpoints and the
@@ -38,7 +38,13 @@ import {
   RECENT_CALL_STATUSES,
 } from "@/lib/integrations/connection-health";
 import type { ZodOpenApiObject } from "zod-openapi";
-import { fitbitCredentialsSchema } from "@/lib/validations/fitbit";
+import {
+  OVERVIEW_CHANNEL_KEYS,
+  OVERVIEW_REASONS,
+  OVERVIEW_SETUP_NOTES,
+  OVERVIEW_SOURCE_KEYS,
+  OVERVIEW_STATUSES,
+} from "@/lib/integrations/overview";
 import { googleHealthCredentialsSchema } from "@/lib/validations/google-health";
 import { WITHINGS_PLAN_FEATURES } from "@/lib/withings/plan-features";
 import { OURA_SCOPE_GATED_COLLECTIONS } from "@/lib/oura/scope";
@@ -273,6 +279,11 @@ const metricFreshnessEntry = z
 // `HealthKitFreshnessEntry` in `src/lib/integrations/healthkit-type-sync.ts`.
 const appleHealthMetricFreshnessEntry = metricFreshnessEntry
   .extend({
+    oldestSeenAt: isoDateTime()
+      .optional()
+      .describe(
+        "Since v1.49.0: the oldest stored reading of this type from Apple Health, in the same scope as `lastSeenAt` (live rows only; the oldest `takenAt`, or slot of a skipped dose, on `MEDICATION_DOSE`; the oldest start on `WORKOUTS`). Below it the server holds nothing of the type from Apple Health, so a history walk that has met only duplicates can jump here and go on below. Unlike `lastSeenAt` on a type the app writes back, it never counts a reading entered here. Absent on a server before v1.49.0.",
+      ),
     lastReceivedAt: isoDateTime()
       .nullable()
       .optional()
@@ -385,6 +396,24 @@ const healthKitConfigResponse = z
       .optional()
       .describe(
         "The unified Apple Health connection state. Null when the phone has never delivered anything (or the read failed). Present on the GET read; omitted from the PATCH echo.",
+      ),
+    quietDevices: z
+      .array(
+        z.object({
+          model: z
+            .string()
+            .nullable()
+            .describe("The model the device registered with, or null."),
+          quietSince: z
+            .string()
+            .describe(
+              "ISO instant of the device's last Apple Health delivery of a background type.",
+            ),
+        }),
+      )
+      .optional()
+      .describe(
+        "The account's iOS devices whose Apple Health upload has gone quiet against their own rhythm (the stall rule behind the `SYNC_STALLED` notification): only a device that delivers on most days qualifies, and it counts as quiet after 24 hours or twice its usual gap, whichever is longer. Empty when every device delivers. Present on the GET read; omitted from the PATCH echo.",
       ),
     acceptedTypes: z
       .array(z.string())
@@ -861,14 +890,9 @@ const credentialsPresenceResponse = z
       "Presence check for a provider's per-user BYO-key credentials. Presence only — the stored id and secret are write-only.",
   });
 
-// The BYO-key request bodies. Five providers trim their inputs and two do not
-// (Fitbit / Google Health / Withings take the string verbatim); the difference
-// is real and is stated per schema rather than averaged away.
-const fitbitCredentialsRequest = fitbitCredentialsSchema.meta({
-  id: "FitbitCredentialsRequest",
-  description:
-    "Per-user Fitbit BYO-key credentials, 1–200 characters each, stored encrypted at rest and never read back. NOT trimmed: a trailing space or newline from the developer portal's copy button is stored verbatim and reaches Fitbit as part of the id.",
-});
+// The BYO-key request bodies. Some providers trim their inputs and some do not
+// (Google Health / Withings take the string verbatim); the difference is real
+// and is stated per schema rather than averaged away.
 
 const googleHealthCredentialsRequest = googleHealthCredentialsSchema.meta({
   id: "GoogleHealthCredentialsRequest",
@@ -948,8 +972,8 @@ const providerProbeResponse = z
   });
 
 /**
- * The probe under `/api/integrations/<provider>/test` (Fitbit / Google Health /
- * WHOOP / Withings). Same idea, one field more.
+ * The probe under `/api/integrations/<provider>/test` (Google Health / WHOOP /
+ * Withings). Same idea, one field more.
  */
 const integrationProbeResponse = z
   .object({
@@ -970,8 +994,8 @@ const integrationProbeResponse = z
 /**
  * The 502 both probe families answer, with the error-code set they share.
  *
- * The set is identical across Fitbit / Google Health / Oura / Polar / Strava /
- * WHOOP / Withings. Two providers add one code of their own and say so on their
+ * The set is identical across Google Health / Oura / Polar / Strava / WHOOP /
+ * Withings. Two providers add one code of their own and say so on their
  * own path: Nightscout adds `url_not_public`, Withings adds
  * `upstream_invalid_json`.
  */
@@ -1087,9 +1111,9 @@ const resumeResponse = z
   });
 
 /**
- * The connection-row status shape Fitbit and Google Health share. WHOOP's is
- * the same minus nothing and plus nothing, but it is declared separately above
- * because it predates this batch and iOS reads it by its own component name.
+ * The connection-row status shape of Google Health. WHOOP's is the same minus
+ * nothing and plus nothing, but it is declared separately above because it
+ * predates this batch and iOS reads it by its own component name.
  */
 function connectionStatusShape() {
   return {
@@ -1127,12 +1151,6 @@ function connectionStatusShape() {
       ),
   };
 }
-
-const fitbitStatusResponse = z.object(connectionStatusShape()).meta({
-  id: "FitbitStatusResponse",
-  description:
-    "Fitbit connection status. When no connection row exists the body is exactly `{ connected: false, configured }` — every other field is absent, not null. Pure read.",
-});
 
 const googleHealthStatusResponse = z
   .object({
@@ -1194,6 +1212,69 @@ const oauthProviderStatusResponse = z
       "Connection status for an OAuth provider whose grant lives on the user row (Oura / Polar / Strava). When no token is stored the body is exactly `{ connected: false, configured: false, available, hasOwnCredentials }` — the ledger fields are absent, not null. Tokens and client secrets are never returned. Pure read.",
   });
 
+// ── The list rows (`GET /api/integrations/overview`) ─────────────────
+
+const integrationOverviewItem = z
+  .object({
+    key: z
+      .enum([...OVERVIEW_SOURCE_KEYS, ...OVERVIEW_CHANNEL_KEYS])
+      .describe(
+        "Which integration the row describes. `document-sources` is the Paperless-ngx / Papra connection set; `apns` is the iPhone app's push channel, set up by the app.",
+      ),
+    group: z
+      .enum(["source", "channel"])
+      .describe(
+        "Data source (data comes in) or delivery channel (reminders go out).",
+      ),
+    setUp: z
+      .boolean()
+      .describe(
+        "Something is stored for it: a connection, the person's own app credentials, a set-up folder, or a channel row. The settings list shows exactly the rows where this is true.",
+      ),
+    status: z
+      .enum(OVERVIEW_STATUSES)
+      .nullable()
+      .describe(
+        "The one status word, decided here: `active` (working), `error` (set up, but nothing arrives or goes out) or `off` (set up and switched off, or not connected). Null exactly when `setUp` is false. Render it as it comes; never derive it from other fields.",
+      ),
+    reason: z
+      .enum([...CONNECTION_HEALTH_REASONS, ...OVERVIEW_REASONS])
+      .nullable()
+      .describe(
+        "Why the row reads as it does. For a connected source it is the connection-health reason (see `ConnectionHealth.reason`). The own codes: `not_connected` (credentials or a folder stored, no connection), `paused` (the person switched it off), `switched_off` (a channel the person turned off), `auto_disabled` (the dispatcher turned a channel off after a hard refusal), `sending_paused` (a channel waiting out a cooldown), `delivery_failing` (a channel whose latest send failed). Null for an active channel and for a row not set up.",
+      ),
+    lastAt: isoDateTime()
+      .nullable()
+      .describe(
+        "When it last worked: the last successful sync for a source, the last delivered message for a channel.",
+      ),
+    offered: z
+      .boolean()
+      .describe(
+        "The server can offer it to this account: the operator switch for Telegram, ntfy and Web Push, a mail transport for email, the environment module for Dawarich, the operator's origin list and the documents module for document sources. Always false for `apns`. A row neither set up nor offered is not shown.",
+      ),
+    setupNote: z
+      .enum(OVERVIEW_SETUP_NOTES)
+      .nullable()
+      .describe(
+        "`own_credentials`: no usable app credentials resolve on this server, so connecting first needs the person's own client id and secret. Null otherwise.",
+      ),
+  })
+  .meta({ id: "IntegrationOverviewItem" });
+
+const integrationOverview = z
+  .object({
+    items: z
+      .array(integrationOverviewItem)
+      .describe("Every source, then every channel, always, in display order."),
+    fitbitRemovalNotice: z
+      .boolean()
+      .describe(
+        "The same flag as on `GET /api/integrations/status`: the account held a Fitbit connection when the integration was removed and has not dismissed the note. The list page reads it here, so it needs no second read of the connection facts.",
+      ),
+  })
+  .meta({ id: "IntegrationOverview" });
+
 // ── The consolidated envelope (`GET /api/integrations/status`) ───────
 
 const consecutiveFailuresByKind = z
@@ -1215,7 +1296,6 @@ const integrationEnvelopeEntry = z
       .enum([
         "withings",
         "whoop",
-        "fitbit",
         "google-health",
         "polar",
         "oura",
@@ -1223,8 +1303,11 @@ const integrationEnvelopeEntry = z
         "nightscout",
         "dawarich",
         "garmin",
+        "health-connect-remote",
       ])
-      .describe("Which provider this entry describes."),
+      .describe(
+        "Which provider this entry describes. `health-connect-remote` is the scheduled Health Connect export fetched from a WebDAV or Nextcloud folder (`/api/import/health-connect-remote`): `configured` when a folder is set up, `connected` when it is also switched on. A refused user name or app password reads as `reauth_required`; the fix is a new password on that route, not an OAuth reconnect.",
+      ),
     state: integrationLedgerState.meta(legacy()),
     lastSuccessAt: isoDateTime().nullable(),
     lastAttemptAt: isoDateTime().nullable(),
@@ -1307,34 +1390,10 @@ const integrationEnvelopeEntry = z
       .nullable()
       .optional()
       .describe("Garmin only. Null when no key is stored."),
-    retirement: z
-      .object({
-        endsOn: z
-          .string()
-          .regex(/^\d{4}-\d{2}-\d{2}$/)
-          .describe("The day Google turns the legacy Fitbit Web API off."),
-        ended: z
-          .boolean()
-          .describe(
-            "The day has come: the connection no longer syncs, its imported data stays, and `health` is null.",
-          ),
-        successor: z
-          .enum(["google-health"])
-          .describe(
-            "The integration that reads the same Fitbit and Pixel devices. Moving needs a fresh consent; the Fitbit grant cannot be carried over.",
-          ),
-        offered: z
-          .boolean()
-          .describe(
-            "Whether the Fitbit card is shown. False once `ended` for an account that never connected Fitbit, has no Fitbit app of its own and holds no Fitbit data: there is nothing to explain the move for. True before the turndown and for every account that had Fitbit.",
-          ),
-      })
-      .optional()
-      .describe("Fitbit only. The end of the legacy Fitbit Web API."),
     health: connectionHealth
       .nullable()
       .describe(
-        "The unified connection state, null when the provider is not connected (and for Fitbit once `retirement.ended`). It supersedes `state`, `lastError`, `consecutiveFailuresByKind`, `syncHealth`, `tokenExpired`, `needsReauth`, `hasActivityScope`, `planUnavailable` and `scopeReconnect` on this entry; those nine are deprecated and still served for clients that predate `health`.",
+        "The unified connection state, null when the provider is not connected. It supersedes `state`, `lastError`, `consecutiveFailuresByKind`, `syncHealth`, `tokenExpired`, `needsReauth`, `hasActivityScope`, `planUnavailable` and `scopeReconnect` on this entry; those nine are deprecated and still served for clients that predate `health`.",
       ),
   })
   .meta({
@@ -1351,6 +1410,11 @@ const integrationStatusEnvelope = z
       .describe(
         "Consecutive persistent failures at which the operator is alerted. Operator-level, configurable via env.",
       ),
+    fitbitRemovalNotice: z
+      .boolean()
+      .describe(
+        "The account held a Fitbit connection when the Fitbit integration was removed (Google turned the Fitbit Web API off on 2026-10-30) and has not dismissed the note about it. Clients show the note while true; `POST /api/integrations/fitbit-removal-notice/dismiss` clears it.",
+      ),
     metricFreshnessDegraded: z
       .boolean()
       .describe(
@@ -1359,13 +1423,13 @@ const integrationStatusEnvelope = z
     integrations: z
       .array(integrationEnvelopeEntry)
       .describe(
-        "All ten providers, always, in the fixed order withings, whoop, fitbit, google-health, polar, oura, strava, nightscout, dawarich, garmin. A provider the user has never touched still appears, with `connected: false` and the ledger state `unknown` — absence from this list never means anything, because nothing is ever absent from it.",
+        "All ten providers, always, in the fixed order withings, whoop, google-health, polar, oura, strava, nightscout, dawarich, garmin, health-connect-remote. A provider the user has never touched still appears, with `connected: false` and the ledger state `unknown` — absence from this list never means anything, because nothing is ever absent from it.",
       ),
   })
   .meta({
     id: "IntegrationStatusEnvelope",
     description:
-      "The one read behind the integrations settings surface. It carries every field the per-provider status routes carry, so a client has the choice of nine round-trips or this one; the per-provider routes remain for callers that want a single provider.",
+      "The one read behind the integrations settings surface. It carries every field the per-provider status routes carry, so a client has the choice of one round-trip per provider or this one; the per-provider routes remain for callers that want a single provider.",
   });
 
 export const integrationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
@@ -2107,7 +2171,7 @@ export const integrationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       tags: ["Integrations"],
       summary: "Trigger a Withings sync",
       description:
-        "Incremental by default; `{ fullSync: true }` walks full history. Two limiters apply, matching the Fitbit / Google Health siblings: 5 requests / 60 s for any run, and additionally 1 per hour for a full one. Auth via cookie or Bearer.",
+        "Incremental by default; `{ fullSync: true }` walks full history. Two limiters apply, matching the Google Health sibling: 5 requests / 60 s for any run, and additionally 1 per hour for a full one. Auth via cookie or Bearer.",
       requestBody: {
         required: false,
         content: { "application/json": { schema: syncTriggerRequest } },
@@ -2152,7 +2216,7 @@ export const integrationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       tags: ["Integrations"],
       summary: "Trigger a WHOOP sync",
       description:
-        "Incremental by default; `{ fullSync: true }` walks full history across the four WHOOP resources. Two limiters apply, matching the Fitbit / Google Health siblings: 5 requests / 60 s for any run, and additionally 1 per hour for a full one. Auth via cookie or Bearer.",
+        "Incremental by default; `{ fullSync: true }` walks full history across the four WHOOP resources. Two limiters apply, matching the Google Health sibling: 5 requests / 60 s for any run, and additionally 1 per hour for a full one. Auth via cookie or Bearer.",
       requestBody: {
         required: false,
         content: { "application/json": { schema: syncTriggerRequest } },
@@ -2225,169 +2289,6 @@ export const integrationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
         ...stdResponses,
         "429": {
           description: "More than 10 ticket mints in 60 s from this user.",
-          content: { "application/json": { schema: errorEnvelope } },
-        },
-      },
-    },
-  },
-  "/api/fitbit/credentials": {
-    get: {
-      tags: ["Integrations"],
-      summary: "Check whether Fitbit BYO-key credentials are stored",
-      description: "Presence only. Auth via cookie or Bearer.",
-      responses: {
-        "200": {
-          description: "Credential presence.",
-          content: {
-            "application/json": {
-              schema: dataEnvelope(
-                credentialsPresenceResponse,
-                "FitbitCredentialsStatusEnvelope",
-              ),
-            },
-          },
-        },
-        ...stdResponses,
-      },
-    },
-    put: {
-      tags: ["Integrations"],
-      summary: "Store the caller's Fitbit BYO-key credentials",
-      description:
-        "Replaces both values; there is no partial update. Auth via cookie or Bearer.",
-      requestBody: {
-        required: true,
-        content: { "application/json": { schema: fitbitCredentialsRequest } },
-      },
-      responses: {
-        "200": {
-          description: "Credentials stored.",
-          content: {
-            "application/json": {
-              schema: dataEnvelope(
-                updatedAck,
-                "FitbitCredentialsUpdateEnvelope",
-              ),
-            },
-          },
-        },
-        ...jsonBody64k,
-        ...stdResponses,
-        ...credentialsRejected422,
-      },
-    },
-    delete: {
-      tags: ["Integrations"],
-      summary: "Delete the caller's Fitbit credentials and connection",
-      description:
-        "Deletes the connection row, clears both credential columns, audits the teardown and parks the `fitbit` ledger at `disconnected`. Idempotent — a missing connection row is a benign no-op, so a repeat call still answers 200. Auth via cookie or Bearer.",
-      responses: {
-        "200": {
-          description: "Credentials and connection removed.",
-          content: {
-            "application/json": {
-              schema: dataEnvelope(
-                deletedAck,
-                "FitbitCredentialsDeleteEnvelope",
-              ),
-            },
-          },
-        },
-        ...stdResponses,
-      },
-    },
-  },
-  "/api/fitbit/status": {
-    get: {
-      tags: ["Integrations"],
-      summary: "Read the caller's Fitbit connection status",
-      description:
-        "Reports the BYO-key marker plus the connection row's last sync, token expiry, granted scope and backfill progress. Pure read — no refresh, no ledger write. Auth via cookie or Bearer.",
-      responses: {
-        "200": {
-          description: "Connection status.",
-          content: {
-            "application/json": {
-              schema: dataEnvelope(
-                fitbitStatusResponse,
-                "FitbitStatusEnvelope",
-              ),
-            },
-          },
-        },
-        ...stdResponses,
-      },
-    },
-  },
-  "/api/fitbit/disconnect": {
-    post: {
-      tags: ["Integrations"],
-      summary: "Disconnect the caller's Fitbit account",
-      description:
-        "Deletes the connection row, audits the teardown and parks the `fitbit` ledger at `disconnected`. There is nothing to unsubscribe upstream — the integration polls. The BYO-key credentials are deliberately LEFT IN PLACE so a reconnect does not force the user to re-paste them; use the credentials DELETE to remove those too. No body. Auth via cookie or Bearer.",
-      responses: {
-        "200": {
-          description: "The connection was removed.",
-          content: {
-            "application/json": {
-              schema: dataEnvelope(disconnectedAck, "FitbitDisconnectEnvelope"),
-            },
-          },
-        },
-        "404": {
-          description:
-            "No Fitbit connection to remove. NOT an idempotent no-op: a second disconnect answers 404 rather than 200.",
-          content: { "application/json": { schema: errorEnvelope } },
-        },
-        ...stdResponses,
-      },
-    },
-  },
-  "/api/fitbit/sync": {
-    post: {
-      tags: ["Integrations"],
-      summary: "Trigger a Fitbit sync",
-      description:
-        "Incremental by default; `{ fullSync: true }` walks full history across four paginated resources. Two limiters apply: 5 requests / 60 s for any run, and additionally 1 per hour for a full one, because the classic Web API budget is 150 requests per hour per user. Auth via cookie or Bearer.",
-      requestBody: {
-        required: false,
-        content: { "application/json": { schema: syncTriggerRequest } },
-      },
-      responses: {
-        "200": {
-          description: "Sync run complete.",
-          content: {
-            "application/json": {
-              schema: dataEnvelope(
-                syncTriggerOutcome,
-                "FitbitSyncTriggerEnvelope",
-              ),
-            },
-          },
-        },
-        "400": {
-          description:
-            "Body is not parseable JSON. An ABSENT body is not this case — omit the body entirely for an incremental run.",
-          content: { "application/json": { schema: errorEnvelope } },
-        },
-        "413": {
-          description: "Body exceeds 64 KiB.",
-          content: { "application/json": { schema: errorEnvelope } },
-        },
-        ...stdResponses,
-        "422": {
-          description:
-            "The body was present and failed the schema — `fullSync` was not a boolean. Nothing was synced. Note that this is a behaviour change: such a body used to be read as `fullSync: false` and answered 200.",
-          content: { "application/json": { schema: errorEnvelope } },
-        },
-        "429": {
-          description:
-            "Either limiter tripped: more than 5 syncs in 60 s, or a second full sync within the hour. `meta.errorCode` = `rate_limited_self` for both; the message distinguishes them.",
-          content: { "application/json": { schema: errorEnvelope } },
-        },
-        "410": {
-          description:
-            "Google turned the legacy Fitbit Web API off on 2026-10-30; nothing is fetched. `meta.errorCode` = `provider_retired`. The data already imported stays; Google Health reads the same devices.",
           content: { "application/json": { schema: errorEnvelope } },
         },
       },
@@ -2969,15 +2870,37 @@ export const integrationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       },
     },
   },
+  "/api/integrations/overview": {
+    get: {
+      tags: ["Integrations"],
+      summary: "Read one status row per integration",
+      description:
+        "The rows of the integrations list: every data source and delivery channel with whether it is set up, the one status word (`active`, `error`, `off`), its reason code and when it last worked, plus whether the server can offer it. Sources take their status from the shared connection health (`ok` and `limited` are active, `degraded` and `action_required` an error), channels from the dispatcher's reliability fields. Pure read. Auth via cookie or Bearer.",
+      responses: {
+        "200": {
+          description: "All rows, sources first.",
+          content: {
+            "application/json": {
+              schema: dataEnvelope(
+                integrationOverview,
+                "IntegrationOverviewResponse",
+              ),
+            },
+          },
+        },
+        ...stdResponses,
+      },
+    },
+  },
   "/api/integrations/status": {
     get: {
       tags: ["Integrations"],
       summary: "Read every integration's status in one call",
       description:
-        "The consolidated envelope behind the integrations settings surface: all nine providers, always, in a fixed order, each with the ledger core, the server-resolved liveness verdict and its own extras. Prefer this over nine per-provider round-trips. Pure read. Auth via cookie or Bearer.",
+        "The consolidated envelope behind the integrations settings surface: all ten providers, always, in a fixed order, each with the ledger core, the server-resolved liveness verdict and its own extras. Prefer this over a round-trip per provider. Pure read. Auth via cookie or Bearer.",
       responses: {
         "200": {
-          description: "All nine provider entries plus the alert threshold.",
+          description: "All ten provider entries plus the alert threshold.",
           content: {
             "application/json": {
               schema: dataEnvelope(
@@ -2991,53 +2914,52 @@ export const integrationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       },
     },
   },
-  "/api/integrations/fitbit/resume": {
-    post: {
+  "/api/fitbit/status": {
+    get: {
       tags: ["Integrations"],
-      summary: "Clear a parked Fitbit integration",
+      summary: "The removed Fitbit integration, reported as not connected",
+      deprecated: true,
       description:
-        "A provider whose persistent-failure streak has run for more than 24 h is parked, and the sync entry point short-circuits until somebody clears it. This clears it; the next cron tick attempts again. No body, no upstream call. Rate-limited 5 requests / 60 s per user. Auth via cookie or Bearer.",
+        "Google turned the Fitbit Web API off on 2026-10-30 and the Fitbit integration was removed in v1.48.0. This status stays for app builds that read it on every open of their integrations screen: it always answers `connected: false`, `configured: false` and `retired: true`, in the shape it had before. The integration's other routes answer 410 `route.retired`. It will be removed once no supported app build reads it. Auth via cookie or Bearer.",
       responses: {
         "200": {
-          description: "Park cleared, or nothing to clear.",
-          content: {
-            "application/json": {
-              schema: dataEnvelope(resumeResponse, "FitbitResumeEnvelope"),
-            },
-          },
-        },
-        ...stdResponses,
-        ...selfRateLimited429,
-      },
-    },
-  },
-  "/api/integrations/fitbit/test": {
-    post: {
-      tags: ["Integrations"],
-      summary: "Probe the caller's Fitbit connection",
-      description:
-        "Resolves a valid access token (refreshing if needed) and fetches the profile endpoint. Returns the connection's `lastSyncedAt` alongside the probe result — the shape difference from the `/api/<provider>/test` family. No body, nothing written beyond whatever the token refresh persists. Rate-limited 5 requests / 60 s per user. Auth via cookie or Bearer.",
-      responses: {
-        "200": {
-          description: "The probe reached Fitbit.",
+          description: "Always not connected.",
           content: {
             "application/json": {
               schema: dataEnvelope(
-                integrationProbeResponse,
-                "FitbitIntegrationTestEnvelope",
+                z.object({
+                  connected: z.literal(false),
+                  configured: z.literal(false),
+                  retired: z.literal(true),
+                }),
+                "FitbitRetiredStatusEnvelope",
               ),
             },
           },
         },
-        ...probeFailure502,
         ...stdResponses,
-        ...probeNotConfigured422,
-        ...selfRateLimited429,
-        "410": {
-          description:
-            "Google turned the legacy Fitbit Web API off on 2026-10-30; nothing is probed. `meta.errorCode` = `provider_retired`.",
-          content: { "application/json": { schema: errorEnvelope } },
+      },
+    },
+  },
+  "/api/integrations/fitbit-removal-notice/dismiss": {
+    post: {
+      tags: ["Integrations"],
+      summary: "Dismiss the note that the Fitbit integration is gone",
+      description:
+        "Hides the note an account that held a Fitbit connection sees on the integrations surface after the integration was removed (`fitbitRemovalNotice` on `GET /api/integrations/status`). Auth via cookie or Bearer, takes no body, idempotent: dismissing twice, or with no note to dismiss, is a success.",
+      responses: {
+        "200": {
+          description: "Note dismissed.",
+          content: {
+            "application/json": {
+              schema: dataEnvelope(
+                z.object({ dismissed: z.literal(true) }),
+                "FitbitRemovalNoticeDismissEnvelope",
+              ),
+            },
+          },
         },
+        ...stdResponses,
       },
     },
   },
@@ -3046,7 +2968,7 @@ export const integrationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       tags: ["Integrations"],
       summary: "Clear a parked Google Health integration",
       description:
-        "Identical contract to the Fitbit / WHOOP / Withings resume endpoints — same body (none), same response, same limiter. Auth via cookie or Bearer.",
+        "Identical contract to the WHOOP / Withings resume endpoints — same body (none), same response, same limiter. Auth via cookie or Bearer.",
       responses: {
         "200": {
           description: "Park cleared, or nothing to clear.",
@@ -3069,7 +2991,7 @@ export const integrationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       tags: ["Integrations"],
       summary: "Probe the caller's Google Health connection",
       description:
-        'Two endpoints in one, selected by the body. With no body (or any body other than the one below) it behaves like its Fitbit / WHOOP / Withings siblings: fetch the profile endpoint and answer `{ ok, lastSyncedAt, latencyMs }`. With `{ "probe": "structure" }` it instead walks one page or window per Google Health data type and answers a per-type diagnostic map — a completely different response shape under the same status code, so a client MUST branch on what it sent. The structure map reduces every leaf to its type name and never carries a value, a timestamp or an identifier, so the output is safe to paste into a public support thread. Rate-limited 5 requests / 60 s per user. Auth via cookie or Bearer.',
+        'Two endpoints in one, selected by the body. With no body (or any body other than the one below) it behaves like its WHOOP / Withings siblings: fetch the profile endpoint and answer `{ ok, lastSyncedAt, latencyMs }`. With `{ "probe": "structure" }` it instead walks one page or window per Google Health data type and answers a per-type diagnostic map — a completely different response shape under the same status code, so a client MUST branch on what it sent. The structure map reduces every leaf to its type name and never carries a value, a timestamp or an identifier, so the output is safe to paste into a public support thread. Rate-limited 5 requests / 60 s per user. Auth via cookie or Bearer.',
       requestBody: {
         required: false,
         content: {
@@ -3129,7 +3051,7 @@ export const integrationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       tags: ["Integrations"],
       summary: "Clear a parked WHOOP integration",
       description:
-        "Identical contract to the Fitbit / Google Health / Withings resume endpoints — same body (none), same response, same limiter. Auth via cookie or Bearer.",
+        "Identical contract to the Google Health / Withings resume endpoints — same body (none), same response, same limiter. Auth via cookie or Bearer.",
       responses: {
         "200": {
           description: "Park cleared, or nothing to clear.",
@@ -3174,7 +3096,7 @@ export const integrationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       tags: ["Integrations"],
       summary: "Clear a parked Withings integration",
       description:
-        "Identical contract to the Fitbit / Google Health / WHOOP resume endpoints — same body (none), same response, same limiter. For Withings the park is typically reached through a run of contract-mismatch errors rather than an expired grant. Auth via cookie or Bearer.",
+        "Identical contract to the Google Health / WHOOP resume endpoints — same body (none), same response, same limiter. For Withings the park is typically reached through a run of contract-mismatch errors rather than an expired grant. Auth via cookie or Bearer.",
       responses: {
         "200": {
           description: "Park cleared, or nothing to clear.",

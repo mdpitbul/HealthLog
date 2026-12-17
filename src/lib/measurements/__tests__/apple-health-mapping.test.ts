@@ -10,10 +10,13 @@ import {
   mapAppleHealthEntry,
 } from "../apple-health-mapping";
 import {
+  getUnitForType,
   measurementTypeEnum,
   validateMeasurementRange,
 } from "@/lib/validations/measurement";
 import type { MeasurementType } from "@/generated/prisma/client";
+import effortSamples from "./fixtures/apple-health-effort-samples.json";
+import sportSamples from "./fixtures/apple-health-sport-samples.json";
 
 /**
  * MeasurementType values that Apple HealthKit has no native counterpart
@@ -63,6 +66,7 @@ const MEASUREMENT_TYPES_WITHOUT_HK_COUNTERPART = new Set<MeasurementType>([
   "SLEEP_EFFICIENCY",
   "SLEEP_CONSISTENCY",
   "SLEEP_NEED",
+  "SLEEP_DEBT",
   "ENERGY_EXPENDITURE_KJ",
   // v1.12.8 — WHOOP cycle + sleep coverage completion. These ingest
   // server-side from the WHOOP API (source = WHOOP), never from HealthKit:
@@ -153,6 +157,13 @@ describe("APPLE_HEALTH_TYPE_MAP", () => {
         "HKCategoryTypeIdentifierLowHeartRateEvent",
         "HKCategoryTypeIdentifierAppleWalkingSteadinessEvent",
         "HKCategoryTypeIdentifierSleepApneaEvent",
+        "HKCategoryTypeIdentifierHypertensionEvent",
+        "HKCategoryTypeIdentifierLowCardioFitnessEvent",
+        // The menopause states are reproductive health, insulin
+        // delivery is diabetes care.
+        "HKCategoryTypeIdentifierMenopausalState",
+        "HKCategoryTypeIdentifierBleedingAfterMenopause",
+        "HKQuantityTypeIdentifierInsulinDelivery",
         // v1.44 — mindfulness and the State of Mind are mental-health
         // self-care and self-report; AFib burden is the AFib History
         // feature the person enabled on the watch.
@@ -235,22 +246,18 @@ describe("HK_QUANTITY_TYPE_DEFERRED", () => {
       // v1.4.30. In v1.10.0 both remaining identifiers moved in too:
       // `NumberOfTimesFallen` → FALL_COUNT and `AppleWalkingSteadinessEvent`
       // → WALKING_STEADINESS_EVENT, so neither stays deferred.
-      // Respiratory / pulmonary
-      "HKQuantityTypeIdentifierForcedExpiratoryVolume1",
-      "HKQuantityTypeIdentifierForcedVitalCapacity",
-      "HKQuantityTypeIdentifierPeakExpiratoryFlowRate",
-      "HKQuantityTypeIdentifierInhalerUsage",
+      // Respiratory / pulmonary and insulin delivery moved into the mapped
+      // set in v1.48.2 (FEV1, FVC, PEAK_EXPIRATORY_FLOW, INHALER_USAGE,
+      // INSULIN_DELIVERY).
       // Other quantity identifiers
-      "HKQuantityTypeIdentifierInsulinDelivery",
       "HKQuantityTypeIdentifierUVExposure",
       "HKQuantityTypeIdentifierElectrodermalActivity",
       "HKQuantityTypeIdentifierBloodAlcoholContent",
       "HKQuantityTypeIdentifierNikeFuel",
       // Heart-rhythm event flags — `LowHeartRateEvent`,
       // `HighHeartRateEvent` + `IrregularHeartRhythmEvent` moved into the
-      // mapped set in v1.10.0 as categorical events. `LowCardioFitnessEvent`
-      // stays deferred (no awareness surface yet).
-      "HKCategoryTypeIdentifierLowCardioFitnessEvent",
+      // mapped set in v1.10.0 as categorical events, `LowCardioFitnessEvent`
+      // in v1.48.2 as LOW_CARDIO_FITNESS_EVENT.
       // Audio-exposure events — environmental + headphone moved into
       // the mapped set in v1.4.30 (AUDIO_EXPOSURE_EVENT). The general
       // sound-reduction flag stays deferred.
@@ -798,6 +805,9 @@ describe("dailyStatsExternalId (v1.4.30 — R-A Option A handoff lock)", () => {
         "HKQuantityTypeIdentifierAppleStandTime",
         "HKCategoryTypeIdentifierAppleStandHour",
         "HKCategoryTypeIdentifierMindfulSession",
+        // #1415 — cycling and rowing distance.
+        "HKQuantityTypeIdentifierDistanceCycling",
+        "HKQuantityTypeIdentifierDistanceRowing",
       ].sort(),
     );
   });
@@ -906,6 +916,13 @@ describe("HIGH_FREQUENCY_MEAN_TYPES (v1.7.0)", () => {
         // granularity; the per-day mean is the right consolidation.
         "STAIR_ASCENT_SPEED",
         "STAIR_DESCENT_SPEED",
+        // #1415 — running dynamics and rowing speed, per sample in a workout.
+        "ROWING_SPEED",
+        "RUNNING_SPEED",
+        "RUNNING_POWER",
+        "RUNNING_GROUND_CONTACT_TIME",
+        "RUNNING_VERTICAL_OSCILLATION",
+        "RUNNING_STRIDE_LENGTH",
       ].sort(),
     );
   });
@@ -1017,6 +1034,7 @@ describe("v1.10.0 categorical events (WX-B)", () => {
         "HKCategoryTypeIdentifierSleepApneaEvent",
         "BREATHING_DISTURBANCE_EVENT",
       ],
+      ["HKCategoryTypeIdentifierHypertensionEvent", "HYPERTENSION_EVENT"],
     ];
     for (const [hkId, type] of expected) {
       const mapping = APPLE_HEALTH_TYPE_MAP[hkId];
@@ -1074,6 +1092,7 @@ describe("v1.10.0 categorical events (WX-B)", () => {
       "HKCategoryTypeIdentifierHighHeartRateEvent",
       "HKCategoryTypeIdentifierLowHeartRateEvent",
       "HKCategoryTypeIdentifierSleepApneaEvent",
+      "HKCategoryTypeIdentifierHypertensionEvent",
     ]) {
       const out = mapAppleHealthEntry({
         hkIdentifier: hkId,
@@ -1202,5 +1221,340 @@ describe("RMSSD HRV from HealthKit (#1110, iOS 27)", () => {
     expect(validateMeasurementRange("HRV_RMSSD", 250)).toBeNull();
     expect(validateMeasurementRange("HRV_RMSSD", 300)).toBeNull();
     expect(validateMeasurementRange("HRV_RMSSD", 301)).not.toBeNull();
+  });
+});
+
+describe("Apple Health ingest v2 types", () => {
+  const sample = {
+    unit: "event",
+    startDate: "2026-11-18T07:00:00.000Z",
+    endDate: "2026-11-18T07:00:00.000Z",
+  };
+
+  it("keeps the latest state for the menopause category states, never a max", () => {
+    // A codepoint is a state, not a magnitude: BLEEDING_AFTER_MENOPAUSE 5 is
+    // "none", which a max would rank above heavy (4).
+    for (const hkId of [
+      "HKCategoryTypeIdentifierMenopausalState",
+      "HKCategoryTypeIdentifierBleedingAfterMenopause",
+    ]) {
+      expect(APPLE_HEALTH_TYPE_MAP[hkId]?.aggregation, hkId).toBe("latest");
+    }
+  });
+
+  it("maps each new identifier to its type and canonical unit", () => {
+    const expected: Array<[string, string, string]> = [
+      [
+        "HKCategoryTypeIdentifierLowCardioFitnessEvent",
+        "LOW_CARDIO_FITNESS_EVENT",
+        "event",
+      ],
+      ["HKCategoryTypeIdentifierMenopausalState", "MENOPAUSAL_STATE", "state"],
+      [
+        "HKCategoryTypeIdentifierBleedingAfterMenopause",
+        "BLEEDING_AFTER_MENOPAUSE",
+        "flow",
+      ],
+      ["HKQuantityTypeIdentifierInsulinDelivery", "INSULIN_DELIVERY", "IU"],
+      ["HKQuantityTypeIdentifierInhalerUsage", "INHALER_USAGE", "count"],
+      ["HKQuantityTypeIdentifierForcedExpiratoryVolume1", "FEV1", "L"],
+      ["HKQuantityTypeIdentifierForcedVitalCapacity", "FVC", "L"],
+      [
+        "HKQuantityTypeIdentifierPeakExpiratoryFlowRate",
+        "PEAK_EXPIRATORY_FLOW",
+        "L/min",
+      ],
+    ];
+    for (const [hkId, type, unit] of expected) {
+      const mapping = APPLE_HEALTH_TYPE_MAP[hkId];
+      expect(mapping?.measurementType, hkId).toBe(type);
+      expect(mapping?.dbUnit, hkId).toBe(unit);
+      expect(getUnitForType(type), hkId).toBe(unit);
+      expect(HK_QUANTITY_TYPE_DEFERRED.has(hkId), hkId).toBe(false);
+    }
+  });
+
+  it("stores the low-cardio-fitness notification as one LOW_FITNESS event", () => {
+    // The app sends `value: 1`; an older build sent 0. Both pin to 1.
+    for (const value of [1, 0]) {
+      const out = mapAppleHealthEntry({
+        ...sample,
+        hkIdentifier: "HKCategoryTypeIdentifierLowCardioFitnessEvent",
+        value,
+        categoryValue: 1,
+      });
+      expect(out).toMatchObject({
+        type: "LOW_CARDIO_FITNESS_EVENT",
+        value: 1,
+        unit: "event",
+        rhythmClassification: "LOW_FITNESS",
+      });
+      expect(validateMeasurementRange(out!.type, out!.value)).toBeNull();
+    }
+  });
+
+  it("keeps accepting HYPERTENSION_EVENT with value 1 and value 0", () => {
+    for (const value of [1, 0]) {
+      const out = mapAppleHealthEntry({
+        ...sample,
+        hkIdentifier: "HKCategoryTypeIdentifierHypertensionEvent",
+        value,
+        categoryValue: 0,
+      });
+      expect(out).toMatchObject({ value: 1, rhythmClassification: "FIRED" });
+    }
+  });
+
+  it("stores a menopause state from categoryValue, never from value", () => {
+    for (const code of [1, 2, 3]) {
+      const out = mapAppleHealthEntry({
+        ...sample,
+        hkIdentifier: "HKCategoryTypeIdentifierMenopausalState",
+        value: 1,
+        categoryValue: code,
+      });
+      expect(out).toMatchObject({
+        type: "MENOPAUSAL_STATE",
+        value: code,
+        unit: "state",
+      });
+      expect(out!.rhythmClassification).toBeUndefined();
+      expect(validateMeasurementRange(out!.type, out!.value)).toBeNull();
+    }
+    const bleeding = mapAppleHealthEntry({
+      ...sample,
+      hkIdentifier: "HKCategoryTypeIdentifierBleedingAfterMenopause",
+      value: 1,
+      categoryValue: 4,
+    });
+    expect(bleeding).toMatchObject({
+      type: "BLEEDING_AFTER_MENOPAUSE",
+      value: 4,
+      unit: "flow",
+    });
+  });
+
+  it("does not map a menopause state without a codepoint", () => {
+    expect(
+      mapAppleHealthEntry({
+        ...sample,
+        hkIdentifier: "HKCategoryTypeIdentifierMenopausalState",
+        value: 1,
+      }),
+    ).toBeNull();
+  });
+
+  it("refuses a codepoint outside the category's range", () => {
+    expect(validateMeasurementRange("MENOPAUSAL_STATE", 4)).not.toBeNull();
+    expect(validateMeasurementRange("MENOPAUSAL_STATE", 0)).not.toBeNull();
+    expect(
+      validateMeasurementRange("BLEEDING_AFTER_MENOPAUSE", 6),
+    ).not.toBeNull();
+  });
+
+  it("holds the plausibility bands of the quantity types", () => {
+    const bands: Array<[string, number[], number[]]> = [
+      ["INSULIN_DELIVERY", [0, 0.5, 300], [-1, 300.5]],
+      ["INHALER_USAGE", [0, 2, 100], [101]],
+      ["FEV1", [0.2, 3.4, 8], [0.1, 8.1]],
+      ["FVC", [0.2, 4.6, 10], [0.1, 10.5]],
+      ["PEAK_EXPIRATORY_FLOW", [30, 450, 1000], [29, 1001]],
+    ];
+    for (const [type, inside, outside] of bands) {
+      for (const v of inside) {
+        expect(validateMeasurementRange(type, v), `${type} ${v}`).toBeNull();
+      }
+      for (const v of outside) {
+        expect(
+          validateMeasurementRange(type, v),
+          `${type} ${v}`,
+        ).not.toBeNull();
+      }
+    }
+  });
+
+  it("passes the quantity reading through unchanged", () => {
+    const out = mapAppleHealthEntry({
+      ...sample,
+      unit: "L/min",
+      hkIdentifier: "HKQuantityTypeIdentifierPeakExpiratoryFlowRate",
+      value: 455,
+    });
+    expect(out).toMatchObject({ value: 455, unit: "L/min" });
+  });
+});
+
+describe("Apple effort — logged score, watch estimate, physical effort", () => {
+  const identifiers = [
+    "HKQuantityTypeIdentifierWorkoutEffortScore",
+    "HKQuantityTypeIdentifierEstimatedWorkoutEffortScore",
+    "HKQuantityTypeIdentifierPhysicalEffort",
+  ] as const;
+
+  it("maps every fixture sample onto its own type and keeps the number", () => {
+    const types = new Set<string>();
+    for (const sample of effortSamples.samples) {
+      const out = mapAppleHealthEntry({
+        hkIdentifier: sample.hkIdentifier,
+        value: sample.value,
+        unit: sample.unit,
+        startDate: sample.startDate,
+        endDate: sample.endDate,
+      });
+      expect(out, sample.hkIdentifier).toMatchObject({
+        ...sample.expected,
+        takenAt: new Date(sample.endDate),
+      });
+      expect(HK_QUANTITY_TYPE_DEFERRED.has(sample.hkIdentifier)).toBe(false);
+      types.add(sample.expected.type);
+    }
+    // A day mean is per type. Three samples of one workout must not collapse
+    // onto one series.
+    expect(types.size).toBe(effortSamples.samples.length);
+  });
+
+  it("keeps the logged score and the watch estimate on different types", () => {
+    expect(
+      APPLE_HEALTH_TYPE_MAP.HKQuantityTypeIdentifierWorkoutEffortScore
+        .measurementType,
+    ).toBe("WORKOUT_EFFORT_SCORE");
+    expect(
+      APPLE_HEALTH_TYPE_MAP.HKQuantityTypeIdentifierEstimatedWorkoutEffortScore
+        .measurementType,
+    ).toBe("ESTIMATED_WORKOUT_EFFORT_SCORE");
+    expect(
+      APPLE_HEALTH_TYPE_MAP.HKQuantityTypeIdentifierPhysicalEffort
+        .measurementType,
+    ).toBe("PHYSICAL_EFFORT");
+    expect(hkIdentifierForType("WORKOUT_EFFORT_SCORE")).toBe(
+      "HKQuantityTypeIdentifierWorkoutEffortScore",
+    );
+    expect(hkIdentifierForType("ESTIMATED_WORKOUT_EFFORT_SCORE")).toBe(
+      "HKQuantityTypeIdentifierEstimatedWorkoutEffortScore",
+    );
+    expect(hkIdentifierForType("PHYSICAL_EFFORT")).toBe(
+      "HKQuantityTypeIdentifierPhysicalEffort",
+    );
+  });
+
+  it("averages them and never sums them into a day total", () => {
+    for (const id of identifiers) {
+      expect(APPLE_HEALTH_TYPE_MAP[id].aggregation).toBe("mean");
+      expect(
+        CUMULATIVE_HK_TYPES.has(APPLE_HEALTH_TYPE_MAP[id].measurementType),
+      ).toBe(false);
+      expect(
+        HIGH_FREQUENCY_MEAN_TYPES.has(
+          APPLE_HEALTH_TYPE_MAP[id].measurementType,
+        ),
+      ).toBe(false);
+    }
+  });
+
+  it("keeps a score inside 0–10 and a physical-effort rate inside 0–50", () => {
+    for (const type of [
+      "WORKOUT_EFFORT_SCORE",
+      "ESTIMATED_WORKOUT_EFFORT_SCORE",
+    ] as const) {
+      expect(validateMeasurementRange(type, 0)).toBeNull();
+      expect(validateMeasurementRange(type, 10)).toBeNull();
+      expect(validateMeasurementRange(type, 6.4)).toBeNull();
+      expect(validateMeasurementRange(type, -0.1)).not.toBeNull();
+      expect(validateMeasurementRange(type, 10.1)).not.toBeNull();
+    }
+    expect(validateMeasurementRange("PHYSICAL_EFFORT", 0)).toBeNull();
+    expect(validateMeasurementRange("PHYSICAL_EFFORT", 8.5)).toBeNull();
+    expect(validateMeasurementRange("PHYSICAL_EFFORT", 50)).toBeNull();
+    expect(validateMeasurementRange("PHYSICAL_EFFORT", -1)).not.toBeNull();
+    expect(validateMeasurementRange("PHYSICAL_EFFORT", 50.1)).not.toBeNull();
+  });
+});
+
+describe("Apple sport quantities (#1415)", () => {
+  it("maps every fixture sample onto its own type and keeps the number", () => {
+    const types = new Set<string>();
+    for (const sample of sportSamples.samples) {
+      const out = mapAppleHealthEntry({
+        hkIdentifier: sample.hkIdentifier,
+        value: sample.value,
+        unit: sample.unit,
+        startDate: sample.startDate,
+        endDate: sample.endDate,
+      });
+      expect(out, sample.hkIdentifier).toMatchObject({
+        ...sample.expected,
+        takenAt: new Date(sample.endDate),
+      });
+      expect(HK_QUANTITY_TYPE_DEFERRED.has(sample.hkIdentifier)).toBe(false);
+      expect(
+        validateMeasurementRange(
+          sample.expected.type as MeasurementType,
+          sample.expected.value,
+        ),
+        sample.hkIdentifier,
+      ).toBeNull();
+      types.add(sample.expected.type);
+    }
+    expect(types.size).toBe(sportSamples.samples.length);
+  });
+
+  it("sums the two distances per day and averages everything else", () => {
+    for (const type of ["CYCLING_DISTANCE", "ROWING_DISTANCE"] as const) {
+      expect(CUMULATIVE_HK_TYPES.has(type)).toBe(true);
+      expect(HIGH_FREQUENCY_MEAN_TYPES.has(type)).toBe(false);
+    }
+    for (const type of [
+      "ROWING_SPEED",
+      "RUNNING_SPEED",
+      "RUNNING_POWER",
+      "RUNNING_GROUND_CONTACT_TIME",
+      "RUNNING_VERTICAL_OSCILLATION",
+      "RUNNING_STRIDE_LENGTH",
+    ] as const) {
+      expect(HIGH_FREQUENCY_MEAN_TYPES.has(type)).toBe(true);
+      expect(CUMULATIVE_HK_TYPES.has(type)).toBe(false);
+      const hk = hkIdentifierForType(type);
+      expect(hk).not.toBeNull();
+      expect(APPLE_HEALTH_TYPE_MAP[hk!]!.aggregation).toBe("mean");
+    }
+  });
+
+  it("converts an archive record written in the account's display unit", () => {
+    // A metric account writes cycling distance in km and ground contact
+    // time can arrive in seconds; both land in the canonical unit.
+    expect(
+      mapAppleHealthEntry(
+        {
+          hkIdentifier: "HKQuantityTypeIdentifierDistanceCycling",
+          value: 12.5,
+          unit: "km",
+          startDate: "2026-06-02T06:00:00.000Z",
+          endDate: "2026-06-02T06:40:00.000Z",
+        },
+        { convertRecordUnit: true },
+      ),
+    ).toMatchObject({ type: "CYCLING_DISTANCE", value: 12500, unit: "m" });
+    expect(
+      mapAppleHealthEntry(
+        {
+          hkIdentifier: "HKQuantityTypeIdentifierRunningGroundContactTime",
+          value: 0.25,
+          unit: "s",
+          startDate: "2026-06-03T05:30:00.000Z",
+          endDate: "2026-06-03T05:30:05.000Z",
+        },
+        { convertRecordUnit: true },
+      ),
+    ).toMatchObject({ type: "RUNNING_GROUND_CONTACT_TIME", value: 250 });
+  });
+
+  it("refuses a stride measure that slipped a unit", () => {
+    expect(
+      validateMeasurementRange("RUNNING_VERTICAL_OSCILLATION", 86),
+    ).not.toBeNull();
+    expect(
+      validateMeasurementRange("RUNNING_STRIDE_LENGTH", 112),
+    ).not.toBeNull();
+    expect(validateMeasurementRange("RUNNING_SPEED", 30)).not.toBeNull();
   });
 });

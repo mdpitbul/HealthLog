@@ -28,13 +28,18 @@
 import type { TimelineItem, TimelineLaneKey } from "@/lib/day/contract";
 import { openText } from "@/lib/day/records";
 import { prisma } from "@/lib/db";
+import { pauseEraSpan } from "@/lib/medications/medication-active";
 import { TRACKED_INTAKE_EVENT_WHERE } from "@/lib/medications/intake-tracking";
 import type { ModuleKey } from "@/lib/modules/registry";
 import { surfaceModule } from "@/lib/modules/surface";
 import type { ShareDomain } from "@/lib/sharing/scope";
 import { dateOnlyKey } from "@/lib/tz/date-only";
 import { userDayKey } from "@/lib/tz/format";
-import { visitPath } from "@/lib/encounters/visit-links";
+import { treatmentSeriesPath, visitPath } from "@/lib/encounters/visit-links";
+import { dayHref, labDayHref, pageHref, recordHref } from "@/lib/links/hrefs";
+import { decryptSeizureText } from "@/lib/seizures/server";
+import { pregnancySpans } from "@/lib/cycle/pregnancy";
+import { loadPregnancyFields } from "@/lib/cycle/pregnancy-store";
 
 /**
  * The sharing domain each lane reads, or `null` for a lane only the record's
@@ -45,6 +50,7 @@ export const TIMELINE_LANE_SHARE_DOMAIN: Readonly<
 > = Object.freeze({
   life: null,
   illness: "illness",
+  seizures: "illness",
   allergies: "profile",
   medications: "medications",
   vaccinations: "profile",
@@ -84,7 +90,7 @@ export interface LaneRead {
   standing: StandingItem[];
 }
 
-interface LaneFrame {
+export interface LaneFrame {
   userId: string;
   tz: string;
   access: TimelineAccess;
@@ -184,7 +190,7 @@ async function illnessLane(frame: LaneFrame): Promise<LaneRead> {
         end: r.resolvedAt ? userDayKey(r.resolvedAt, frame.tz) : null,
         open: r.resolvedAt === null,
         label: r.label,
-        href: `/illness/${r.id}`,
+        href: recordHref("illness", r.id),
       }),
     ),
     standing: [],
@@ -208,7 +214,7 @@ async function allergiesLane(frame: LaneFrame): Promise<LaneRead> {
           end: null,
           open: r.status === "ACTIVE",
           label: r.substance,
-          href: "/profile",
+          href: pageHref("profile"),
         }),
       );
     } else if (r.status === "ACTIVE") {
@@ -217,7 +223,7 @@ async function allergiesLane(frame: LaneFrame): Promise<LaneRead> {
         id: r.id,
         label: r.substance,
         since: null,
-        href: "/profile",
+        href: pageHref("profile"),
       });
     }
   }
@@ -279,7 +285,7 @@ async function medicationsLane(frame: LaneFrame): Promise<LaneRead> {
         medicationId: true,
         pausedAt: true,
         resumedAt: true,
-        medication: { select: { name: true } },
+        medication: { select: { name: true, endsOn: true, endedAt: true } },
       },
     }),
   ]);
@@ -289,7 +295,7 @@ async function medicationsLane(frame: LaneFrame): Promise<LaneRead> {
   }
   const out: LaneRead = { items: [], standing: [] };
   for (const med of meds) {
-    const href = `/medications/${med.id}`;
+    const href = recordHref("medication", med.id);
     const stated = med.startsOn ? dateOnlyKey(med.startsOn) : null;
     const standIn = firstIntake.get(med.id);
     const start = stated ?? (standIn ? userDayKey(standIn, frame.tz) : null);
@@ -333,7 +339,7 @@ async function medicationsLane(frame: LaneFrame): Promise<LaneRead> {
         end,
         open: end === null,
         label: c.medication.name,
-        href: `/medications/${c.medicationId}`,
+        href: recordHref("medication", c.medicationId),
         group: c.medicationId,
       }),
     );
@@ -348,22 +354,25 @@ async function medicationsLane(frame: LaneFrame): Promise<LaneRead> {
         open: false,
         label: d.medication.name,
         sub: `${d.doseValue} ${d.doseUnit}`,
-        href: `/medications/${d.medicationId}/history`,
+        href: recordHref("medicationHistory", d.medicationId),
         group: d.medicationId,
       }),
     );
   }
   for (const p of pauses) {
-    const end = p.resumedAt ? userDayKey(p.resumedAt, frame.tz) : null;
+    // #1952 — a pause stands inside the course, never ongoing past its end.
+    const span = pauseEraSpan(p, frame.tz);
+    if (span === null) continue;
+    const { start, end } = span;
     out.items.push(
       item({
         id: p.id,
         kind: "pause",
-        start: userDayKey(p.pausedAt, frame.tz),
+        start,
         end,
         open: end === null,
         label: p.medication.name,
-        href: `/medications/${p.medicationId}`,
+        href: recordHref("medication", p.medicationId),
         group: p.medicationId,
       }),
     );
@@ -392,7 +401,7 @@ async function vaccinationsLane(frame: LaneFrame): Promise<LaneRead> {
         end: null,
         open: false,
         label: r.vaccineName ?? r.customVaccine?.name ?? r.antigenSlug ?? "",
-        href: `/vaccinations?dose=${r.id}`,
+        href: recordHref("vaccination", r.id),
       }),
     ),
     standing: [],
@@ -400,35 +409,109 @@ async function vaccinationsLane(frame: LaneFrame): Promise<LaneRead> {
 }
 
 async function visitsLane(frame: LaneFrame): Promise<LaneRead> {
-  const rows = await prisma.encounter.findMany({
-    where: { userId: frame.userId, deletedAt: null, status: "DONE" },
-    select: {
-      id: true,
-      occurredAt: true,
-      kind: true,
-      reasonEncrypted: true,
-      practitioner: { select: { name: true } },
-    },
-    orderBy: { occurredAt: "asc" },
-  });
+  const [rows, series] = await Promise.all([
+    prisma.encounter.findMany({
+      where: { userId: frame.userId, deletedAt: null, status: "DONE" },
+      select: {
+        id: true,
+        occurredAt: true,
+        kind: true,
+        reasonEncrypted: true,
+        seriesId: true,
+        practitioner: { select: { name: true } },
+      },
+      orderBy: { occurredAt: "asc" },
+    }),
+    prisma.treatmentSeries.findMany({
+      where: { userId: frame.userId, deletedAt: null },
+      select: {
+        id: true,
+        titleEncrypted: true,
+        plannedSessions: true,
+        startsOn: true,
+        validUntil: true,
+        endedOn: true,
+      },
+      orderBy: { startsOn: "asc" },
+    }),
+  ]);
   return {
-    items: rows.map((r) =>
-      item({
-        id: r.id,
-        kind: r.kind === "PROCEDURE" ? "procedure" : "visit",
-        start: userDayKey(r.occurredAt, frame.tz),
-        end: null,
-        open: false,
-        label:
-          openText(r.reasonEncrypted, "visit reason") ??
-          r.practitioner?.name ??
-          "",
-        sub: r.kind,
-        href: visitPath(r.id),
-      }),
-    ),
+    items: [
+      ...seriesItems(series, rows, frame.tz),
+      ...rows.map((r) =>
+        item({
+          id: r.id,
+          kind: r.kind === "PROCEDURE" ? "procedure" : "visit",
+          start: userDayKey(r.occurredAt, frame.tz),
+          end: null,
+          open: false,
+          label:
+            openText(r.reasonEncrypted, "visit reason") ??
+            r.practitioner?.name ??
+            "",
+          sub: r.kind,
+          href: visitPath(r.id),
+        }),
+      ),
+    ],
     standing: [],
   };
+}
+
+/**
+ * Each treatment series as a stretch in the visits lane: from its
+ * first session (its start day while none took place) to the day it ended,
+ * its last session once every planned one took place, or its last valid day
+ * once that has passed; open while it runs. The sessions stay the lane's
+ * points; the sub carries "done/planned" for the label's tag.
+ */
+function seriesItems(
+  series: ReadonlyArray<{
+    id: string;
+    titleEncrypted: Uint8Array;
+    plannedSessions: number | null;
+    startsOn: Date;
+    validUntil: Date | null;
+    endedOn: Date | null;
+  }>,
+  sessions: ReadonlyArray<{ seriesId: string | null; occurredAt: Date }>,
+  tz: string,
+): TimelineItem[] {
+  const today = userDayKey(new Date(), tz);
+  const done = new Map<string, Date[]>();
+  for (const s of sessions) {
+    if (!s.seriesId) continue;
+    const list = done.get(s.seriesId) ?? [];
+    list.push(s.occurredAt);
+    done.set(s.seriesId, list);
+  }
+  return series.map((s) => {
+    const dates = done.get(s.id) ?? [];
+    const first = dates[0] ? userDayKey(dates[0], tz) : null;
+    const last = dates.length ? userDayKey(dates[dates.length - 1], tz) : null;
+    const validUntil = s.validUntil ? dateOnlyKey(s.validUntil) : null;
+    const end = s.endedOn
+      ? dateOnlyKey(s.endedOn)
+      : s.plannedSessions !== null && dates.length >= s.plannedSessions
+        ? last
+        : validUntil !== null && validUntil < today
+          ? validUntil
+          : null;
+    const start = first ?? dateOnlyKey(s.startsOn);
+    return item({
+      id: s.id,
+      kind: "treatmentSeries",
+      start,
+      end: end !== null && end < start ? start : end,
+      open: end === null,
+      label: openText(s.titleEncrypted, "treatment series title") ?? "",
+      sub:
+        s.plannedSessions !== null
+          ? `${dates.length}/${s.plannedSessions}`
+          : String(dates.length),
+      href: treatmentSeriesPath(s.id),
+    });
+  });
 }
 
 /** At most this many analytes name a lab day. */
@@ -437,18 +520,22 @@ const LAB_DAY_NAMES = 3;
 async function labsLane(frame: LaneFrame): Promise<LaneRead> {
   const rows = await prisma.labResult.findMany({
     where: { userId: frame.userId, deletedAt: null },
-    select: { analyte: true, takenAt: true },
+    select: { analyte: true, takenAt: true, biomarkerId: true },
     orderBy: { takenAt: "asc" },
   });
-  const days = new Map<string, string[]>();
+  const days = new Map<
+    string,
+    { names: string[]; markers: (string | null)[] }
+  >();
   for (const r of rows) {
     const day = userDayKey(r.takenAt, frame.tz);
-    const names = days.get(day) ?? [];
-    if (!names.includes(r.analyte)) names.push(r.analyte);
-    days.set(day, names);
+    const entry = days.get(day) ?? { names: [], markers: [] };
+    if (!entry.names.includes(r.analyte)) entry.names.push(r.analyte);
+    entry.markers.push(r.biomarkerId);
+    days.set(day, entry);
   }
   return {
-    items: [...days].map(([day, names]) =>
+    items: [...days].map(([day, { names, markers }]) =>
       item({
         id: `lab-day:${day}`,
         kind: "labDay",
@@ -457,7 +544,59 @@ async function labsLane(frame: LaneFrame): Promise<LaneRead> {
         open: false,
         label: names.slice(0, LAB_DAY_NAMES).join(", "),
         sub: String(names.length),
-        href: "/labs",
+        href: labDayHref(day, markers),
+      }),
+    ),
+    standing: [],
+  };
+}
+
+/** At most this many seizure types name a seizure day. */
+const SEIZURE_DAY_NAMES = 3;
+
+/**
+ * One point per day with seizures (#1368), in the person's own day. The
+ * label lists the day's seizure types by the person's own names, the sub
+ * the number of seizures, a logged run of several counted as several.
+ */
+async function seizuresLane(frame: LaneFrame): Promise<LaneRead> {
+  const [rows, types] = await Promise.all([
+    prisma.seizureEvent.findMany({
+      where: { userId: frame.userId },
+      select: { onsetAt: true, count: true, typeProfileId: true },
+      orderBy: [{ onsetAt: "asc" }, { id: "asc" }],
+    }),
+    prisma.seizureTypeProfile.findMany({
+      where: { userId: frame.userId },
+      select: { id: true, labelEncrypted: true },
+    }),
+  ]);
+  const labelOf = new Map(
+    types.map((t) => [
+      t.id,
+      decryptSeizureText(t.labelEncrypted, "label") ?? "",
+    ]),
+  );
+  const days = new Map<string, { count: number; names: string[] }>();
+  for (const r of rows) {
+    const day = userDayKey(r.onsetAt, frame.tz);
+    const entry = days.get(day) ?? { count: 0, names: [] };
+    entry.count += r.count;
+    const name = r.typeProfileId ? labelOf.get(r.typeProfileId) : undefined;
+    if (name && !entry.names.includes(name)) entry.names.push(name);
+    days.set(day, entry);
+  }
+  return {
+    items: [...days].map(([day, { count, names }]) =>
+      item({
+        id: `seizure-day:${day}`,
+        kind: "seizureDay",
+        start: day,
+        end: null,
+        open: false,
+        label: names.slice(0, SEIZURE_DAY_NAMES).join(", "),
+        sub: String(count),
+        href: dayHref("seizures", day),
       }),
     ),
     standing: [],
@@ -493,7 +632,7 @@ async function documentsLane(frame: LaneFrame): Promise<LaneRead> {
           open: false,
           label: r.title ?? r.filename ?? "",
           sub: r.kind,
-          href: `/documents?doc=${r.id}`,
+          href: recordHref("document", r.id),
         }),
       ];
     }),
@@ -502,30 +641,65 @@ async function documentsLane(frame: LaneFrame): Promise<LaneRead> {
 }
 
 async function cycleLane(frame: LaneFrame): Promise<LaneRead> {
-  const rows = await prisma.menstrualCycle.findMany({
+  const [rows, profile] = await Promise.all([
+    cycleRows(frame),
+    loadPregnancyFields(prisma, frame.userId),
+  ]);
+  // The pregnancy and postpartum stretches the owner set, drawn in
+  // the cycle lane so the value lines above read in their frame.
+  const stretches = profile ? pregnancySpans(profile) : [];
+  return {
+    items: [
+      ...rows.map((r) =>
+        item({
+          id: r.id,
+          kind: "cycle",
+          start: r.startDate,
+          end: r.endDate,
+          open: r.endDate === null,
+          label: "cycle",
+          href: pageHref("cycle"),
+        }),
+      ),
+      ...stretches.map((span) =>
+        item({
+          id: `${span.kind}:${span.start}`,
+          kind: span.kind,
+          start: span.start,
+          end: span.end,
+          open: span.end === null,
+          label: span.kind,
+          href: pageHref("cycle"),
+        }),
+      ),
+    ],
+    standing: [],
+  };
+}
+
+/**
+ * The observed cycles the lane draws. Exported for the charts' cycle phases
+ * (`src/lib/charts/context-markers.ts`), which read the same rows with the
+ * two fields a phase needs, so the lane and the phases never count a
+ * different set of cycles.
+ */
+export async function cycleRows(frame: LaneFrame) {
+  return prisma.menstrualCycle.findMany({
     where: {
       userId: frame.userId,
       deletedAt: null,
       isPredicted: false,
       absorbedIntoId: null,
     },
-    select: { id: true, startDate: true, endDate: true },
+    select: {
+      id: true,
+      startDate: true,
+      endDate: true,
+      periodEndDate: true,
+      ovulationDate: true,
+    },
     orderBy: { startDate: "asc" },
   });
-  return {
-    items: rows.map((r) =>
-      item({
-        id: r.id,
-        kind: "cycle",
-        start: r.startDate,
-        end: r.endDate,
-        open: r.endDate === null,
-        label: "cycle",
-        href: "/cycle",
-      }),
-    ),
-    standing: [],
-  };
 }
 
 export const LANE_READERS: Readonly<
@@ -533,6 +707,7 @@ export const LANE_READERS: Readonly<
 > = Object.freeze({
   life: lifeLane,
   illness: illnessLane,
+  seizures: seizuresLane,
   allergies: allergiesLane,
   medications: medicationsLane,
   vaccinations: vaccinationsLane,

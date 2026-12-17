@@ -43,7 +43,12 @@ export interface FhirReference {
  * type-checking.
  */
 export interface FhirIdentifier {
-  system: string;
+  /**
+   * The namespace. Absent only on an insurance member id from a country
+   * without a verified national system, which carries `type` instead.
+   */
+  system?: string;
+  type?: FhirCodeableConcept;
   value: string;
 }
 
@@ -70,6 +75,18 @@ export interface FhirObservationComponent {
   valueQuantity?: FhirQuantity;
   valueInteger?: number;
   valueString?: string;
+  /** A coded answer (seizure diary: sleep state, post-ictal state). */
+  valueCodeableConcept?: FhirCodeableConcept;
+  valueBoolean?: boolean;
+}
+
+/**
+ * An R4 extension carrying an integer (the seizure diary's
+ * `count` > 1 on a tally Observation).
+ */
+export interface FhirIntegerExtension {
+  url: string;
+  valueInteger: number;
 }
 
 export interface FhirPatient {
@@ -89,7 +106,19 @@ export interface FhirAnnotation {
 export interface FhirObservation {
   resourceType: "Observation";
   id: string;
-  status: "final";
+  /**
+   * `final`, or v1.48.0 `preliminary` for a seizure the person or carer
+   * recorded as suspected.
+   */
+  status: "final" | "preliminary";
+  /** The tally count on a seizure Observation standing for several. */
+  extension?: FhirIntegerExtension[];
+  /** Who recorded it (a carer as `RelatedPerson`, else the Patient). */
+  performer?: FhirReference[];
+  /** The ED or admission Encounter a seizure led to. */
+  encounter?: FhirReference;
+  /** A cluster Observation's member seizures. */
+  hasMember?: FhirReference[];
   category?: FhirCodeableConcept[];
   code: FhirCodeableConcept;
   subject: FhirReference;
@@ -116,6 +145,12 @@ export interface FhirObservation {
   component?: FhirObservationComponent[];
   /** v1.10.0 — descriptive note (e.g. the wellness-score disclaimer). */
   note?: FhirAnnotation[];
+  /**
+   * R4 `Observation.device`, by name only: the app and device a relayed
+   * reading came from (`reading-origin.ts`). HealthLog keeps no Device
+   * resource for them, and a display-only Reference is valid R4.
+   */
+  device?: { display: string };
   /**
    * v1.17.1 — R4 `Observation.referenceRange`. Carries the lab's reported
    * normal bounds for a structured lab result; either bound may be absent
@@ -186,16 +221,28 @@ export interface FhirMedicationAdministration {
   effectiveDateTime: string;
   /** Single dosage (R4 `0..1`). Present only when a structured `dose` exists. */
   dosage?: FhirDosage;
+  /** The seizure Observation a rescue dose was given for. */
+  reasonReference?: FhirReference[];
+  /** The recorded effect of a rescue dose. */
+  note?: FhirAnnotation[];
 }
 
 export interface FhirDiagnosticReport {
   resourceType: "DiagnosticReport";
   id: string;
   status: "final";
+  /** `RAD` (v2-0074) on an imaging exam's report. */
+  category?: FhirCodeableConcept[];
   code: FhirCodeableConcept;
   subject: FhirReference;
   effectivePeriod?: FhirPeriod;
+  /** the exam day of an imaging report. */
+  effectiveDateTime?: string;
+  /** the facility of an imaging exam, as a display-only reference. */
+  performer?: Array<{ display: string }>;
   result?: FhirReference[];
+  /** the person's own conclusion of an imaging exam. */
+  conclusion?: string;
 }
 
 export interface FhirOrganization {
@@ -213,8 +260,10 @@ export interface FhirCoverage {
   contained?: FhirOrganization[];
   /** The covered party — Reference(Patient). */
   beneficiary: FhirReference;
-  /** German KVNR (the subscriber's member id), when present. */
+  /** The subscriber's member id (the insurance number), when present. */
   subscriberId?: string;
+  /** The plan's group (a US group number), when present. */
+  class?: { type: FhirCodeableConcept; value: string }[];
   /**
    * Insurer(s) — Reference to the contained Organization. R4 marks this `1..*`;
    * required here so a payor-less Coverage cannot be constructed. A record that

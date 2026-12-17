@@ -9,7 +9,7 @@
 
 import { useRef, useState, type FormEvent } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Loader2, Save } from "lucide-react";
+import { Loader2 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { SettingsCardActions } from "@/components/settings/_card-actions";
@@ -18,6 +18,7 @@ import { Label } from "@/components/ui/label";
 import { PasswordInput } from "@/components/ui/password-input";
 import { apiPatch } from "@/lib/api/api-fetch";
 import { localizedApiError } from "@/lib/api/localized-error";
+import { CONFIRMS_INLINE } from "@/lib/api/mutation-feedback";
 import { useTranslations } from "@/lib/i18n/context";
 import { aiInputDependentKeys, invalidateKeys } from "@/lib/query-keys";
 
@@ -61,6 +62,8 @@ export function CompatProviderForm({
   }
 
   const saveMutation = useMutation({
+    // Confirms in place: the saved line above the action row.
+    meta: CONFIRMS_INLINE,
     mutationFn: async () => {
       const body: Record<string, unknown> = {
         provider: uiToLegacyProviderEnum("openai-compatible"),
@@ -100,9 +103,6 @@ export function CompatProviderForm({
       onSubmit={submit}
       noValidate
     >
-      <p className="text-muted-foreground text-xs">
-        {t("settings.ai.compat.description")}
-      </p>
       <div>
         <Label htmlFor="ai-compat-base-url">
           {t("settings.ai.baseUrlLabel")}
@@ -119,15 +119,19 @@ export function CompatProviderForm({
         <Label htmlFor="ai-compat-key">
           {t("settings.ai.compat.keyLabel")}
         </Label>
-        <PasswordInput
-          id="ai-compat-key"
-          value={apiKey}
-          onChange={(e) => setApiKey(e.target.value)}
-          placeholder={
-            userProvider?.hasCompatKey ? t("settings.ai.savedShort") : ""
-          }
-          className="mt-1"
-        />
+        <div className="mt-1 flex items-center gap-2 [&>div]:min-w-0 [&>div]:flex-1">
+          <PasswordInput
+            id="ai-compat-key"
+            value={apiKey}
+            onChange={(e) => setApiKey(e.target.value)}
+            placeholder={
+              userProvider?.hasCompatKey ? t("settings.ai.savedShort") : ""
+            }
+          />
+          {userProvider?.hasCompatKey ? (
+            <RemoveSavedKeyButton field="compatKey" />
+          ) : null}
+        </div>
       </div>
       <div>
         <Label htmlFor="ai-compat-model">{t("settings.ai.modelLabel")}</Label>
@@ -138,9 +142,6 @@ export function CompatProviderForm({
           placeholder="anthropic/claude-sonnet-4-6"
           className="mt-1"
         />
-        <p className="text-muted-foreground mt-1 text-xs">
-          {t("settings.ai.compat.modelHint")}
-        </p>
       </div>
       <ReasoningEffortField
         id="ai-compat-reasoning"
@@ -155,21 +156,15 @@ export function CompatProviderForm({
       )}
 
       <SettingsCardActions>
-        {userProvider?.hasCompatKey && (
-          <RemoveSavedKeyButton field="compatKey" />
-        )}
         <Button
           type="submit"
           size="sm"
-          className="min-h-11 sm:min-h-9"
           aria-busy={saveMutation.isPending || undefined}
           disabled={saveMutation.isPending}
         >
           {saveMutation.isPending ? (
             <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" />
-          ) : (
-            <Save className="h-4 w-4" />
-          )}
+          ) : null}
           {t("settings.ai.saveCta")}
         </Button>
       </SettingsCardActions>

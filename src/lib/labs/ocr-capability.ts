@@ -2,12 +2,11 @@
  * v1.18.9 — resolve whether a user's configured AI provider can read images,
  * and (for the extract route) pick the first vision-capable provider instance.
  *
- * Capability is a function of (providerType, model). The user's `aiModel`
- * applies to a per-user provider entry; the operator's `adminAiModel` applies
- * to the `admin-openai` fallback entry. We resolve the chain instances via
+ * Capability is a function of the client each chain entry is built as: its
+ * wire and the model it sends. We resolve the chain instances via
  * `resolveProviderChain` (so credentials + Codex-token refresh are handled in
- * one place) and pair each surviving entry with the model that drives its
- * vision allowlist.
+ * one place) and ask each built client, so the scan is offered exactly when
+ * the request it starts would send an image to a model that reads one.
  */
 import { aiEgressRefusal } from "@/lib/ai/capabilities/egress";
 import { getAiCapability } from "@/lib/ai/capabilities/gate";
@@ -15,7 +14,11 @@ import {
   AiUnavailableError,
   type NoProviderRefusal,
 } from "@/lib/ai/capabilities/refusal";
-import { PICK_DECIDED_REASONS } from "@/lib/ai/capabilities/types";
+import {
+  PICK_DECIDED_REASONS,
+  type AiCapabilityKey,
+} from "@/lib/ai/capabilities/types";
+import { isPinnedChain } from "@/lib/ai/named-chains";
 import type { ProviderChainResolved } from "@/lib/ai/provider-runner";
 import { resolveProviderChain } from "@/lib/ai/provider";
 import { chainEntryReadsImages } from "@/lib/ai/codex-slug-chain";
@@ -23,31 +26,27 @@ import { RASTERIZATION_AVAILABLE } from "@/lib/documents/rasterize-pdf";
 import { prisma } from "@/lib/db";
 import { annotate } from "@/lib/logging/context";
 import {
-  supportsPdfForProvider,
+  providerReadsImages,
+  providerReadsPdf,
   type VisionProviderType,
 } from "@/lib/ai/vision-capability";
 import type { OcrCapabilityDto } from "@/lib/validations/labs-ocr";
 
-interface ModelContext {
-  /** The user's selected model (per-user provider entries). */
-  userModel: string | null;
-  /** The operator's admin-key model (the `admin-openai` chain entry). */
-  adminModel: string | null;
-}
-
-/** Whether a chain entry's model can read an image. */
+/**
+ * Whether a chain entry can read an image, decided on the client the chain
+ * built: its wire and the model it sends. The entry's tag names a slot, and
+ * the saved model columns can be empty (the client sends its default) or
+ * belong to someone else (a guardian's chain serving a managed profile), so
+ * neither is asked. Codex picks its model per request and asks its sign-in.
+ */
 function entryReadsImages(
-  providerType: ProviderChainResolved["providerType"],
+  entry: ProviderChainResolved,
   userId: string,
-  ctx: ModelContext,
 ): boolean {
-  // Codex picks its model at request time from the sign-in's working slug
-  // and the models its account is offered, NOT from the user's `aiModel`.
-  // Each Codex path asks its own sign-in: the person's connection, or the
-  // operator-shared central one (`admin-codex`).
-  const model =
-    providerType === "admin-openai" ? ctx.adminModel : ctx.userModel;
-  return chainEntryReadsImages(providerType, userId, model);
+  if (entry.providerType === "codex" || entry.providerType === "admin-codex") {
+    return chainEntryReadsImages(entry.providerType, userId, null);
+  }
+  return providerReadsImages(entry.instance);
 }
 
 /**
@@ -61,8 +60,26 @@ export type ChainReorder = (
 ) => ProviderChainResolved[];
 
 export interface ResolveProviderOptions {
-  /** Reorder the resolved chain before picking. Defaults to identity. */
+  /**
+   * Reorder the resolved chain before picking. Defaults to identity. Never
+   * applied to a capability's pinned named chain (#1404): the person chose
+   * that order for this capability.
+   */
   reorder?: ChainReorder;
+}
+
+/**
+ * The capability's chain, in the order its pick reads it: the pinned named
+ * chain as stored, otherwise the default chain through the caller's reorder.
+ */
+async function capabilityChain(
+  userId: string,
+  capability: AiCapabilityKey,
+  options?: ResolveProviderOptions,
+): Promise<ProviderChainResolved[]> {
+  const resolved = await resolveProviderChain(userId, capability);
+  if (!options?.reorder || isPinnedChain(resolved)) return resolved;
+  return options.reorder(resolved);
 }
 
 /** A vision-capable provider pick: its instance, logical tag, and model. */
@@ -88,44 +105,28 @@ export interface VisionProviderPick {
  */
 export async function resolveVisionProvider(
   userId: string,
+  capability: AiCapabilityKey,
   options?: ResolveProviderOptions,
 ): Promise<VisionProviderPick> {
   const userRow = await prisma.user.findUnique({
     where: { id: userId },
-    select: { aiModel: true, labsLocalOcrEnabled: true },
+    select: { labsLocalOcrEnabled: true },
   });
-  const settings = await prisma.appSettings.findUnique({
-    where: { id: "singleton" },
-    select: { adminAiModel: true },
-  });
-
   const localOcrEnabled = userRow?.labsLocalOcrEnabled ?? false;
-
-  // The OCR path always uses the main configured provider chain — the user's
-  // model drives the vision allowlist.
-  const ctx: ModelContext = {
-    userModel: userRow?.aiModel ?? null,
-    adminModel: settings?.adminAiModel ?? null,
-  };
-
-  const resolvedChain = await resolveProviderChain(userId);
 
   // Apply the caller's reorder (document class demotes external providers below
   // local) before picking; labs passes no reorder → identity.
-  const chain = options?.reorder
-    ? options.reorder(resolvedChain)
-    : resolvedChain;
+  const chain = await capabilityChain(userId, capability, options);
 
   for (const entry of chain) {
-    const providerType = entry.providerType as VisionProviderType;
-    if (entryReadsImages(entry.providerType, userId, ctx)) {
+    if (entryReadsImages(entry, userId)) {
       return {
         chain,
         localOcrEnabled,
         pick: {
           entry,
-          providerType,
-          pdfSupported: supportsPdfForProvider(providerType),
+          providerType: entry.providerType as VisionProviderType,
+          pdfSupported: providerReadsPdf(entry.instance),
         },
       };
     }
@@ -142,6 +143,7 @@ export async function resolveVisionProvider(
  */
 export async function resolveTextProvider(
   userId: string,
+  capability: AiCapabilityKey,
   options?: ResolveProviderOptions,
 ): Promise<{
   chain: ProviderChainResolved[];
@@ -149,10 +151,7 @@ export async function resolveTextProvider(
 }> {
   // The text-mode structuring pass needs no vision — any configured provider in
   // the main chain can structure the OCR'd text.
-  const resolvedChain = await resolveProviderChain(userId);
-  const chain = options?.reorder
-    ? options.reorder(resolvedChain)
-    : resolvedChain;
+  const chain = await capabilityChain(userId, capability, options);
   const entry = chain[0];
   return {
     chain,
@@ -195,8 +194,8 @@ export async function requireLabsOcrProvider(
 ) {
   const { chain, pick } =
     mode === "vision"
-      ? await resolveVisionProvider(userId)
-      : await resolveTextProvider(userId);
+      ? await resolveVisionProvider(userId, "labsOcr")
+      : await resolveTextProvider(userId, "labsOcr");
   if (!pick) {
     annotate({
       action: { name: "labs.ocr.providerUnsupported" },
@@ -232,7 +231,7 @@ export async function resolveOcrCapability(
   userId: string,
 ): Promise<OcrCapabilityDto> {
   const [{ chain, pick, localOcrEnabled }, ai] = await Promise.all([
-    resolveVisionProvider(userId),
+    resolveVisionProvider(userId, "labsOcr"),
     getAiCapability("labsOcr"),
   ]);
 

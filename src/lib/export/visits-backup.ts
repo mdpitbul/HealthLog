@@ -6,9 +6,10 @@
  * "is this carried at both ends?" answers it here, and a reader who greps only
  * the restore ROUTE gets a false negative, because the route delegates.
  *
- * Five models ride: the practitioners, the encounters, and the three link
- * tables between an encounter and a document, a lab result or a condition
- * episode. All five are carried rather than owed. A neighbour on the debt
+ * Six models ride: the practitioners, the treatment series
+ * (`treatment-series-backup.ts`), the encounters, and the three link tables
+ * between an encounter and a document, a lab result or a condition episode.
+ * All six are carried rather than owed. A neighbour on the debt
  * register already says what the alternative costs — the filing between
  * documents and conditions is lost — and a restore that returned visits and
  * documents with nothing between them would be the same loss one layer
@@ -47,6 +48,14 @@ import {
   sealBytesForRestore,
 } from "@/lib/export/sealed-text";
 import { readPractitionerContact } from "@/lib/practitioners/dto";
+import {
+  TREATMENT_SERIES_BACKUP_SELECT,
+  restoreTreatmentSeries,
+  toTreatmentSeriesBackupEntry,
+  type RestoredTreatmentSeries,
+  type TreatmentSeriesBackupEntry,
+} from "@/lib/export/treatment-series-backup";
+import { restoreEncounterLinks } from "@/lib/export/visit-links-restore";
 import {
   recordUnknownKeys,
   type RestoreSkipLog,
@@ -111,6 +120,8 @@ export interface EncounterBackupEntry {
    * it to NULL, with the drop named, only when the file lacks the reminder.
    */
   reminderId: string | null;
+  /** The treatment series this visit is a session of, when it travels. */
+  seriesId: string | null;
   createdAt: string;
   updatedAt: string;
   deletedAt?: string | null;
@@ -125,6 +136,7 @@ export interface EncounterLinkBackupEntry {
 
 export interface VisitsBackupSection {
   practitioners: PractitionerBackupEntry[];
+  treatmentSeries: TreatmentSeriesBackupEntry[];
   encounters: EncounterBackupEntry[];
   encounterDocumentLinks: EncounterLinkBackupEntry[];
   encounterLabLinks: EncounterLinkBackupEntry[];
@@ -133,6 +145,7 @@ export interface VisitsBackupSection {
 
 export interface VisitsBackupCounts {
   practitioners: number;
+  treatmentSeries: number;
   encounters: number;
   encounterLinks: number;
 }
@@ -172,6 +185,7 @@ const ENCOUNTER_BACKUP_SELECT = {
   clinicalEncrypted: true,
   laterality: true,
   reminderId: true,
+  seriesId: true,
   createdAt: true,
   updatedAt: true,
   deletedAt: true,
@@ -207,6 +221,7 @@ export async function buildVisitsBackupSection(
   prisma: Pick<
     PrismaClient,
     | "practitioner"
+    | "treatmentSeries"
     | "encounter"
     | "encounterDocumentLink"
     | "encounterLabLink"
@@ -219,6 +234,7 @@ export async function buildVisitsBackupSection(
 
   const [
     practitionerRows,
+    seriesRows,
     encounterRows,
     documentLinkRows,
     labLinkRows,
@@ -236,10 +252,17 @@ export async function buildVisitsBackupSection(
               { deletedAt: null },
               { encounters: { some: { deletedAt: null } } },
               { vaccinations: { some: { deletedAt: null } } },
+              { prescribedSeries: { some: { deletedAt: null } } },
+              { performedSeries: { some: { deletedAt: null } } },
             ],
           },
       orderBy: [{ name: "asc" }, { id: "asc" }],
       select: PRACTITIONER_BACKUP_SELECT,
+    }),
+    prisma.treatmentSeries.findMany({
+      where: disasterRecovery ? { userId } : { userId, deletedAt: null },
+      orderBy: [{ startsOn: "asc" }, { id: "asc" }],
+      select: TREATMENT_SERIES_BACKUP_SELECT,
     }),
     prisma.encounter.findMany({
       where: disasterRecovery ? { userId } : { userId, deletedAt: null },
@@ -262,6 +285,8 @@ export async function buildVisitsBackupSection(
       select: ENCOUNTER_CONDITION_LINK_BACKUP_SELECT,
     }),
   ]);
+
+  const exportedSeries = new Set(seriesRows.map((row) => row.id));
 
   return {
     practitioners: practitionerRows.map((row) => ({
@@ -311,6 +336,9 @@ export async function buildVisitsBackupSection(
         ? { deletedAt: row.deletedAt?.toISOString() ?? null }
         : {}),
     })),
+    treatmentSeries: seriesRows.map((row) =>
+      toTreatmentSeriesBackupEntry(row, disasterRecovery),
+    ),
     encounters: encounterRows.map((row) => ({
       id: row.id,
       occurredAt: row.occurredAt.toISOString(),
@@ -350,6 +378,10 @@ export async function buildVisitsBackupSection(
           }),
       laterality: row.laterality,
       reminderId: row.reminderId,
+      // Named only when the series travels too (a portable file leaves a
+      // deleted one out), so a restore never reports it as dropped.
+      seriesId:
+        row.seriesId && exportedSeries.has(row.seriesId) ? row.seriesId : null,
       createdAt: row.createdAt.toISOString(),
       updatedAt: row.updatedAt.toISOString(),
       ...(disasterRecovery
@@ -380,6 +412,7 @@ export function countVisitsBackupSection(
 ): VisitsBackupCounts {
   return {
     practitioners: section.practitioners.length,
+    treatmentSeries: section.treatmentSeries.length,
     encounters: section.encounters.length,
     encounterLinks:
       section.encounterDocumentLinks.length +
@@ -391,6 +424,7 @@ export function countVisitsBackupSection(
 /** Counts the visit restore wiped, for the audit trail. */
 export interface VisitsRestoreCleared {
   practitioners: number;
+  treatmentSeries: number;
   encounters: number;
   encounterLinks: number;
 }
@@ -405,6 +439,8 @@ export interface VisitsRestoreCleared {
  */
 export interface VisitsRestoreInput {
   practitioners: RestoredPractitioner[];
+  /** Absent in a file written before the series existed. */
+  treatmentSeries?: RestoredTreatmentSeries[];
   encounters: RestoredEncounter[];
   encounterDocumentLinks: EncounterLinkBackupEntry[];
   encounterLabLinks: EncounterLinkBackupEntry[];
@@ -459,6 +495,7 @@ export type RestoredEncounter = Pick<
       | "bodySite"
       | "laterality"
       | "reminderId"
+      | "seriesId"
     >
   > & { deletedAt?: string | null };
 
@@ -476,6 +513,25 @@ export type RestoredEncounter = Pick<
  * report every one of those references as unresolvable and be counted as a
  * successful restore of a thinner record.
  */
+/**
+ * The visits' lab links pointed at the lab results the restore wrote. A
+ * portable restore mints fresh lab result ids, so a link names the source id
+ * (`labResultIdBySourceId`, filled by the labs step) and is written against
+ * the new one; without it every visit came back without its lab results.
+ */
+export function withRestoredLabIds<T extends VisitsRestoreInput>(
+  payload: T,
+  labResultIdBySourceId: ReadonlyMap<string, string>,
+): T {
+  return {
+    ...payload,
+    encounterLabLinks: payload.encounterLabLinks.map((link) => ({
+      ...link,
+      targetId: labResultIdBySourceId.get(link.targetId) ?? link.targetId,
+    })),
+  };
+}
+
 export async function restoreVisitsData(
   tx: Prisma.TransactionClient,
   ownerId: string,
@@ -490,6 +546,9 @@ export async function restoreVisitsData(
     (await tx.encounterConditionLink.deleteMany({ where: { userId: ownerId } }))
       .count;
   const clearedEncounters = await tx.encounter.deleteMany({
+    where: { userId: ownerId },
+  });
+  const clearedSeries = await tx.treatmentSeries.deleteMany({
     where: { userId: ownerId },
   });
   const clearedPractitioners = await tx.practitioner.deleteMany({
@@ -557,6 +616,18 @@ export async function restoreVisitsData(
   const restoredReminders = new Set(reminderRows.map((row) => row.id));
   const droppedReminders: string[] = [];
 
+  // The treatment series, after the address book and the conditions they name
+  // and before the visits that name them.
+  const restoredSeries = await restoreTreatmentSeries(
+    tx,
+    ownerId,
+    payload.treatmentSeries ?? [],
+    restoredPractitioners,
+    skips,
+    unopened,
+  );
+  const droppedSeries: string[] = [];
+
   if (payload.encounters.length > 0) {
     await tx.encounter.createMany({
       data: payload.encounters.map((entry) => {
@@ -574,6 +645,13 @@ export async function restoreVisitsData(
             : null;
         if (entry.reminderId && reminderId === null) {
           droppedReminders.push(entry.reminderId);
+        }
+        const seriesId =
+          entry.seriesId && restoredSeries.has(entry.seriesId)
+            ? entry.seriesId
+            : null;
+        if (entry.seriesId && seriesId === null) {
+          droppedSeries.push(entry.seriesId);
         }
         return {
           id: entry.id,
@@ -610,6 +688,7 @@ export async function restoreVisitsData(
           ),
           laterality: entry.laterality ?? null,
           reminderId,
+          seriesId,
           createdAt: new Date(entry.createdAt),
           updatedAt: new Date(entry.updatedAt),
           deletedAt: entry.deletedAt ? new Date(entry.deletedAt) : null,
@@ -630,115 +709,25 @@ export async function restoreVisitsData(
     [...new Set(droppedReminders)],
     droppedReminders,
   );
+  recordUnknownKeys(
+    skips,
+    "visitReference",
+    [...new Set(droppedSeries)],
+    droppedSeries,
+  );
   recordUnknownKeys(skips, "visitCiphertext", unopened, unopened);
 
-  const restoredEncounters = new Set(payload.encounters.map((e) => e.id));
-
-  /**
-   * Write the links whose far side actually came back, and name the rest.
-   *
-   * The far side is checked against the database rather than against the
-   * payload, because the document, the lab result and the episode are restored
-   * by other branches in the same transaction and this is the only place that
-   * can see all three.
-   */
-  async function restoreLinks(
-    entries: EncounterLinkBackupEntry[],
-    existingTargetIds: Set<string>,
-    write: (
-      rows: Array<{
-        encounterId: string;
-        targetId: string;
-        createdAt: Date;
-      }>,
-    ) => Promise<void>,
-  ): Promise<void> {
-    const writable: Array<{
-      encounterId: string;
-      targetId: string;
-      createdAt: Date;
-    }> = [];
-    const dropped: string[] = [];
-    for (const entry of entries) {
-      if (
-        restoredEncounters.has(entry.encounterId) &&
-        existingTargetIds.has(entry.targetId)
-      ) {
-        writable.push({
-          encounterId: entry.encounterId,
-          targetId: entry.targetId,
-          createdAt: new Date(entry.createdAt),
-        });
-      } else {
-        dropped.push(entry.targetId);
-      }
-    }
-    if (writable.length > 0) await write(writable);
-    recordUnknownKeys(skips, "visitReference", [...new Set(dropped)], dropped);
-  }
-
-  const [documentIds, labResultIds, episodeIds] = await Promise.all([
-    tx.inboundDocument.findMany({
-      where: { userId: ownerId },
-      select: { id: true },
-    }),
-    tx.labResult.findMany({
-      where: { userId: ownerId },
-      select: { id: true },
-    }),
-    tx.illnessEpisode.findMany({
-      where: { userId: ownerId },
-      select: { id: true },
-    }),
-  ]);
-
-  await restoreLinks(
-    payload.encounterDocumentLinks,
-    new Set(documentIds.map((row) => row.id)),
-    async (rows) => {
-      await tx.encounterDocumentLink.createMany({
-        data: rows.map((row) => ({
-          userId: ownerId,
-          encounterId: row.encounterId,
-          documentId: row.targetId,
-          createdAt: row.createdAt,
-        })),
-      });
-    },
-  );
-
-  await restoreLinks(
-    payload.encounterLabLinks,
-    new Set(labResultIds.map((row) => row.id)),
-    async (rows) => {
-      await tx.encounterLabLink.createMany({
-        data: rows.map((row) => ({
-          userId: ownerId,
-          encounterId: row.encounterId,
-          labResultId: row.targetId,
-          createdAt: row.createdAt,
-        })),
-      });
-    },
-  );
-
-  await restoreLinks(
-    payload.encounterConditionLinks,
-    new Set(episodeIds.map((row) => row.id)),
-    async (rows) => {
-      await tx.encounterConditionLink.createMany({
-        data: rows.map((row) => ({
-          userId: ownerId,
-          encounterId: row.encounterId,
-          episodeId: row.targetId,
-          createdAt: row.createdAt,
-        })),
-      });
-    },
+  await restoreEncounterLinks(
+    tx,
+    ownerId,
+    payload,
+    new Set(payload.encounters.map((e) => e.id)),
+    skips,
   );
 
   return {
     practitioners: clearedPractitioners.count,
+    treatmentSeries: clearedSeries.count,
     encounters: clearedEncounters.count,
     encounterLinks: clearedLinks,
   };

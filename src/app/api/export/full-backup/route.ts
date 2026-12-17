@@ -1,7 +1,7 @@
 /**
  * GET /api/export/full-backup
  *
- * v1.4.16 phase B7. Single-file user-scoped JSON dump that matches the
+ * v1.4.16. Single-file user-scoped JSON dump that matches the
  * canonical `backupPayloadSchema` (see `src/lib/validations/backup.ts`)
  * — same shape the pg-boss `data-backup` worker writes weekly, so a
  * user can hand this file to an admin and `POST /api/admin/backups/upload`
@@ -45,7 +45,10 @@ import { streamToResponseBody } from "@/lib/export/response-stream";
 import { NextRequest, NextResponse } from "next/server";
 
 export const GET = apiHandler(async (request: NextRequest) => {
-  const auth = await requireRecentProof({ bearer: "elevation" });
+  const auth = await requireRecentProof({
+    bearer: "elevation",
+    record: "owner",
+  });
   const { user } = auth;
   annotate({ action: { name: "user.export.full-backup" } });
 

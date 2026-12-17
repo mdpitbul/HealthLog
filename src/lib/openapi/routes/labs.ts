@@ -11,6 +11,8 @@ import { withRelated } from "./relation-links";
 import type { ZodOpenApiObject } from "zod-openapi";
 import { z } from "zod/v4";
 
+import { DATE_ONLY_DOC_TIME_ZONE } from "@/lib/validations/date-only";
+
 import { LAB_UNIT_DESCRIPTION } from "@/lib/labs/dimensionless";
 
 import {
@@ -19,6 +21,11 @@ import {
   listLabResultsSchema,
   updateLabResultSchema,
 } from "@/lib/validations/labs";
+import {
+  FHIR_LAB_FAILURE_REASONS,
+  FHIR_LAB_SKIP_REASONS,
+} from "@/lib/labs/fhir-import/types";
+import { fhirLabBatchSchema } from "@/lib/validations/labs-fhir";
 
 import {
   dataEnvelope,
@@ -33,13 +40,17 @@ import {
 // Zod 4's `.meta()` returns a NEW instance carrying the id rather than
 // annotating in place, so each annotated schema is bound to a const and the
 // route table below references that const — a bare call would register nothing.
-const createLabResultRequest = createLabResultSchema.meta({
+const createLabResultRequest = createLabResultSchema(
+  DATE_ONLY_DOC_TIME_ZONE,
+).meta({
   id: "CreateLabResultRequest",
   description:
-    'Record a single biomarker reading (HbA1c, LDL, ferritin, TSH, …). A reading is EITHER numeric (`value` + `unit`, optional reference bounds) OR qualitative (`valueText`, e.g. "negativ" / "positiv") — exactly one, never both, never neither. `analyte` + `unit` are free-form (a lab prints its own naming); a qualitative reading needs no unit / bounds. When both numeric bounds are present `referenceLow` must not exceed `referenceHigh`. `takenAt` is a backdatable ISO instant (no future, ≤ 50 years past). The optional `note` is encrypted at rest. The optional `source` records provenance: `"OCR"` for an on-device-OCR capture (the raw image never reaches the server on this path), defaulting to `"MANUAL"` when omitted. The optional `encounterId` files the reading against a visit the caller owns — always optional, and a link that could not be made never fails the reading.',
+    'Record a single biomarker reading (HbA1c, LDL, ferritin, TSH, …). A reading is EITHER numeric (`value` + `unit`, optional reference bounds) OR qualitative (`valueText`, e.g. "negativ" / "positiv") — exactly one, never both, never neither. `analyte` + `unit` are free-form (a lab prints its own naming); a qualitative reading needs no unit / bounds. When both numeric bounds are present `referenceLow` must not exceed `referenceHigh`. `takenAt` is a backdatable ISO instant (no future, ≤ 50 years past), or a date-only `YYYY-MM-DD` for a report that states only its date: that is stored at 12:00 UTC of the day (an instant at exactly 12:00:00.000Z is read the same way) and refused only when the day is after today in the profile time zone. The optional `note` is encrypted at rest. The optional `source` records provenance: `"OCR"` for an on-device-OCR capture (the raw image never reaches the server on this path), defaulting to `"MANUAL"` when omitted. The optional `encounterId` files the reading against a visit the caller owns — always optional, and a link that could not be made never fails the reading.',
 });
 
-const updateLabResultRequest = updateLabResultSchema.meta({
+const updateLabResultRequest = updateLabResultSchema(
+  DATE_ONLY_DOC_TIME_ZONE,
+).meta({
   id: "UpdateLabResultRequest",
   description:
     "Partial edit of a lab result. An omitted key leaves the column untouched; an explicit `null` on `panel` / `note` / a reference bound clears it. Edit the matching value field for the row's type — `value` for a numeric row, `valueText` for a qualitative one; a request must not carry both, and a cross-type edit (the wrong field for the row) is rejected.",
@@ -88,7 +99,10 @@ const labResultRow = z
     referenceOrigin: referenceOriginEnum,
     referenceDivergesFromCatalog: z.boolean(),
     takenAt: z.string(),
-    source: z.string(),
+    source: z.string().meta({
+      description:
+        "Where the reading came from: `MANUAL` (typed), `OCR` (a scanned report), `DOCUMENT` (a document import), `IMPORT` (a lab CSV) or `APPLE_HEALTH` (Apple Health's Health Records, from an export or `POST /api/labs/fhir-batch`). Open-ended: render an unknown value as-is.",
+    }),
     hasNote: z.boolean(),
     rangeStatus: rangeStatusEnum,
     createdAt: z.string(),
@@ -180,6 +194,37 @@ export const labOverviewResponse = z
   })
   .meta({ id: "LabOverviewResponse" });
 
+const fhirLabBatchRequest = fhirLabBatchSchema.meta({
+  id: "FhirLabBatchRequest",
+  description:
+    "1 to 200 Health Records lab results (`HKClinicalTypeIdentifierLabResultRecord`), each the FHIR resource as JSON plus the HealthKit fields its identity is built from. Send a panel and its members in the same batch so the members carry the panel's name. No `userId`: the owner is the caller.",
+});
+
+const fhirLabRecordResult = z
+  .object({
+    index: z.number().int(),
+    status: z.enum(["inserted", "duplicate", "skipped", "failed"]),
+    reason: z
+      .enum([...FHIR_LAB_SKIP_REASONS, ...FHIR_LAB_FAILURE_REASONS])
+      .optional(),
+  })
+  .meta({
+    id: "FhirLabRecordResult",
+    description:
+      "One record's outcome, by its position in the request. `inserted`: written. `duplicate`: the record already holds it, under the same identity (deleted readings included, also once the reading or its whole marker is gone, so a deleted result stays deleted) or as the same reading on the same day from another source. `skipped`: not a reading HealthLog keeps, with `reason` `not_observation` | `not_lab` (no category names a lab; a code, display or text containing `lab` in any case counts) | `not_final` (preliminary; it is taken once final) | `withdrawn` (entered in error or cancelled; a reading already stored from an earlier version of the result is not removed, delete it through `DELETE /api/labs/{id}`) | `panel_header` | `no_value` | `unsupported_value` | `no_date` | `future_date` | `invalid_date` | `too_large` (a resource over 256 KiB). `failed`: a reading that could not be stored, with `reason` `missing_unit` (a number without a unit; a specific gravity, a pH or an INR, known by its LOINC code, is read as the unity `1` instead) | `unit_mismatch` (the account's marker is in a unit this one does not convert into) | `marker_unit_unset` (the account's marker has no unit and already holds numbers; set the marker's unit, then send it again) | `text_too_long` | `write_failed` (transient: send it again).",
+  });
+
+const fhirLabBatchResponse = z
+  .object({
+    results: z.array(fhirLabRecordResult),
+    inserted: z.number().int(),
+    duplicate: z.number().int(),
+    skipped: z.number().int(),
+    failed: z.number().int(),
+    outcome: z.enum(["empty", "failed", "partial", "success"]),
+  })
+  .meta({ id: "FhirLabBatchResponse" });
+
 const notFound = {
   "404": {
     description: "Lab result not found (or owned by another user).",
@@ -232,10 +277,44 @@ export const labsPaths: NonNullable<ZodOpenApiObject["paths"]> = {
         ...stdResponses,
         "422": {
           description:
-            "Nothing was written. `meta.errorCode` = `labs.create.invalid` when the body failed validation (every issue under `details.issues`), or `labs.unit.mismatch` when a numeric reading states a `unit` other than the one its marker is tracked in AND the pair cannot be converted (`meta.markerUnit`, `meta.readingUnit`, `meta.reason` = `unknown_analyte` | `unknown_unit` | `not_finite`). A unit is compared only when one is sent; with a `biomarkerId` it may be omitted and the marker's unit is then the stated one. Spelling is forgiven (`mmol/l`, `ug/L` for `µg/L`); a different unit is converted when the marker's analyte is known and the pair is in the unit-conversion registry (the 201 response then carries `converted: true`), and refused otherwise, never relabelled.",
+            "Nothing was written. `meta.errorCode` = `labs.create.invalid` when the body failed validation (every issue under `details.issues`), `labs.unit.unset` when the marker has no unit and already holds numbers stored without one (set the marker's unit first; `meta.reason` = `marker_unit_unset`), or `labs.unit.mismatch` when a numeric reading states a `unit` other than the one its marker is tracked in AND the pair cannot be converted (`meta.markerUnit`, `meta.readingUnit`, `meta.reason` = `unknown_analyte` | `unknown_unit` | `not_finite`). A unit is compared only when one is sent; with a `biomarkerId` it may be omitted and the marker's unit is then the stated one. Spelling is forgiven (`mmol/l`, `ug/L` for `µg/L`); a different unit is converted when the marker's analyte is known and the pair is in the unit-conversion registry (the 201 response then carries `converted: true`), and refused otherwise, never relabelled.",
           content: { "application/json": { schema: errorEnvelope } },
         },
         ...recordWriteRateLimitResponse,
+      },
+    },
+  },
+  "/api/labs/fhir-batch": {
+    post: {
+      tags: ["Labs"],
+      summary: "Ingest lab results from Apple Health's Health Records",
+      description:
+        "Maps each FHIR lab result (DSTU2 or R4 Observation) to a lab reading and writes it: final results only (`final`, `amended`, `corrected`), the laboratory category, numeric values in their unit (UCUM codes are read), a value with a comparator (`<0.5 mg/L`) kept as text as printed, string and coded values as text, the report's own reference range, and the panel's name for its members. The name resolves to the caller's marker by its own name, an alias, or the catalog analyte its LOINC code names; a new analyte gets a new marker; a reading in another unit is converted when the conversion is known and refused otherwise. The identity is a digest of `sourceURL` and `identifier`, the same one an Apple Health export import builds, so a result already imported from an export is a `duplicate` here, and sending a batch again is safe. First write wins: an amended result under a held identity is a duplicate. Owner-only: a cookie session or a full-scope login token. The body is capped at 1 MiB (413 past it): a client splits a large sync by size as well as by count. Rate limit 60 batches a minute; Idempotency-Key supported. A response carrying `write_failed` is not replayed for its key. Audits as `labs.fhir.batch` with counts only.",
+      parameters: [idempotencyKeyParameter],
+      requestBody: {
+        required: true,
+        content: { "application/json": { schema: fhirLabBatchRequest } },
+      },
+      responses: {
+        ...idempotentWrite(),
+        "200": {
+          description:
+            "Batch processed; one result per record. `outcome` reads `inserted` against `failed` (skips and duplicates are information, not failure).",
+          content: {
+            "application/json": {
+              schema: dataEnvelope(
+                fhirLabBatchResponse,
+                "FhirLabBatchEnvelope",
+              ),
+            },
+          },
+        },
+        ...stdResponses,
+        "422": {
+          description:
+            "Nothing was written. `meta.errorCode` = `labs.fhir_batch.invalid`: no records, more than 200, a record without a `resource` object, an over-long HealthKit field, or a field the request does not define (every issue under `details.issues`).",
+          content: { "application/json": { schema: errorEnvelope } },
+        },
       },
     },
   },

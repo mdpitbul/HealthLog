@@ -21,18 +21,24 @@
  * not a reason to keep the app down. Exit 1: the directory is kept and the
  * dump failed. The entrypoint then stops the boot and names the switch that skips
  * the dump, because migrating without the way back the operator was promised
- * is the one thing this step exists to prevent.
+ * is the one thing this step exists to prevent. Exit 3: the dump cannot be
+ * taken at all, because the server's major is newer than this image's
+ * `pg_dump` (#1431). That does not pass with a restart, so the entrypoint
+ * says so once and does not restart in a hot loop. At a boot with nothing to
+ * migrate the same pair is a warning, since the nightly dump fails on it.
  *
  * Fast on purpose: one snapshot, `pg_dump`, a count per table for the
  * manifest, `pg_restore --list` to prove the file reads. Nothing else.
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import {
   applyRetention,
+  assertClientServesServer,
   backupDirectoryStatus,
+  ClientTooOldError,
   connect,
   createDatabaseDump,
   latestMigration,
@@ -56,6 +62,78 @@ function imageVersion(env) {
       .version;
   } catch {
     return null;
+  }
+}
+
+/** Hours a pre-migration dump stands for the same pending migrations. */
+const REUSE_HOURS_DEFAULT = 24;
+
+/**
+ * The pre-migration dump already written for this very state, or null: same
+ * newest applied migration, same image, written within `hours`. A boot that
+ * restarts into a refusal (or a crash) finds the pending set unchanged, and
+ * a second identical dump only fills the disk.
+ *
+ * @param {string} dir
+ * @param {{ latestMigration: string | null, appVersion: string | null, buildSha: string | null, hours: number, now?: Date }} want
+ * @returns {string | null} the dump's file name
+ */
+export function recentPreMigrationDump(dir, want) {
+  const now = (want.now ?? new Date()).getTime();
+  let names;
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return null;
+  }
+  for (const name of names.filter((n) =>
+    n.endsWith("-pre-migration.manifest.json"),
+  )) {
+    try {
+      const m = JSON.parse(readFileSync(join(dir, name), "utf8"));
+      const age = now - Date.parse(m.createdAt);
+      if (
+        m.kind === "pre-migration" &&
+        typeof m.file === "string" &&
+        existsSync(join(dir, m.file)) &&
+        (m.latestMigration ?? null) === want.latestMigration &&
+        (m.appVersion ?? null) === want.appVersion &&
+        (m.buildSha ?? null) === want.buildSha &&
+        age >= 0 &&
+        age < want.hours * 3_600_000
+      ) {
+        return m.file;
+      }
+    } catch {
+      // an unreadable manifest is no proof of a dump
+    }
+  }
+  return null;
+}
+
+/** The exit code for a server newer than this image's `pg_dump`. */
+export const CLIENT_TOO_OLD_EXIT = 3;
+
+/**
+ * Warn, and only warn, when this image's `pg_dump` cannot dump the server:
+ * nothing is migrated at this boot, but the nightly dump fails until the
+ * pair is fixed. Any other error here is not this step's to report.
+ *
+ * @param {string} databaseUrl
+ */
+async function warnIfClientTooOld(databaseUrl) {
+  let client;
+  try {
+    client = await connect(databaseUrl);
+    await assertClientServesServer(client, "pg_dump");
+  } catch (error) {
+    if (error instanceof ClientTooOldError) {
+      warn(
+        `${error.message} The nightly database dump fails until the two match; the app starts.`,
+      );
+    }
+  } finally {
+    await client?.end().catch(() => {});
   }
 }
 
@@ -93,7 +171,10 @@ export async function preMigrationDump(env = process.env, options = {}) {
     );
     pending = null;
   }
-  if (pending !== null && pending.length === 0) return 0;
+  if (pending !== null && pending.length === 0) {
+    await warnIfClientTooOld(databaseUrl);
+    return 0;
+  }
   const migrations =
     pending === null
       ? "any pending migrations"
@@ -129,6 +210,20 @@ export async function preMigrationDump(env = process.env, options = {}) {
       `${dir} ${why}, so no dump is taken before ${pending === null ? migrations : `the ${migrations}`}. ` +
         "Mount the backups volume (docker-compose.yml) to keep a way back; continuing.",
     );
+    await warnIfClientTooOld(databaseUrl);
+    return 0;
+  }
+
+  const reuse = recentPreMigrationDump(dir, {
+    latestMigration: applied,
+    appVersion: imageVersion(env),
+    buildSha: (env.NEXT_PUBLIC_APP_BUILD_SHA ?? "").trim() || null,
+    hours: REUSE_HOURS_DEFAULT,
+  });
+  if (reuse !== null) {
+    log(
+      `${reuse} already holds the state before ${migrations} (same image, written within the last day); no second dump.`,
+    );
     return 0;
   }
 
@@ -148,6 +243,10 @@ export async function preMigrationDump(env = process.env, options = {}) {
         `${Object.keys(manifest.rowCounts).length} tables, ${Math.round((Date.now() - started) / 1000)} s).`,
     );
   } catch (error) {
+    if (error instanceof ClientTooOldError) {
+      console.error(`HealthLog: ERROR — ${error.message}`);
+      return CLIENT_TOO_OLD_EXIT;
+    }
     console.error(
       `HealthLog: ERROR — the database dump before migrating failed: ${error instanceof Error ? error.message : String(error)}`,
     );

@@ -27,7 +27,12 @@ import {
   derivedCoverage,
   derivedProvenance,
   glucoseClinicalSchema,
+  HEALTH_SCORE_BAND_DESCRIPTION,
+  HEALTH_SCORE_BAND_SETTER_DESCRIPTION,
+  HEALTH_SCORE_NUMBER_BAND_DESCRIPTION,
   healthScoreBasis,
+  healthScoreWeights,
+  SCORE_SHORT_LABEL_DESCRIPTION,
 } from "./insights/schemas";
 import { dataEnvelope, errorEnvelope, stdResponses } from "./shared";
 import { isoDateTime } from "@/lib/validations/datetime";
@@ -241,6 +246,12 @@ const scorePillarIdEnum = z.enum(SCORE_PILLAR_IDS);
 
 const pillarValue = z.object({
   score: z.number(),
+  band: z
+    .enum(["green", "yellow", "red"])
+    .optional()
+    .describe(
+      "1.50 (feature `insights.score-origin`) — the pillar's own band, resolved on the server from its score by the rule every HealthLog score follows (green from 70, yellow from 50; a pillar score is higher-better). Draw the pillar from this, never from thresholds of your own. Optional so a payload from an older server stays valid; this server sets it on every scored pillar.",
+    ),
   observed: z.object({
     value: z
       .number()
@@ -302,23 +313,27 @@ const pillarValue = z.object({
   deltaEligible: z
     .boolean()
     .describe(
-      "False for slow markers: they set the level but never contribute to the weekly delta.",
+      "False for slow markers: they set the level and stay out of the score's noise floor.",
     ),
   deltaIdentity: z
     .string()
     .describe(
-      "Input/scoring-mode identity. Two windows only form a delta when their identities match.",
+      "Input/scoring-mode identity. Part of the stored day's fingerprint.",
     ),
 });
 
 const compositeValue = z.object({
   score: z.number(),
-  band: z.enum(["green", "yellow", "red"]),
+  band: z
+    .enum(["green", "yellow", "red"])
+    .describe(HEALTH_SCORE_BAND_DESCRIPTION),
+  numberBand: z
+    .enum(["green", "yellow", "red"])
+    .optional()
+    .describe(HEALTH_SCORE_NUMBER_BAND_DESCRIPTION),
   bandSetter: scorePillarIdEnum
     .nullable()
-    .describe(
-      "The pillar that pulled the band down, non-null only when the worst pillar's band is below the mean score's.",
-    ),
+    .describe(HEALTH_SCORE_BAND_SETTER_DESCRIPTION),
   composition: z
     .array(scorePillarIdEnum)
     .describe(
@@ -334,6 +349,7 @@ const compositeValue = z.object({
     .describe(
       "What the number rests on. Since v1.38 a score is produced from one or two areas of health as well as three, with identical arithmetic at each, so this block is the only thing on the wire that distinguishes them. Optional so a composite cached before v1.38 stays valid; the live scorer always sets it.",
     ),
+  weights: healthScoreWeights.optional(),
   noiseFloor: z.number(),
   scoreVersion: z.number().int(),
 });
@@ -396,7 +412,9 @@ const healthScoreReport = z
     delta: z
       .number()
       .nullable()
-      .describe("Move against the previous window, or null when none forms."),
+      .describe(
+        "Today's score minus the stored score of the comparison day (the newest stored day in the week that ends seven days back): the move between two points of the score history. Null whenever `deltaReason` explains why there is none.",
+      ),
     deltaReason: z
       .enum([
         "algorithm_changed",
@@ -438,6 +456,12 @@ const healthScoreReport = z
       .optional()
       .describe(
         "Attached when an illness episode was active as of the scored instant — the instant the score was computed for, not a fresh now. The score is NOT penalised; this frames it. Null when no episode was open. On this route the key is always present; it is optional in the shape because other producers of the report omit it.",
+      ),
+    shortLabel: z
+      .string()
+      .optional()
+      .describe(
+        `${SCORE_SHORT_LABEL_DESCRIPTION} Set on every response of \`GET /api/analytics\`.`,
       ),
   })
   .meta({
@@ -541,7 +565,7 @@ export const analyticsPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       tags: ["Analytics"],
       summary: "The dashboard analytics aggregate",
       description:
-        "The web dashboard's aggregate read, in two shapes chosen by `?slice=`.\n\n`?slice=summaries` returns the slim tile-strip body from two SQL passes; omitting the parameter returns the thick default body. Any OTHER value is refused with 422 (`meta.errorCode` = `analytics.invalid_query`). It used to fall through to the default instead, which made `?slice=summary` answer 200 after running the heaviest chain on the surface — the typo was invisible and expensive at the same time.\n\nBoth shapes are served through a stale-while-revalidate cache. A cached body can be up to a minute old, and the default slice's cache key includes the reader's locale because the correlation `interpretation` sentences are narrated per reader. `Cache-Control: private, max-age=0, must-revalidate` on both — bfcache-friendly rather than the framework's stock `no-store`.\n\nThis GET is not free of side effects, and a caller polling it should know: it records a Health Score row for the scored instant, syncs accepted correlation hypotheses into the pattern ledger (which is what mints the `patternId` the dismissal endpoint takes), and kicks a background rollup-freshness refresh. The refresh is fire-and-forget by design — awaiting it stalled the event loop for tens of seconds on large accounts — so a value can be up to about a minute behind a measurement that just landed, and the next read has it.\n\nAuth is a cookie session or a wildcard (`*`) Bearer token; a narrow-scope token is refused. NOT delegable: it resolves the caller's own record, so a switched session still reads its own analytics.",
+        "The web dashboard's aggregate read, in two shapes chosen by `?slice=`.\n\n`?slice=summaries` returns the slim tile-strip body from two SQL passes; omitting the parameter returns the thick default body. Any OTHER value is refused with 422 (`meta.errorCode` = `analytics.invalid_query`). It used to fall through to the default instead, which made `?slice=summary` answer 200 after running the heaviest chain on the surface — the typo was invisible and expensive at the same time.\n\nBoth shapes are served through a stale-while-revalidate cache. A cached body can be up to a minute old, and the default slice's cache key includes the reader's locale because the correlation `interpretation` sentences are narrated per reader. `Cache-Control: private, no-store` on both, like every API answer.\n\nThis GET is not free of side effects, and a caller polling it should know: it records a Health Score row for the scored instant, syncs accepted correlation hypotheses into the pattern ledger (which is what mints the `patternId` the dismissal endpoint takes), and kicks a background rollup-freshness refresh. The refresh is fire-and-forget by design — awaiting it stalled the event loop for tens of seconds on large accounts — so a value can be up to about a minute behind a measurement that just landed, and the next read has it.\n\nAuth is a cookie session or a wildcard (`*`) Bearer token; a narrow-scope token is refused. NOT delegable: it resolves the caller's own record, so a switched session still reads its own analytics.",
       parameters: [
         {
           name: "slice",

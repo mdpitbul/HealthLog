@@ -280,7 +280,7 @@ const ROUTE_IMPORTS = import.meta.glob<Record<string, unknown>>(
 
 describe("the complete MANAGE handler matrix", () => {
   it("starts with a non-empty, exact handler inventory", () => {
-    expect(ADMITTED_MUTATING_HANDLERS.length).toBe(93);
+    expect(ADMITTED_MUTATING_HANDLERS.length).toBe(113);
   });
 });
 
@@ -534,6 +534,18 @@ async function makeVisit(userId: string) {
       occurredAt: new Date(ISO),
       status: "DONE",
       kind: "ROUTINE",
+    },
+  });
+}
+
+/** One treatment series of six sessions. */
+async function makeSeries(userId: string) {
+  return getPrismaClient().treatmentSeries.create({
+    data: {
+      userId,
+      titleEncrypted: encryptToBytes("Physiotherapy"),
+      startsOn: new Date(`${ISO.slice(0, 10)}T00:00:00.000Z`),
+      plannedSessions: 6,
     },
   });
 }
@@ -1026,6 +1038,77 @@ manageContract("DELETE /api/labs/[id]", {
   applied: async (row) =>
     (await getPrismaClient().labResult.findUnique({ where: { id: row.id } }))
       ?.deletedAt !== null,
+});
+
+writeEffectContract("POST /api/imaging", {
+  contract: ADMITTED_MUTATING_HANDLERS.find(
+    (entry) => entry.route === "/api/imaging" && entry.action === "POST",
+  )!,
+  prepare: async (ownerId) => ({ ownerId }),
+  act: async () => {
+    const { POST } = await import("@/app/api/imaging/route");
+    return call(POST as Handler, "POST", "/api/imaging", {
+      modality: "MRI",
+      performedAt: ISO,
+    });
+  },
+  ok: 201,
+  auditAction: "imaging.exam.create",
+  applied: async ({ ownerId }) =>
+    (await getPrismaClient().imagingExam.count({
+      where: { userId: ownerId },
+    })) === 1,
+});
+
+manageContract("PATCH /api/imaging/[id]", {
+  contract: ADMITTED_MUTATING_HANDLERS.find(
+    (entry) => entry.route === "/api/imaging/[id]" && entry.action === "PATCH",
+  )!,
+  prepare: (ownerId) =>
+    getPrismaClient().imagingExam.create({
+      data: { userId: ownerId, modality: "CT", performedAt: new Date(ISO) },
+    }),
+  act: async (row) => {
+    const { PATCH } = await import("@/app/api/imaging/[id]/route");
+    return call(
+      PATCH as Handler,
+      "PATCH",
+      `/api/imaging/${row.id}`,
+      { side: "RIGHT" },
+      { id: row.id },
+    );
+  },
+  ok: 200,
+  auditAction: "imaging.exam.update",
+  applied: async (row) =>
+    (await getPrismaClient().imagingExam.findUnique({ where: { id: row.id } }))
+      ?.side === "RIGHT",
+});
+
+manageContract("DELETE /api/imaging/[id]", {
+  contract: ADMITTED_MUTATING_HANDLERS.find(
+    (entry) => entry.route === "/api/imaging/[id]" && entry.action === "DELETE",
+  )!,
+  prepare: (ownerId) =>
+    getPrismaClient().imagingExam.create({
+      data: { userId: ownerId, modality: "X_RAY", performedAt: new Date(ISO) },
+    }),
+  act: async (row) => {
+    const { DELETE } = await import("@/app/api/imaging/[id]/route");
+    return call(
+      DELETE as Handler,
+      "DELETE",
+      `/api/imaging/${row.id}`,
+      undefined,
+      { id: row.id },
+    );
+  },
+  ok: 200,
+  auditAction: "imaging.exam.delete",
+  applied: async (row) =>
+    (await getPrismaClient().imagingExam.findUnique({
+      where: { id: row.id },
+    })) === null,
 });
 
 manageContract("POST /api/labs/restore", {
@@ -1640,6 +1723,220 @@ manageContract("DELETE /api/symptoms/events/[id]", {
     })) === null,
 });
 
+/* The seizure diary (#1368): opt-in, so every fixture turns it on first. */
+
+async function enableSeizures(userId: string) {
+  await getPrismaClient().user.update({
+    where: { id: userId },
+    data: { modulePreferencesJson: { seizures: true } },
+  });
+}
+
+async function makeSeizureType(userId: string) {
+  await enableSeizures(userId);
+  return getPrismaClient().seizureTypeProfile.create({
+    data: {
+      userId,
+      labelEncrypted: encryptToBytes("Big one"),
+      ilaeType: "FOCAL_TO_BILATERAL_TC",
+      usualDurationSec: 90,
+    },
+  });
+}
+
+async function makeSeizure(userId: string) {
+  await enableSeizures(userId);
+  return getPrismaClient().seizureEvent.create({
+    data: { userId, onsetAt: new Date(ISO), durationSec: 60 },
+  });
+}
+
+async function makeRescueMedication(userId: string) {
+  return getPrismaClient().medication.create({
+    data: {
+      userId,
+      name: "Buccal midazolam",
+      dose: "10 mg",
+      asNeeded: true,
+    },
+  });
+}
+
+async function makeRescueDose(userId: string) {
+  const event = await makeSeizure(userId);
+  return getPrismaClient().seizureRescueDose.create({
+    data: {
+      userId,
+      eventId: event.id,
+      medicationName: "Buccal midazolam",
+      givenAt: new Date(ISO),
+    },
+  });
+}
+
+proveWriteRoute("POST /api/seizures/events", {
+  route: "/api/seizures/events",
+  prepare: async (ownerId) => {
+    await enableSeizures(ownerId);
+    return { ownerId };
+  },
+  body: () => ({ onsetAt: ISO, durationSec: 75, durationSource: "TIMED" }),
+  ok: 201,
+  auditAction: "seizures.event.create",
+  applied: async ({ ownerId }) =>
+    (await getPrismaClient().seizureEvent.count({
+      where: { userId: ownerId },
+    })) === 1,
+});
+
+proveManageRoute("PATCH /api/seizures/events/[id]", {
+  route: "/api/seizures/events/[id]",
+  action: "PATCH",
+  prepare: (ownerId) => makeSeizure(ownerId),
+  params: (row) => ({ id: row.id }),
+  body: () => ({ sleepState: "ASLEEP" }),
+  ok: 200,
+  auditAction: "seizures.event.update",
+  applied: async (row) =>
+    (
+      await getPrismaClient().seizureEvent.findUnique({
+        where: { id: row.id },
+      })
+    )?.sleepState === "ASLEEP",
+});
+
+proveManageRoute("DELETE /api/seizures/events/[id]", {
+  route: "/api/seizures/events/[id]",
+  action: "DELETE",
+  prepare: (ownerId) => makeSeizure(ownerId),
+  params: (row) => ({ id: row.id }),
+  ok: 200,
+  auditAction: "seizures.event.delete",
+  applied: async (row) =>
+    (await getPrismaClient().seizureEvent.findUnique({
+      where: { id: row.id },
+    })) === null,
+});
+
+proveWriteRoute("POST /api/seizures/events/[id]/rescue", {
+  route: "/api/seizures/events/[id]/rescue",
+  prepare: async (ownerId) => ({
+    ownerId,
+    event: await makeSeizure(ownerId),
+    medication: await makeRescueMedication(ownerId),
+  }),
+  params: ({ event }) => ({ id: event.id }),
+  body: ({ medication }) => ({
+    medicationId: medication.id,
+    doseAmount: 10,
+    doseUnit: "mg",
+    route: "BUCCAL",
+    givenAt: ISO,
+  }),
+  ok: 201,
+  auditAction: "seizures.rescue.create",
+  // The dose lands, and so does the intake on the as-needed medication.
+  applied: async ({ ownerId, medication }) =>
+    (await getPrismaClient().seizureRescueDose.count({
+      where: { userId: ownerId },
+    })) === 1 &&
+    (await getPrismaClient().medicationIntakeEvent.count({
+      where: { userId: ownerId, medicationId: medication.id },
+    })) === 1,
+});
+
+proveManageRoute("PATCH /api/seizures/events/[id]/rescue/[doseId]", {
+  route: "/api/seizures/events/[id]/rescue/[doseId]",
+  action: "PATCH",
+  prepare: (ownerId) => makeRescueDose(ownerId),
+  params: (row) => ({ id: row.eventId, doseId: row.id }),
+  body: () => ({ effect: "STOPPED" }),
+  ok: 200,
+  auditAction: "seizures.rescue.update",
+  applied: async (row) =>
+    (
+      await getPrismaClient().seizureRescueDose.findUnique({
+        where: { id: row.id },
+      })
+    )?.effect === "STOPPED",
+});
+
+proveManageRoute("DELETE /api/seizures/events/[id]/rescue/[doseId]", {
+  route: "/api/seizures/events/[id]/rescue/[doseId]",
+  action: "DELETE",
+  prepare: (ownerId) => makeRescueDose(ownerId),
+  params: (row) => ({ id: row.eventId, doseId: row.id }),
+  ok: 200,
+  auditAction: "seizures.rescue.delete",
+  applied: async (row) =>
+    (await getPrismaClient().seizureRescueDose.findUnique({
+      where: { id: row.id },
+    })) === null,
+});
+
+proveManageRoute("POST /api/seizures/types", {
+  route: "/api/seizures/types",
+  action: "POST",
+  prepare: async (ownerId) => {
+    await enableSeizures(ownerId);
+    return { ownerId };
+  },
+  body: () => ({ label: "Absences", ilaeType: "ABSENCE_TYPICAL" }),
+  ok: 201,
+  auditAction: "seizures.type.create",
+  applied: async ({ ownerId }) =>
+    (await getPrismaClient().seizureTypeProfile.count({
+      where: { userId: ownerId },
+    })) === 1,
+});
+
+proveManageRoute("PATCH /api/seizures/types/[id]", {
+  route: "/api/seizures/types/[id]",
+  action: "PATCH",
+  prepare: (ownerId) => makeSeizureType(ownerId),
+  params: (row) => ({ id: row.id }),
+  body: () => ({ usualDurationSec: 120 }),
+  ok: 200,
+  auditAction: "seizures.type.update",
+  applied: async (row) =>
+    (
+      await getPrismaClient().seizureTypeProfile.findUnique({
+        where: { id: row.id },
+      })
+    )?.usualDurationSec === 120,
+});
+
+proveManageRoute("DELETE /api/seizures/types/[id]", {
+  route: "/api/seizures/types/[id]",
+  action: "DELETE",
+  prepare: (ownerId) => makeSeizureType(ownerId),
+  params: (row) => ({ id: row.id }),
+  ok: 200,
+  auditAction: "seizures.type.delete",
+  applied: async (row) =>
+    (await getPrismaClient().seizureTypeProfile.findUnique({
+      where: { id: row.id },
+    })) === null,
+});
+
+proveManageRoute("PATCH /api/seizures/settings", {
+  route: "/api/seizures/settings",
+  action: "PATCH",
+  prepare: async (ownerId) => {
+    await enableSeizures(ownerId);
+    return { ownerId };
+  },
+  body: () => ({ clusterCount: 3, clusterWindowHours: 12 }),
+  ok: 200,
+  auditAction: "seizures.settings.update",
+  applied: async ({ ownerId }) =>
+    (
+      await getPrismaClient().seizureDiarySettings.findUnique({
+        where: { userId: ownerId },
+      })
+    )?.clusterCount === 3,
+});
+
 writeEffectContract("POST /api/encounters", {
   contract: ADMITTED_MUTATING_HANDLERS.find(
     (entry) => entry.route === "/api/encounters" && entry.action === "POST",
@@ -1732,6 +2029,112 @@ manageContract("POST /api/encounters/[id]/restore", {
   applied: async (row) =>
     (await getPrismaClient().encounter.findUnique({ where: { id: row.id } }))
       ?.deletedAt === null,
+});
+
+writeEffectContract("POST /api/treatment-series", {
+  contract: ADMITTED_MUTATING_HANDLERS.find(
+    (entry) =>
+      entry.route === "/api/treatment-series" && entry.action === "POST",
+  )!,
+  prepare: async (ownerId) => ({ ownerId }),
+  act: async () => {
+    const { POST } = await import("@/app/api/treatment-series/route");
+    return call(POST as Handler, "POST", "/api/treatment-series", {
+      title: "Physiotherapy",
+      startsOn: ISO.slice(0, 10),
+      plannedSessions: 6,
+    });
+  },
+  ok: 201,
+  auditAction: "treatment-series.create",
+  applied: async ({ ownerId }) =>
+    (await getPrismaClient().treatmentSeries.count({
+      where: { userId: ownerId },
+    })) === 1,
+});
+
+manageContract("PATCH /api/treatment-series/[id]", {
+  contract: ADMITTED_MUTATING_HANDLERS.find(
+    (entry) =>
+      entry.route === "/api/treatment-series/[id]" && entry.action === "PATCH",
+  )!,
+  prepare: (ownerId) => makeSeries(ownerId),
+  act: async (row) => {
+    const { PATCH } = await import("@/app/api/treatment-series/[id]/route");
+    return call(
+      PATCH as Handler,
+      "PATCH",
+      `/api/treatment-series/${row.id}`,
+      { plannedSessions: 10 },
+      { id: row.id },
+    );
+  },
+  ok: 200,
+  auditAction: "treatment-series.update",
+  applied: async (row) =>
+    (
+      await getPrismaClient().treatmentSeries.findUnique({
+        where: { id: row.id },
+      })
+    )?.plannedSessions === 10,
+});
+
+manageContract("DELETE /api/treatment-series/[id]", {
+  contract: ADMITTED_MUTATING_HANDLERS.find(
+    (entry) =>
+      entry.route === "/api/treatment-series/[id]" && entry.action === "DELETE",
+  )!,
+  prepare: (ownerId) => makeSeries(ownerId),
+  act: async (row) => {
+    const { DELETE } = await import("@/app/api/treatment-series/[id]/route");
+    return call(
+      DELETE as Handler,
+      "DELETE",
+      `/api/treatment-series/${row.id}`,
+      undefined,
+      { id: row.id },
+    );
+  },
+  ok: 200,
+  auditAction: "treatment-series.delete",
+  applied: async (row) =>
+    (
+      await getPrismaClient().treatmentSeries.findUnique({
+        where: { id: row.id },
+      })
+    )?.deletedAt !== null,
+});
+
+manageContract("POST /api/treatment-series/[id]/restore", {
+  contract: ADMITTED_MUTATING_HANDLERS.find(
+    (entry) => entry.route === "/api/treatment-series/[id]/restore",
+  )!,
+  prepare: async (ownerId) => {
+    const row = await makeSeries(ownerId);
+    return getPrismaClient().treatmentSeries.update({
+      where: { id: row.id },
+      data: { deletedAt: new Date() },
+    });
+  },
+  act: async (row) => {
+    const { POST } =
+      await import("@/app/api/treatment-series/[id]/restore/route");
+    return call(
+      POST as Handler,
+      "POST",
+      `/api/treatment-series/${row.id}/restore`,
+      {},
+      { id: row.id },
+    );
+  },
+  ok: 200,
+  auditAction: "treatment-series.restore",
+  applied: async (row) =>
+    (
+      await getPrismaClient().treatmentSeries.findUnique({
+        where: { id: row.id },
+      })
+    )?.deletedAt === null,
 });
 
 writeEffectContract("POST /api/practitioners", {
@@ -2321,6 +2724,96 @@ proveManageRoute("POST /api/medications/[id]/glp1", {
     (await getPrismaClient().medicationDoseChange.count({
       where: { medicationId: medication.id },
     })) === 1,
+});
+
+async function makeDoseStep(ownerId: string) {
+  const medication = await makeMedication(ownerId);
+  const step = await getPrismaClient().medicationDoseChange.create({
+    data: {
+      medicationId: medication.id,
+      effectiveFrom: new Date(ISO),
+      doseValue: 0.5,
+      doseUnit: "mg",
+    },
+  });
+  return { ownerId, medication, step };
+}
+
+proveManageRoute(
+  "PATCH /api/medications/[id]/glp1/dose-changes/[doseChangeId]",
+  {
+    route: "/api/medications/[id]/glp1/dose-changes/[doseChangeId]",
+    action: "PATCH",
+    prepare: makeDoseStep,
+    params: ({ medication, step }) => ({
+      id: medication.id,
+      doseChangeId: step.id,
+    }),
+    body: () => ({ doseValue: 1 }),
+    ok: 200,
+    auditAction: "medication.glp1.update",
+    applied: async ({ step }) =>
+      (
+        await getPrismaClient().medicationDoseChange.findUnique({
+          where: { id: step.id },
+        })
+      )?.doseValue === 1,
+  },
+);
+
+proveManageRoute(
+  "DELETE /api/medications/[id]/glp1/dose-changes/[doseChangeId]",
+  {
+    route: "/api/medications/[id]/glp1/dose-changes/[doseChangeId]",
+    action: "DELETE",
+    prepare: makeDoseStep,
+    params: ({ medication, step }) => ({
+      id: medication.id,
+      doseChangeId: step.id,
+    }),
+    ok: 200,
+    auditAction: "medication.glp1.doseChange.delete",
+    applied: async ({ step }) =>
+      (await getPrismaClient().medicationDoseChange.findUnique({
+        where: { id: step.id },
+      })) === null,
+  },
+);
+
+manageContract("DELETE /api/medications/[id]/glp1/dose-changes", {
+  contract: admittedContract(
+    "/api/medications/[id]/glp1/dose-changes",
+    "DELETE",
+  ),
+  prepare: async (ownerId) => {
+    const { medication } = await makeDoseStep(ownerId);
+    const step = await getPrismaClient().medicationDoseChange.create({
+      data: {
+        medicationId: medication.id,
+        effectiveFrom: new Date(ISO),
+        doseValue: 1,
+        doseUnit: "mg",
+        clientId: "step-matrix",
+      },
+    });
+    return { medication, step };
+  },
+  act: async ({ medication }) =>
+    call(
+      await matrixHandler(
+        admittedContract("/api/medications/[id]/glp1/dose-changes", "DELETE"),
+      ),
+      "DELETE",
+      `/api/medications/${medication.id}/glp1/dose-changes?clientId=step-matrix`,
+      undefined,
+      { id: medication.id },
+    ),
+  ok: 204,
+  auditAction: "medication.glp1.doseChange.delete",
+  applied: async ({ step }) =>
+    (await getPrismaClient().medicationDoseChange.findUnique({
+      where: { id: step.id },
+    })) === null,
 });
 
 proveManageRoute("PUT /api/medications/[id]/ingredients", {
@@ -3020,7 +3513,7 @@ describe("the conditions the admissions were granted on", () => {
 describe("the complete MANAGE handler matrix", () => {
   it("registers one strict actor-and-effect driver for every admission", () => {
     const expected = ADMITTED_MUTATING_HANDLERS.map(matrixKey).sort();
-    expect(STRICT_DRIVER_KEYS.size).toBe(93);
+    expect(STRICT_DRIVER_KEYS.size).toBe(113);
     expect([...STRICT_DRIVER_KEYS].sort()).toEqual(expected);
   });
 });
@@ -3032,6 +3525,6 @@ describe("the complete MANAGE handler matrix", () => {
 afterAll(() => {
   if (EFFECT_CASES_STARTED.size !== STRICT_DRIVER_KEYS.size) return;
   const expected = ADMITTED_MUTATING_HANDLERS.map(matrixKey).sort();
-  expect(REAL_EFFECT_KEYS.size).toBe(93);
+  expect(REAL_EFFECT_KEYS.size).toBe(113);
   expect([...REAL_EFFECT_KEYS].sort()).toEqual(expected);
 });

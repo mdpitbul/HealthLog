@@ -19,7 +19,11 @@
  *     measurements: { lastUpdatedAt, liveCount, tombstonedCount },
  *     mood:         { lastUpdatedAt, liveCount, tombstonedCount },
  *     intakes:      { lastUpdatedAt, liveCount, tombstonedCount },
- *     sync:         { incrementalWindowDays, tombstoneRetentionDays }
+ *     medications:  { lastUpdatedAt },  — newest medication-row write or deletion
+ *                                         (snooze, pause, schedule)
+ *     sync:         { incrementalWindowDays, tombstoneRetentionDays },
+ *     push:         { receiptsRecorded }  — whether `openedAlert` /
+ *                                         `openedSilent` were recorded
  *   }
  *
  *   Per-domain block: `lastUpdatedAt` = MAX(updated_at) for live rows,
@@ -29,8 +33,7 @@
  * No body. requireAuth() — cookie + Bearer both accepted (iOS uses
  * Bearer per `05-auth-flows.md`).
  *
- * Locked contract: see `.planning/v15-ios-handoff/08-locked-contracts.md`
- * §13 cross-reference. The shape is additive going forward.
+ * Locked contract with the iOS client. The shape is additive going forward.
  */
 import type { NextRequest } from "next/server";
 
@@ -43,13 +46,41 @@ import {
   TOMBSTONE_RETENTION_DAYS,
 } from "@/lib/auth/native-client";
 import { DEFAULT_TIMEZONE } from "@/lib/tz/format";
+import {
+  confirmOpenedEnvelopes,
+  openedFromQuery,
+  receiptDevice,
+} from "@/lib/push-relay/receipts";
+import { runDetached } from "@/lib/logging/detached";
+import { withBackgroundEvent } from "@/lib/logging/background";
+import { trackBackgroundTask } from "@/lib/logging/background-tasks";
+import {
+  countLiveMeasurements,
+  countTombstonedMeasurements,
+} from "@/lib/sync/measurement-counts";
 
-export const GET = apiHandler(async (_request: NextRequest) => {
+export const GET = apiHandler(async (request?: NextRequest) => {
   const { user } = await requireAuth();
 
-  // Per-domain aggregate reads. Each runs against indexed columns (userId,
-  // deleted_at / updated_at) so it stays O(rows-for-user) and not
-  // O(rows-across-tenants). v1.7.0 adds the mood + intake blocks now that
+  // Envelope receipts. The app reports the newest push envelope id it
+  // opened per class (`openedAlert`, `openedSilent`) for the device named by
+  // `X-Device-Id`. It is the one write of this handshake: it confirms the
+  // relay pushes that arrived, so the ones that did not show up as
+  // `intakeSync: degraded` (`push-relay/receipts.ts`). The device is read
+  // beside the other reads; the write itself runs after the answer, in its
+  // own event, so the app's launch never waits on it.
+  const opened = openedFromQuery(
+    request?.url ? new URL(request.url).searchParams : new URLSearchParams(),
+  );
+  const receiptDeviceRead = receiptDevice(
+    user.id,
+    request?.headers?.get("x-device-id") ?? null,
+    opened,
+  );
+
+  // Per-domain aggregate reads. The measurement counts are bounded by days
+  // and tombstones rather than readings (`measurement-counts.ts`); the mood
+  // and intake tables are counted directly. v1.7.0 adds the mood + intake blocks now that
   // both carry the sync columns.
   const [
     measurementLatest,
@@ -62,16 +93,17 @@ export const GET = apiHandler(async (_request: NextRequest) => {
     intakeLive,
     intakeTomb,
     currentUser,
+    medicationLatest,
+    medicationDeleted,
+    receiptTarget,
   ] = await Promise.all([
     prisma.measurement.findFirst({
       where: { userId: user.id, deletedAt: null },
       orderBy: { updatedAt: "desc" },
       select: { updatedAt: true },
     }),
-    prisma.measurement.count({ where: { userId: user.id, deletedAt: null } }),
-    prisma.measurement.count({
-      where: { userId: user.id, deletedAt: { not: null } },
-    }),
+    countLiveMeasurements(user.id),
+    countTombstonedMeasurements(user.id),
     prisma.moodEntry.findFirst({
       where: { userId: user.id, deletedAt: null },
       orderBy: { updatedAt: "desc" },
@@ -96,7 +128,38 @@ export const GET = apiHandler(async (_request: NextRequest) => {
       where: { id: user.id },
       select: { lastSyncedAt: true, timezone: true },
     }),
+    prisma.medication.findFirst({
+      where: { userId: user.id },
+      orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
+      select: { updatedAt: true },
+    }),
+    // A deleted medication leaves no row whose `updatedAt` could move, so
+    // its deletion (always audited) counts as the newest medication write.
+    prisma.auditLog.findFirst({
+      where: { userId: user.id, action: "medication.delete" },
+      orderBy: { createdAt: "desc" },
+      select: { createdAt: true },
+    }),
+    receiptDeviceRead,
   ]);
+  const receipts = receiptTarget !== null;
+  if (receiptTarget) {
+    trackBackgroundTask(
+      runDetached(() =>
+        withBackgroundEvent("push.receipts.record", async (evt) => {
+          await confirmOpenedEnvelopes(receiptTarget, opened);
+          evt.setBackground({ task_name: "push.receipts.record" });
+        }),
+      ).catch(() => undefined),
+    );
+  }
+  const medicationsUpdatedAt = [
+    medicationLatest?.updatedAt,
+    medicationDeleted?.createdAt,
+  ].reduce<Date | undefined>(
+    (latest, at) => (at && (!latest || at > latest) ? at : latest),
+    undefined,
+  );
 
   // The handshake reports the checkpoint; it does not set it. The column is
   // stamped by the ingest boundaries that actually move data (see
@@ -115,6 +178,7 @@ export const GET = apiHandler(async (_request: NextRequest) => {
       moodLiveCount: moodLive,
       intakeLiveCount: intakeLive,
       lastSyncedAt: lastSyncedAt?.toISOString() ?? null,
+      envelopeReceipts: receipts,
     },
   });
 
@@ -141,6 +205,12 @@ export const GET = apiHandler(async (_request: NextRequest) => {
       liveCount: intakeLive,
       tombstonedCount: intakeTomb,
     },
+    // A snooze, a pause or a schedule change moves what is due without
+    // touching an intake row. Each writes the medication row, so its
+    // newest `updatedAt` is the second half of "is my dose list stale".
+    medications: {
+      lastUpdatedAt: medicationsUpdatedAt?.toISOString() ?? null,
+    },
     // v1.7.0 — the sync window iOS should derive its incremental-delta
     // horizon from, rather than hardcoding a constant. `incrementalWindowDays`
     // tracks the native refresh-token lifetime (a device offline longer
@@ -150,5 +220,8 @@ export const GET = apiHandler(async (_request: NextRequest) => {
       incrementalWindowDays: NATIVE_REFRESH_TOKEN_DAYS,
       tombstoneRetentionDays: TOMBSTONE_RETENTION_DAYS,
     },
+    // Whether the envelope receipts on this request were recorded: false
+    // without `X-Device-Id`, for an unknown device or without valid ids.
+    push: { receiptsRecorded: receipts },
   });
 });

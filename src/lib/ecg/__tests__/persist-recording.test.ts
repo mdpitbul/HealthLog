@@ -15,9 +15,17 @@ function fakeDb() {
   const upsert = vi.fn();
   const $transaction = vi.fn(
     async (fn: (tx: unknown) => unknown) =>
-      await fn({ ecgRecording: { findUnique, upsert } }),
+      await fn({
+        ecgRecording: { findUnique, upsert },
+      }),
   );
-  return { db: { $transaction }, findUnique, upsert, $transaction };
+  const db = { $transaction };
+  return {
+    db,
+    findUnique,
+    upsert,
+    $transaction,
+  };
 }
 
 function input(overrides: Record<string, unknown> = {}) {

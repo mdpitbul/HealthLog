@@ -1,4 +1,6 @@
 import { prisma } from "@/lib/db";
+import { pregnancyContextActive } from "@/lib/cycle/pregnancy-context";
+import { readNewestRowsPerType } from "@/lib/measurements/newest-per-type";
 import { readRecentMoodScores } from "@/lib/mood/recent-scores";
 import {
   getWeightSystemPrompt,
@@ -145,7 +147,7 @@ interface WeightInputs {
 async function readWeightInputs(
   ctx: StatusCardContext,
 ): Promise<WeightInputs | ServedBuild<StatusTextResult>> {
-  const { userId } = ctx;
+  const { userId, userTz } = ctx;
   // v1.39 (#1006) — the person's own weight target decides which way is
   // progress. Folded into the input fingerprint so editing the target flips
   // the gate even when no weight row moved.
@@ -153,7 +155,11 @@ async function readWeightInputs(
     where: { id: userId },
     select: { thresholdsJson: true, unitPreference: true },
   });
-  const weightTarget = resolveWeightTargetOverride(userRow?.thresholdsJson);
+  // No target during a pregnancy or its postpartum weeks: weight is data
+  // then, and the note does not measure it against a goal.
+  const weightTarget = (await pregnancyContextActive(prisma, userId, userTz))
+    ? null
+    : resolveWeightTargetOverride(userRow?.thresholdsJson);
   // The note is written in the reader's mass unit. Every weight figure the
   // snapshot carries is converted once, after the canonical arithmetic; the
   // correlations are scale-free and stay as computed.
@@ -432,28 +438,14 @@ async function readWeightSeries(
   mass: DisplayTransform,
   userTz: string,
 ) {
-  // v1.4.28 — cap the snapshot input. BP captures three types
-  // per day so 1095 = 365 d × 3 channels. Order desc + reverse so we
-  // keep the most recent year of rows.
-  const measurements = await prisma.measurement
-    .findMany({
-      where: {
-        userId,
-        type: {
-          in: ["WEIGHT", "BLOOD_PRESSURE_SYS", "BLOOD_PRESSURE_DIA"],
-        },
-        // Soft-deleted rows must never reach the prompt snapshot.
-        deletedAt: null,
-      },
-      take: 1095,
-      orderBy: { measuredAt: "desc" },
-      select: {
-        type: true,
-        value: true,
-        measuredAt: true,
-      },
-    })
-    .then((rows) => rows.reverse());
+  // v1.4.28 — cap the snapshot input: 1095 = 365 d × 3 channels, the
+  // newest rows, oldest first on return. #1398: shared fairly across the
+  // three channels, so frequent cuff readings cannot push weight out.
+  const { rows: measurements } = await readNewestRowsPerType(
+    userId,
+    ["WEIGHT", "BLOOD_PRESSURE_SYS", "BLOOD_PRESSURE_DIA"],
+    { perTypeCap: 1095, totalCap: 1095 },
+  );
 
   const now = new Date();
 
@@ -466,6 +458,7 @@ async function readWeightSeries(
         .map((measurement) => ({
           measuredAt: measurement.measuredAt,
           value: measurement.value,
+          timeZone: measurement.timeZone,
         })),
       { now, tz: userTz },
     );

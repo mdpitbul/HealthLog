@@ -1,10 +1,45 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { NextRequest } from "next/server";
+import type { MeasurementType } from "@/generated/prisma/client";
 
 // The breadcrumb's contract is the call; whether `auditLog` writes a row
 // (only for a delegate's request) is tested in its own suite.
 vi.mock("@/lib/auth/audit", () => ({
   auditLog: vi.fn(async () => undefined),
+}));
+
+// The dense-window switch counts one past its cap through
+// `countLiveReadingsPerType`; here it answers from the mocked count, so each
+// case states the readings its window holds.
+vi.mock("@/lib/measurements/newest-per-type", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/lib/measurements/newest-per-type")
+  >()),
+  countLiveReadingsPerType: vi.fn(
+    async (
+      userId: string,
+      types: readonly MeasurementType[],
+      cap: number,
+      since: Date | null,
+    ) => {
+      const { prisma } = await import("@/lib/db");
+      const out = new Map<MeasurementType, number>();
+      for (const type of types) {
+        const n = Number(
+          await prisma.measurement.count({
+            where: {
+              userId,
+              type,
+              deletedAt: null,
+              ...(since ? { measuredAt: { gte: since } } : {}),
+            },
+          }),
+        );
+        if (n > 0) out.set(type, Math.min(cap, n));
+      }
+      return out;
+    },
+  ),
 }));
 
 vi.mock("@/lib/db", () => ({
@@ -22,40 +57,27 @@ vi.mock("@/lib/db", () => ({
 }));
 
 // The route's dense read is one statement (`dense-series-read.ts`, held to
-// the two statements it replaced by an integration parity test). Here it
-// issues those two statements again, so the route's shaping of buckets and
-// figures is pinned against the same queued results as before.
-vi.mock("@/lib/measurements/dense-series-read", async (importOriginal) => {
-  const actual =
-    await importOriginal<
-      typeof import("@/lib/measurements/dense-series-read")
-    >();
-  const { usesHourlyMeanDay } =
-    await import("@/lib/measurements/day-statistic");
+// the statements over the raw rows it replaced by an integration parity
+// test). Here it takes two queued results, the buckets and the figures, so
+// the route's shaping of both is pinned against the same results as before.
+vi.mock("@/lib/measurements/dense-series-read", () => {
   return {
-    ...actual,
     readDenseSeries: async (args: {
       userId: string;
-      type: Parameters<typeof usesHourlyMeanDay>[0];
       grain: "day" | "hour";
       userTz: string;
       since: Date;
-      seriesRows: string;
     }) => {
       const { prisma } = await import("@/lib/db");
-      const hourWeighted = args.grain === "day" && usesHourlyMeanDay(args.type);
       const bucketRows = await prisma.$queryRawUnsafe(
-        actual.denseBucketsSql(
-          hourWeighted,
-          `${args.seriesRows} WHERE m."measured_at" >= $4`,
-        ),
+        "-- buckets: GROUP BY bucket_start",
         args.userId,
         args.grain,
         args.userTz,
         args.since,
       );
       const [rawAgg] = (await prisma.$queryRawUnsafe(
-        `WITH src AS (SELECT m.* FROM ${args.seriesRows} WHERE m."measured_at" >= $4) ${actual.denseFiguresSql(usesHourlyMeanDay(args.type))}`,
+        "-- figures: STDDEV_POP",
         args.userId,
         args.grain,
         args.userTz,
@@ -681,10 +703,13 @@ describe("GET /api/measurements/series — resolved judgements (v1.43, ios #116)
   });
 
   it("has no change under two days and the clinical glucose lines in mmol/L", async () => {
-    vi.mocked(getSession).mockResolvedValue(SESSION_OK as never);
+    // The labels are in the reader's language: the session account's.
+    vi.mocked(getSession).mockResolvedValue({
+      ...SESSION_OK,
+      user: { ...SESSION_OK.user, locale: "de" },
+    } as never);
     vi.mocked(prisma.user.findUnique).mockResolvedValue({
       glucoseUnit: "mmol/L",
-      locale: "de",
       thresholdsJson: null,
     } as never);
     vi.mocked(prisma.measurement.findMany).mockResolvedValue([
@@ -1052,7 +1077,14 @@ describe("GET /api/measurements/series — 422 multi-issue (v1.4.43 W6)", () => 
     expect(body.error).toBe("Validation failed");
     expect(body.details.issues.length).toBeGreaterThanOrEqual(2);
     for (const issue of body.details.issues) {
-      expect(Object.keys(issue).sort()).toEqual(["code", "message", "path"]);
+      expect(
+        // The declared bounds of a size issue come from the schema.
+        Object.keys(issue)
+          .filter(
+            (k) => !["minimum", "maximum", "inclusive", "origin"].includes(k),
+          )
+          .sort(),
+      ).toEqual(["code", "message", "path"]);
     }
   });
 
@@ -1113,7 +1145,14 @@ describe("GET /api/measurements/series — 422 multi-issue (v1.4.43 W6)", () => 
     expect(Array.isArray(issues)).toBe(true);
     expect(issues.length).toBeGreaterThanOrEqual(2);
     for (const issue of issues) {
-      expect(Object.keys(issue).sort()).toEqual(["code", "message", "path"]);
+      expect(
+        // The declared bounds of a size issue come from the schema.
+        Object.keys(issue)
+          .filter(
+            (k) => !["minimum", "maximum", "inclusive", "origin"].includes(k),
+          )
+          .sort(),
+      ).toEqual(["code", "message", "path"]);
     }
   });
 
@@ -1181,7 +1220,14 @@ describe("GET /api/measurements/series — 422 multi-issue (v1.4.43 W6)", () => 
       ]
     )[1].details;
     for (const issue of parsed.issues) {
-      expect(Object.keys(issue).sort()).toEqual(["code", "path"]);
+      expect(
+        // The declared bounds of a size issue come from the schema.
+        Object.keys(issue)
+          .filter(
+            (k) => !["minimum", "maximum", "inclusive", "origin"].includes(k),
+          )
+          .sort(),
+      ).toEqual(["code", "path"]);
     }
   });
 });

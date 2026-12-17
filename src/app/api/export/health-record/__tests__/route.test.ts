@@ -12,11 +12,20 @@
  * reads what comes out, with a positive control beside each exclusion so
  * nothing can pass on an empty fixture.
  */
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
 import { NextRequest } from "next/server";
 import { unzipSync } from "fflate";
 
 import { readPdfText } from "@/lib/documents/pdfjs";
+
+// The report's dense-window counts are capped descents
+// (`countLiveReadingsPerType`): a sparse account holds none past the cap.
+vi.mock("@/lib/measurements/newest-per-type", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/lib/measurements/newest-per-type")
+  >()),
+  countLiveReadingsPerType: vi.fn(async () => new Map()),
+}));
 
 vi.mock("@/lib/db", () => ({
   prisma: {
@@ -32,8 +41,13 @@ vi.mock("@/lib/db", () => ({
     labResult: { findMany: vi.fn() },
     illnessEpisode: { findMany: vi.fn() },
     encounter: { findMany: vi.fn() },
+    treatmentSeries: { findMany: vi.fn().mockResolvedValue([]) },
     allergy: { findMany: vi.fn() },
     vaccinationRecord: { findMany: vi.fn() },
+    seizureTypeProfile: { findMany: vi.fn(), findFirst: vi.fn() },
+    seizureEvent: { findMany: vi.fn(), findFirst: vi.fn() },
+    seizureDiarySettings: { findUnique: vi.fn() },
+    imagingExam: { findMany: vi.fn() },
     familyHistoryEntry: { findMany: vi.fn() },
     userHealthProfile: { findUnique: vi.fn() },
     healthProfileFactRevision: { findMany: vi.fn() },
@@ -65,7 +79,7 @@ vi.mock("@/lib/db", () => ({
 // route, so it is stubbed to a fixed shape. Whether it is CALLED at all is the
 // property that matters here, and the aggregator sweep asserts that directly.
 vi.mock("@/lib/cycle/export-data", () => ({
-  buildCycleExportSummary: vi.fn(async () => ({
+  buildCycleReportSummary: vi.fn(async () => ({
     lastPeriodStart: "2026-02-01",
     recentCycles: [
       { startDate: "2026-02-01", lengthDays: 28, periodLengthDays: 5 },
@@ -163,6 +177,13 @@ function pdfBytesText(bytes: Uint8Array): Promise<string> {
   return readPdfText(bytes);
 }
 
+// The route pulls in the PDF, FHIR and zip writers. Loading that graph cold
+// takes seconds on a loaded machine, so it happens once here, on a hook's
+// budget, instead of inside whichever test happens to run first.
+beforeAll(async () => {
+  await import("../route");
+}, 60_000);
+
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(resolveModuleMap).mockResolvedValue({} as never);
@@ -185,6 +206,12 @@ beforeEach(() => {
   vi.mocked(prisma.encounter.findMany).mockResolvedValue([] as never);
   vi.mocked(prisma.allergy.findMany).mockResolvedValue([] as never);
   vi.mocked(prisma.vaccinationRecord.findMany).mockResolvedValue([] as never);
+  vi.mocked(prisma.seizureTypeProfile.findMany).mockResolvedValue([]);
+  vi.mocked(prisma.seizureTypeProfile.findFirst).mockResolvedValue(null);
+  vi.mocked(prisma.seizureEvent.findMany).mockResolvedValue([]);
+  vi.mocked(prisma.seizureEvent.findFirst).mockResolvedValue(null);
+  vi.mocked(prisma.imagingExam.findMany).mockResolvedValue([]);
+  vi.mocked(prisma.seizureDiarySettings.findUnique).mockResolvedValue(null);
   vi.mocked(prisma.familyHistoryEntry.findMany).mockResolvedValue([] as never);
   vi.mocked(prisma.userHealthProfile.findUnique).mockResolvedValue(
     null as never,
@@ -544,7 +571,7 @@ describe("POST /api/export/health-record — the selection reaches every format"
         }),
       ),
     );
-    expect(withBoth).toContain("Body Fat");
+    expect(withBoth).toContain("Body fat");
 
     const without = await pdfText(
       await POST(
@@ -555,7 +582,7 @@ describe("POST /api/export/health-record — the selection reaches every format"
         }),
       ),
     );
-    expect(without).not.toContain("Body Fat");
+    expect(without).not.toContain("Body fat");
   });
 
   it("holds the mental-health screening totals back unless they are asked for by name", async () => {

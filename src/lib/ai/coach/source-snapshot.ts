@@ -14,9 +14,9 @@
  * source's own reads only, and hands back the same section and the same
  * reference grounding. Each block reads exactly what the full build reads for
  * it: the core clinical aggregates come from `extractFeatures` scoped to the
- * one block (whose bulk read keeps its all-type cap, so the rows a block sees
- * are unchanged), the timelines from the same windowed read, the coarse tail
- * from the same rollup reader.
+ * one block (whose bulk read caps each type on its own, so that block's types
+ * get the rows the full read gives them), the timelines from the same
+ * windowed read, the coarse tail from the same rollup reader.
  *
  * Two cases go to the full builder instead:
  *
@@ -49,7 +49,6 @@ import { compactSections } from "@/lib/ai/prompts/compact-sections";
 import { memoizePerRequest } from "@/lib/request-cache";
 import type { MeasurementType } from "@/generated/prisma/client";
 import type { ReferenceMetric } from "@/lib/reference-ranges";
-import type { SleepStageRow } from "@/lib/analytics/sleep-night";
 import { COACH_SOURCE_MEASUREMENT_TYPES } from "./source-measurement-types";
 import { sourceCluster } from "./clusters";
 import { buildCoachSnapshot, type CoachSnapshotResult } from "./snapshot";
@@ -220,7 +219,7 @@ export async function buildCoachSourceSnapshot(
   if (admitted && source === "sleep") {
     const sleepRows = await readSleepStageRows(userId, additiveCutoff("sleep"));
     buildSleepTimelineBlock({
-      sleepRows: sleepRows as SleepStageRow[],
+      sleepRows: sleepRows,
       sourcePriorityJson: prefsRow?.sourcePriorityJson ?? null,
       userTz,
       recentCutoff,

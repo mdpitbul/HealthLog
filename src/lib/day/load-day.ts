@@ -19,6 +19,8 @@ import pLimit from "p-limit";
 import type { MeasurementType } from "@/generated/prisma/enums";
 
 import { readDayMovement } from "@/lib/dawarich/movement";
+import { readDayNutrients } from "@/lib/day/nutrients";
+import { readDayMeals } from "@/lib/day/meals";
 import type { DayEvent, DayResponse, DayRunningItem } from "@/lib/day/contract";
 import { loadNotableRange } from "@/lib/day/notable";
 import {
@@ -28,6 +30,7 @@ import {
 } from "@/lib/day/records";
 import { DAY_SCORE_MEASUREMENT_TYPES, readDayScores } from "@/lib/day/scores";
 import { measurementTypeVisible, type DayAccess } from "@/lib/day/sections";
+import { withDoseOffsets } from "@/lib/day/dose-offsets";
 import { readDayBands, shapeDayValues } from "@/lib/day/values";
 import { readGlucoseKetoneIndex } from "@/lib/measurements/read-glucose-ketone-index";
 import {
@@ -74,6 +77,11 @@ export interface LoadDayArgs {
   tz?: string;
   /** The earliest instant a comparison may read (a lookback limit). */
   floor?: Date | null;
+  /**
+   * The day is read for a model (`readDayForTool`): the scores are read in
+   * their model-bound form (`readDayScores`).
+   */
+  modelBound?: boolean;
 }
 
 export async function loadDay(args: LoadDayArgs): Promise<DayResponse> {
@@ -110,48 +118,59 @@ export async function loadDay(args: LoadDayArgs): Promise<DayResponse> {
     (section) => RECORD_SECTION_READERS[section] !== undefined,
   );
   // The movement context rides the environment section: owner-only, and
-  // gone with the module.
-  const [readings, parts, scores, movement] = await Promise.all([
-    valuesReadable || sleepReadable
-      ? resolveDayReadings(
-          recordId,
-          day,
-          tz,
-          { dayStart, dayEnd },
-          typeVisible,
-          priority,
-        )
-      : Promise.resolve(NO_READINGS),
-    // About twenty-five section readers, each a query or two, beside the
-    // readings, scores and movement: unbounded they took more connections
-    // than the pool holds, and a neighbouring request waited for a slot.
-    // Six at a time keeps the day under a third of the pool; the parts come
-    // back in section order as before.
-    Promise.all(
-      recordSections.map((section) =>
-        sectionLimit(() =>
-          (
-            RECORD_SECTION_READERS[section] as (
-              frame: DayFrame,
-            ) => Promise<SectionPart>
-          )(frame),
+  // gone with the module. The nutrient totals ride the values section (the
+  // nutrients routes read under the `measurements` domain too), and go with
+  // the nutrients module.
+  const nutrientsReadable = valuesReadable && access.modules.nutrients === true;
+  const [readings, parts, scores, movement, nutrients, meals] =
+    await Promise.all([
+      valuesReadable || sleepReadable
+        ? resolveDayReadings(
+            recordId,
+            day,
+            tz,
+            { dayStart, dayEnd },
+            typeVisible,
+            priority,
+          )
+        : Promise.resolve(NO_READINGS),
+      // About twenty-five section readers, each a query or two, beside the
+      // readings, scores and movement: unbounded they took more connections
+      // than the pool holds, and a neighbouring request waited for a slot.
+      // Six at a time keeps the day under a third of the pool; the parts come
+      // back in section order as before.
+      Promise.all(
+        recordSections.map((section) =>
+          sectionLimit(() =>
+            (
+              RECORD_SECTION_READERS[section] as (
+                frame: DayFrame,
+              ) => Promise<SectionPart>
+            )(frame),
+          ),
         ),
       ),
-    ),
-    scoresReadable
-      ? readDayScores({
-          userId: recordId,
-          day,
-          tz,
-          modules: access.modules,
-          priorityJson: priority,
-          floor: args.floor ?? null,
-        })
-      : Promise.resolve([]),
-    access.readable.has("environment")
-      ? readDayMovement(recordId, day)
-      : Promise.resolve(undefined),
-  ]);
+      scoresReadable
+        ? readDayScores({
+            userId: recordId,
+            day,
+            tz,
+            modules: access.modules,
+            priorityJson: priority,
+            floor: args.floor ?? null,
+            modelBound: args.modelBound === true,
+          })
+        : Promise.resolve([]),
+      access.readable.has("environment")
+        ? readDayMovement(recordId, day)
+        : Promise.resolve(undefined),
+      nutrientsReadable ? readDayNutrients(recordId, day) : Promise.resolve([]),
+      // Meals carry a name the person's tracker wrote; a day read for a model
+      // leaves them out (#1116 adds nothing to the Coach).
+      nutrientsReadable && args.modelBound !== true
+        ? readDayMeals(recordId, tz, dayStart, dayEnd)
+        : Promise.resolve([]),
+    ]);
 
   const presentTypes = [...readings.rowsByType.keys()];
   // The index reveals the glucose it was built from, so it needs both
@@ -195,7 +214,9 @@ export async function loadDay(args: LoadDayArgs): Promise<DayResponse> {
 
   const values = shapeDayValues(readings, bands, sleepReadable, tz);
   const running = parts.flatMap((p) => p.running).sort(bySince);
-  const events = parts.flatMap((p) => p.events).sort(byTime);
+  const events = withDoseOffsets(
+    [...parts.flatMap((p) => p.events), ...meals].sort(byTime),
+  );
 
   const sections: DayResponse["sections"] = {};
   for (const section of access.notShared) {
@@ -213,6 +234,7 @@ export async function loadDay(args: LoadDayArgs): Promise<DayResponse> {
     notable: notable.map(({ kind, type, params }) => ({ kind, type, params })),
     scores,
     sections,
+    ...(nutrients.length > 0 ? { nutrients } : {}),
     ...(movement === undefined ? {} : { movement }),
   };
 }

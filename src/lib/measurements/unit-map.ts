@@ -9,6 +9,8 @@
  * `getUnitForType`, so server callers keep their import.
  */
 
+import { ownValue } from "@/lib/own-key";
+
 const unitMap: Record<string, string> = {
   WEIGHT: "kg",
   BLOOD_PRESSURE_SYS: "mmHg",
@@ -34,7 +36,7 @@ const unitMap: Record<string, string> = {
   WALKING_RUNNING_DISTANCE: "m",
   VO2_MAX: "mL/(kg·min)",
   BODY_TEMPERATURE: "celsius",
-  // ── v1.4.25 W5d Withings full coverage ──
+  // ── v1.4.25 Withings full coverage ──
   FAT_FREE_MASS: "kg",
   FAT_MASS: "kg",
   MUSCLE_MASS: "kg",
@@ -46,7 +48,7 @@ const unitMap: Record<string, string> = {
   // Withings reports visceral fat as a 1–12 rating, not a percent. The
   // string mirrors what Withings prints in Health Mate.
   VISCERAL_FAT: "rating",
-  // ── v1.4.25 W8d Apple Health server-prep ──
+  // ── v1.4.25 Apple Health server-prep ──
   // Sound-pressure level — A-weighted decibels (dBA). HealthKit reports
   // both audio-exposure metrics in dBASPL; we store the unweighted "dBA"
   // label because the A-weighting is implicit (every HealthKit audio
@@ -103,6 +105,17 @@ const unitMap: Record<string, string> = {
   IRREGULAR_RHYTHM_NOTIFICATION: "event",
   HIGH_HEART_RATE_EVENT: "event",
   LOW_HEART_RATE_EVENT: "event",
+  HYPERTENSION_EVENT: "event",
+  LOW_CARDIO_FITNESS_EVENT: "event",
+  // Apple Health ingest v2: two category states and four respiratory or
+  // diabetes-care quantities.
+  MENOPAUSAL_STATE: "state",
+  BLEEDING_AFTER_MENOPAUSE: "flow",
+  INSULIN_DELIVERY: "IU",
+  INHALER_USAGE: "count",
+  FEV1: "L",
+  FVC: "L",
+  PEAK_EXPIRATORY_FLOW: "L/min",
   WALKING_STEADINESS_EVENT: "event",
   BREATHING_DISTURBANCE_EVENT: "event",
   // ── v1.10.0 — computed scores (WX-C) ──
@@ -126,6 +139,8 @@ const unitMap: Record<string, string> = {
   SLEEP_CONSISTENCY: "%",
   // Recommended sleep duration in minutes (WHOOP reports ms; mapper ÷60000).
   SLEEP_NEED: "minutes",
+  // The share of that need a device attributes to sleep debt, in minutes.
+  SLEEP_DEBT: "minutes",
   // Day energy expenditure in kilojoules (WHOOP-native; kept in kJ so the
   // device value round-trips rather than being converted to kcal).
   ENERGY_EXPENDITURE_KJ: "kJ",
@@ -177,8 +192,22 @@ const unitMap: Record<string, string> = {
   STRESS_LEVEL: "score",
   TRAINING_READINESS: "score",
   ACUTE_TRAINING_LOAD: "load",
+  // Apple effort. The scores are dimensionless; physical effort is the
+  // kcal/(hr·kg) rate Apple writes (METs-like), not a kilocalorie total.
+  WORKOUT_EFFORT_SCORE: "score",
+  ESTIMATED_WORKOUT_EFFORT_SCORE: "score",
+  PHYSICAL_EFFORT: "kcal/(hr·kg)",
+  // Apple sport quantities (#1415), in the SI units HealthKit writes.
+  CYCLING_DISTANCE: "m",
+  ROWING_DISTANCE: "m",
+  ROWING_SPEED: "m/s",
+  RUNNING_SPEED: "m/s",
+  RUNNING_POWER: "W",
+  RUNNING_GROUND_CONTACT_TIME: "ms",
+  RUNNING_VERTICAL_OSCILLATION: "cm",
+  RUNNING_STRIDE_LENGTH: "m",
 };
 
 export function getUnitForType(type: string): string {
-  return unitMap[type] ?? "unknown";
+  return ownValue(unitMap, type) ?? "unknown";
 }

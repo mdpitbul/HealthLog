@@ -18,7 +18,7 @@ exactly as they were.
 One account **shares**; the other is **given access**. In the code and in
 the settings copy these are the owner and the person they invited.
 
-- The owner opens **Settings → Shared access** and invites somebody by
+- The owner opens **Settings > Shared access** and invites somebody by
   the username or e-mail address that person signs in with. They need an
   account on this instance already; there is no invite-by-e-mail flow.
 - **The invitation confers nothing.** Until the other person accepts it,
@@ -94,7 +94,9 @@ Some entries are creates only **manage** reaches, and the split runs by
 entry rather than by section: an allergy, a family-history entry, a mood
 entry, a screener, a cycle day, a water entry and a preventive-care
 reminder are all created at manage, in sections a write grant can
-otherwise add to. Nothing in the document vault is writable at any level.
+otherwise add to. Nothing in the document vault is writable at any level
+of a grant between two accounts; the guardian of a managed profile is the
+one exception, described under "Records with no login".
 
 One entry needs two sections rather than a higher level. Planning the
 booster a vaccination suggests files it as a preventive-care reminder,
@@ -116,18 +118,18 @@ with a verb naming the act rather than a generic "made a change".
 **Nothing about the account around the record.** This is the line the
 whole feature is built on, and it is drawn on the server:
 
-| Not reachable                                                                                | Why it would matter                                                      |
-| -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| Password, passkeys, second factor, recovery codes                                            | Silent takeover, surviving any revocation                                |
-| Sessions, trusted devices, sign-out-everywhere                                               | Ending or enumerating the owner's logins                                 |
-| API tokens, the MCP connector                                                                | A durable credential that outlives the access                            |
-| Connected services (Withings, Fitbit, WHOOP, Google Health, Polar, Oura, Strava, Nightscout) | Re-pointing a sync, or feeding somebody else's wearable into this record |
-| Notification channels and push devices                                                       | The owner's health alerts redirected to another phone or chat            |
-| Full exports, the encrypted archive, clinician share links                                   | A one-click copy of everything, or a new door that outlives the access   |
-| Asking an AI provider anything                                                               | AI processing of the owner's data, under the owner's own consent         |
-| Modules, thresholds, units, the record's language and timezone                               | Configuration of the account, not content of the record                  |
-| Sharing itself                                                                               | Inviting somebody else, widening the access, or passing it on            |
-| Locale, theme, dashboard layout                                                              | Presentation belongs to the person, not to the record                    |
+| Not reachable                                                                        | Why it would matter                                                      |
+| ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------ |
+| Password, passkeys, second factor, recovery codes                                    | Silent takeover, surviving any revocation                                |
+| Sessions, trusted devices, sign-out-everywhere                                       | Ending or enumerating the owner's logins                                 |
+| API tokens, the MCP connector                                                        | A durable credential that outlives the access                            |
+| Connected services (Withings, WHOOP, Google Health, Polar, Oura, Strava, Nightscout) | Re-pointing a sync, or feeding somebody else's wearable into this record |
+| Notification channels and push devices                                               | The owner's health alerts redirected to another phone or chat            |
+| Full exports, the encrypted archive, clinician share links                           | A one-click copy of everything, or a new door that outlives the access   |
+| Asking an AI provider anything                                                       | AI processing of the owner's data, under the owner's own consent         |
+| Modules, thresholds, units, the record's language and timezone                       | Configuration of the account, not content of the record                  |
+| Sharing itself                                                                       | Inviting somebody else, widening the access, or passing it on            |
+| Locale, theme, dashboard layout                                                      | Presentation belongs to the person, not to the record                    |
 
 One export is the exception, and it is deliberate: the doctor report
 (`POST /api/export/health-record`) answers at manage on a whole-record
@@ -188,7 +190,7 @@ in: a child, or an adult who is cared for. It is a real account row with
 no password, no passkey and no e-mail address, and it is never presented
 as something to log in as.
 
-- It is created from **Settings → Shared access**, under a fresh second
+- It is created from **Settings > Shared access**, under a fresh second
   factor. A passkey counts as one: a guardian who signs in with a passkey,
   or confirms it in the dialog the app opens, gets through. An account with
   neither a second factor nor a passkey is refused rather than waved
@@ -213,16 +215,105 @@ as something to log in as.
   refused, with a message naming the two ways out: add another guardian,
   or delete the profile under a fresh second factor. Deleting the profile
   deletes everything recorded for it.
+- **A guardian can do everything the profile's owner could.** Inside the
+  profile, every setting, every entry and its correction or deletion, imports,
+  exports, share links for a doctor, the profile's AI setup and its activity
+  log work for the guardian, and the activity log names the guardian who acted.
+  A few things are deliberately not part of it:
+
+  | Stays with the guardian's own account                                 | Why                                                                                              |
+  | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+  | Passkeys, second factor, sessions, signed-in devices, password, email | They are the guardian's identity. A profile has no login of its own.                             |
+  | API tokens, MCP tokens, per-medication ingest tokens                  | A token signs in as the account. One minted for a profile would give it a login of its own.      |
+  | The push registration of a phone or browser                           | The device is the guardian's. The profile's reminders reach guardians through guardian alerts.   |
+  | Deleting or erasing an account, and who may open it                   | Done from the profile's card in the guardian's own settings, where the last-guardian rule holds. |
+  | The decision after a handover                                         | It belongs to the person, once they have a login.                                                |
+
 - A guardian may keep that record's settings: modules, units, thresholds,
   its language and timezone, and its notification preferences. A guardian
   can also connect and disconnect the record's Withings, WHOOP, Oura, Polar,
   Strava and Google Health from its integrations page; the data lands in the
   profile's record, and a profile without its own provider app uses the
-  guardian's. Fitbit (no new connections), Nightscout and Dawarich cannot be
-  connected for a profile. Sync, the connection test and provider
-  credentials are not guardian surfaces: once connected, the record syncs on
-  its own schedule, and their deep links land on the shared-record
-  unavailable page rather than on a raw refusal.
+  guardian's. Sync, the connection test, provider credentials, Nightscout
+  and Dawarich follow the rule above: the guardian runs them for the profile
+  as its owner would.
+- **Its document vault is the guardian's to run.** A guardian uploads into
+  the profile's vault from their own account, with no second login, and
+  manages what is there:
+
+  | In the profile's document vault                                           | A guardian                                     |
+  | ------------------------------------------------------------------------- | ---------------------------------------------- |
+  | Upload a file, with the same types and size limit as the owner's upload   | Yes                                            |
+  | List, open and download                                                   | Yes                                            |
+  | Rename, change the type or date, link to an episode, a visit or a dose    | Yes                                            |
+  | Delete, and restore from Recently deleted                                 | Yes                                            |
+  | Read it with AI: suggest details, summarise, read the values, search, ask | Yes, under the profile's AI settings           |
+  | Correct and confirm the values read from it into the profile's records    | Yes                                            |
+  | Delete now from Recently deleted                                          | No; the daily purge removes it after the grace |
+  | Share links, imports from Paperless-ngx or Papra                          | No                                             |
+
+  The document belongs to the profile: it counts against the profile's
+  storage quota, never the guardian's, it travels with the profile's record
+  in an instance backup, and the profile's activity log names the guardian
+  as the one who added, changed, deleted, restored, read or confirmed it.
+  Confirmed values become the profile's lab results (or conditions, or
+  medications), never the guardian's. Every AI read, automatic or on
+  request, follows the profile's own AI settings and consent: the profile
+  needs its own consent for a provider that leaves the server, the
+  guardian's consent does not stand in for it, and the read uses the
+  provider source the guardian chose for the profile (below). Automatic reading
+  is off on a new profile, so an upload alone is stored, thumbnailed and its
+  text layer indexed on the server. A guardian turns it on for the profile
+  under **Settings > AI** while inside it; that switch is the profile's own,
+  and turning it on records the profile's consent to having its documents
+  read, with the guardian named in the activity log. Asking about a document
+  opens a chat on that document alone, the same conversation the owner has
+  through the Coach. This hangs on the managed profile, not
+  on the level: an adult who shares their record at manage still keeps the
+  vault to themselves.
+
+  **The guardian chooses where a managed profile's AI runs.** A profile has
+  no keys of its own, so under **Settings > AI** inside the profile a
+  guardian picks its provider source:
+
+  | Choice              | What serves the profile                                                                                                |
+  | ------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+  | The server's AI key | The operator's instance-wide key under **Admin > AI**, and nothing else. The default, and the only option before 1.49. |
+  | No AI provider      | Nothing. Every AI feature of the profile reports that no provider is set up.                                           |
+  | Your default chain  | The default chain the guardian set up on their own account, with the guardian's own keys, sign-ins and local model.    |
+  | Your chain "name"   | One named chain of the guardian's, exactly its entries in its order.                                                   |
+
+  A guardian's chain serves the profile exactly as listed: no server key is
+  appended behind it and nothing else is tried, so a chain whose provider is
+  down refuses rather than falling back to a provider nobody picked. What the
+  profile sends counts against the guardian's provider accounts. The
+  guardian who picks a chain is the one who lends it; another guardian sees
+  "a chain of another guardian" and can pick again, which replaces it. If
+  the lending guardian stops managing the profile, or deletes the named
+  chain, the profile has no AI until somebody picks again. It never falls
+  back to the server key.
+
+  A managed profile uses the AI provider chain its guardian chose, and that
+  choice counts as the guardian's consent for the profile: a chain of the
+  guardian's own keys and sign-ins serves the profile's Coach, briefing and
+  summaries with no separate consent for the profile, the same way it serves
+  the guardian. The server key still needs the profile's consent before
+  anything leaves the server, and so does reading documents (above). The
+  profile's own AI switches and usage level still decide every call. To
+  switch AI off for the profile, the guardian picks **No AI provider**. The
+  activity log names the guardian who changed the source, which source they
+  chose, and whether it was a named chain or the default chain (never the
+  chain's name). An adult who shares their record at manage level is not a managed
+  profile: their AI stays theirs, and a delegate's AI work has no provider.
+
+  Picking the server key on an install without one leaves the profile
+  without AI, and the form says so. Setting a server key is an
+  instance-wide decision, not a per-profile one: it also becomes the last
+  fallback of every other account's default chain (see
+  [AI providers](../integrations/ai-providers.md#byok-vs-admin-shared)), so
+  weigh it as that rather than as a way to switch one profile on. Lending
+  your own chain is the per-profile way.
+
 - **Its reminders go to its guardians.** A record with no login has no
   channels of its own, so medication reminders, measurement reminders,
   safety-floor alerts and low-stock alerts fan out to every active
@@ -292,7 +383,7 @@ own account.
 
 ## Seeing what happened
 
-**Settings → Shared access** answers three questions for the owner, at
+**Settings > Shared access** answers three questions for the owner, at
 any time: who can open this record, since when, and when they last did.
 Below that, a list of the days somebody else opened it and how many times
 — one line per person per day, rather than a line per request.

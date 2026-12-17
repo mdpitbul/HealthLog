@@ -112,13 +112,16 @@ vi.mock("@/lib/workouts/hr-series", () => ({
     ],
   })),
 }));
+vi.mock("@/lib/workouts/measured-hr-max", () => ({
+  loadMeasuredHrMax: vi.fn(async () => null),
+}));
 vi.mock("@/lib/workouts/zones", () => ({
   computeZones: vi.fn(() => ({
     model: "tanaka",
     hrMax: 185,
     zones: [{ zone: 3, lowBpm: 130, highBpm: 148, seconds: 900 }],
   })),
-  hrMaxFromAge: vi.fn(() => 185),
+  resolveHrMax: vi.fn(() => 185),
   parseWhoopZoneDurations: vi.fn(() => null),
 }));
 vi.mock("@/lib/workouts/sport-context", () => ({
@@ -151,7 +154,6 @@ vi.mock("@/lib/ai/provider", () => ({
   resolveProviderChain: vi.fn(async () => [
     { providerType: "admin-openai", instance: { supportsTools: false } },
   ]),
-  resolveProvider: vi.fn(),
 }));
 vi.mock("@/lib/ai/consent-guard", () => ({
   assertConsentForChain: vi.fn(async () => undefined),
@@ -315,7 +317,8 @@ describe("coach chat — workout scope, first turn", () => {
     expect(prompt).toContain("thisWorkout");
     // Figures from the row itself …
     expect(prompt).toContain("2400");
-    expect(prompt).toContain("7200");
+    // Lengths in the reader's units (metric here: no preference stored).
+    expect(prompt).toContain('"distance":{"value":7.2,"unit":"km"}');
     // … the own-history comparison …
     expect(prompt).toContain("2100");
     // … and the derived HR shape (peak 171 at t=60).

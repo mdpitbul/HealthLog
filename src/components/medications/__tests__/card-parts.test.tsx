@@ -19,7 +19,8 @@ import { MedicationIntakeActions } from "@/components/medications/card-parts/med
 import { MedicationStateBadges } from "@/components/medications/card-parts/medication-state-badges";
 import { MedicationCycleStatus } from "@/components/medications/card-parts/medication-cycle-status";
 import { MedicationCardBody } from "@/components/medications/card-parts/medication-card-body";
-import type { CurrentCycle, DoseStatus } from "@/lib/analytics/compliance";
+import type { CurrentCycle } from "@/lib/analytics/compliance";
+import type { DoseState } from "@/lib/medications/dose-state/resolve";
 
 /**
  * v1.7.2 — the medication-card status pill, compliance bars, intake-action
@@ -152,9 +153,13 @@ describe("medication card-parts — shared presentational components", () => {
         windowEnd="20:00"
       />,
     );
-    expect(html).toContain("Take now");
+    // A due dose reads "Due" with a clock; the check is reserved for a
+    // dose that was taken.
+    expect(html).toContain('data-state="due"');
+    expect(html).toContain(">Due<");
     expect(html).toContain("text-success");
-    expect(html).toContain("lucide-circle-check");
+    expect(html).toContain("lucide-clock");
+    expect(html).not.toContain("lucide-circle-check");
   });
 
   it("status pill stamps the warning token + glyph when late (semantic, not Dracula yellow)", () => {
@@ -193,9 +198,13 @@ describe("medication card-parts — shared presentational components", () => {
         onRecordIntake={() => {}}
       />,
     );
-    expect(html).toContain("lucide-check");
-    expect(html).toContain("lucide-skip-forward");
-    expect(html).toContain("min-h-11");
+    // The shared footer pair: skip first, take last, no icons.
+    expect(html).toContain('data-slot="action-pair"');
+    expect(html.match(/<button/g)).toHaveLength(2);
+    expect(html.indexOf('data-slot="medication-intake-skip"')).toBeLessThan(
+      html.indexOf('data-slot="medication-intake-take"'),
+    );
+    expect(html).not.toContain("lucide-");
   });
 
   it("state badges surface the without-notification + paused labels", () => {
@@ -208,6 +217,83 @@ describe("medication card-parts — shared presentational components", () => {
     );
     expect(html).toContain("Without notification");
     expect(html).toContain("Paused since");
+  });
+});
+
+/**
+ * #1952 — a course whose end date has passed reads ended from the moment it
+ * is saved, a daily course exactly as a single dose. The daily one keeps its
+ * switch on (nothing writes it off) and the single dose has it flipped off
+ * by its logged dose; the card resolves both through `isMedicationActive`
+ * and the ended chip outranks the paused one, so neither card reads active
+ * and neither reads paused.
+ */
+describe("an ended course on its card (#1952)", () => {
+  const schedule = {
+    id: "s-ended",
+    windowStart: "08:00",
+    windowEnd: "09:00",
+    label: null,
+    daysOfWeek: null,
+    dose: "500 mg",
+  };
+  const ended = {
+    dose: "500 mg",
+    category: "OTHER",
+    treatmentClass: undefined as string | undefined,
+    notificationsEnabled: true,
+    pausedAt: null as string | null,
+    lastTakenAt: "2026-11-08T07:00:00.000Z",
+    todayEventCount: 0,
+    courseStatus: "ENDED" as const,
+    previousCourseEndedOn: "2026-11-08",
+    intakeActionable: false,
+  };
+  const pastDaily = {
+    ...ended,
+    id: "med-past-daily",
+    name: "Amoxicillin",
+    active: true,
+    schedules: [{ ...schedule, id: "s-daily" }],
+  };
+  const pastSingle = {
+    ...ended,
+    id: "med-past-single",
+    name: "Fosfomycin",
+    active: false,
+    oneShot: true,
+    schedules: [{ ...schedule, id: "s-single" }],
+  };
+  const card = (medication: typeof pastDaily | typeof pastSingle) =>
+    render(
+      <MedicationCard
+        medication={medication}
+        onEdit={() => {}}
+        onOpenHistory={() => {}}
+      />,
+    );
+
+  it("reads ended and not active for a daily course, as for a single dose", () => {
+    const daily = card(pastDaily);
+    const single = card(pastSingle);
+    for (const html of [daily, single]) {
+      expect(html).toContain('data-slot="medication-course-ended-badge"');
+      expect(html).toContain("opacity-60");
+      expect(html).not.toContain("Paused");
+      // No next intake on an ended course; the last one stays.
+      expect(html).not.toContain("Next intake");
+      expect(html).toContain("Last intake");
+    }
+  });
+
+  it("a switch turned off after the course ended does not read paused", () => {
+    const html = card({
+      ...pastDaily,
+      active: false,
+      pausedAt: "2026-12-09T13:39:00.000Z",
+    });
+    expect(html).toContain('data-slot="medication-course-ended-badge"');
+    expect(html).not.toContain("Paused since");
   });
 });
 
@@ -437,7 +523,7 @@ describe("streak-token parity — generic vs GLP-1 card", () => {
  */
 describe("medication card body — shared shell + dose-state presentation", () => {
   function renderBody(
-    doseStatus: DoseStatus,
+    doseState: DoseState | null,
     active = true,
     highlighted = false,
   ) {
@@ -454,11 +540,11 @@ describe("medication card body — shared shell + dose-state presentation", () =
         stateBadges={null}
         headerActions={null}
         windowStatus={
-          doseStatus === "on_time_window"
+          doseState === "due"
             ? { status: "in_window", windowStart: "08:00", windowEnd: "20:00" }
             : null
         }
-        doseStatus={doseStatus}
+        doseState={doseState}
         nextLine="Tomorrow, 08:00"
         lastLine="Today, 07:30"
         compliance={{
@@ -479,18 +565,18 @@ describe("medication card body — shared shell + dose-state presentation", () =
     // The maintainer (recurring): the whole card washing green reads as "take it now"
     // and is a permanent removal. The take-window status survives ONLY as the
     // discreet "Take now" pill, never as a card background / ring tint.
-    const html = renderBody("on_time_window");
+    const html = renderBody("due");
     expect(html).not.toContain("ring-success/40");
     expect(html).not.toContain("bg-success/5");
     // The discreet status pill still communicates the state.
-    expect(html).toContain("Take now");
+    expect(html).toContain('data-state="due"');
   });
 
   it("never tints the card surface across any dose status", () => {
     for (const status of [
-      "on_time_window",
-      "upcoming",
-      "taken_on_time",
+      "due",
+      "pending",
+      "taken",
       "taken_late",
       "skipped",
       "overdue",
@@ -506,17 +592,20 @@ describe("medication card body — shared shell + dose-state presentation", () =
     const html = renderBody("overdue");
     expect(html).toContain("Overdue");
     expect(html).toContain("text-destructive");
-    expect(html).not.toContain("Very overdue");
+    expect(html).not.toContain('data-state="missed"');
+    expect(html).not.toContain("medication-missed-still-counts");
   });
 
-  it("escalates to 'Very overdue' at / past the miss cutoff", () => {
+  it("names a dose past the miss cutoff 'Missed' and says a take still counts", () => {
     const html = renderBody("missed");
-    expect(html).toContain("Very overdue");
+    expect(html).toContain('data-state="missed"');
+    expect(html).toContain(">Missed<");
     expect(html).toContain("text-destructive");
+    expect(html).toContain('data-slot="medication-missed-still-counts"');
   });
 
   it("keeps the inactive surface muted without any status tint", () => {
-    const html = renderBody("on_time_window", false);
+    const html = renderBody("due", false);
     expect(html).not.toContain("ring-success/40");
     expect(html).not.toContain("bg-success/5");
     expect(html).toContain("opacity-60");
@@ -527,37 +616,71 @@ describe("medication card body — shared shell + dose-state presentation", () =
   // `<DocumentCard highlighted>`. Carries the id for the page's
   // scroll-into-view lookup regardless of highlight state.
   it("carries the medication id for the deep-link target lookup", () => {
-    const html = renderBody("upcoming");
+    const html = renderBody("pending");
     expect(html).toContain('data-medication-id="m1"');
   });
 
   it("rings the card when it is the deep-link highlight target", () => {
-    const html = renderBody("upcoming", true, true);
+    const html = renderBody("pending", true, true);
     expect(html).toContain("ring-primary");
     expect(html).toContain("ring-2");
   });
 
   it("does not ring the card when it is not the highlight target", () => {
-    const html = renderBody("upcoming", true, false);
+    const html = renderBody("pending", true, false);
     expect(html).not.toContain("ring-primary");
   });
 
   it("renders the decisive next + last lines exactly once each", () => {
-    const html = renderBody("upcoming");
-    expect((html.match(/Next intake:/g) ?? []).length).toBe(1);
-    expect((html.match(/Last intake:/g) ?? []).length).toBe(1);
+    const html = renderBody("pending");
+    expect((html.match(/Next intake/g) ?? []).length).toBe(1);
+    expect((html.match(/Last intake/g) ?? []).length).toBe(1);
     expect(html).toContain("Tomorrow, 08:00");
     expect(html).toContain("Today, 07:30");
   });
 
   it("keeps the body shell + spacing tokens that guarantee cross-variant identity", () => {
-    const html = renderBody("upcoming");
+    const html = renderBody("pending");
     // Single shared CardContent body with the canonical spacing rhythm.
     expect(html).toContain("flex h-full flex-col space-y-3.5");
     // Bottom-pinned action wrapper.
     expect(html).toContain("mt-auto");
     // The shared reserved-height next/last slot.
-    expect(html).toContain("min-h-[2.75rem] space-y-3.5 text-sm");
+    expect(html).toContain("min-h-[3.375rem] space-y-3.5 text-sm");
+  });
+
+  it("ends an inactive card at its header when there is nothing under it", () => {
+    const html = render(
+      <MedicationCardBody
+        id="m2"
+        name="Amoxicillin"
+        dose="1000 mg"
+        categoryLabel="Other"
+        active={false}
+        href="/medications/m2"
+        linkLabel="Open"
+        stateBadges={null}
+        headerActions={null}
+        windowStatus={null}
+        doseState={null}
+        nextLine={null}
+        lastLine={null}
+        compliance={null}
+        currentCycle={null}
+        intakeLoading={null}
+        onRecordIntake={() => {}}
+      />,
+    );
+    // No empty block reserved for rows the card does not have.
+    expect(html).not.toContain('data-slot="card-content"');
+    expect(html).not.toContain("min-h-[3.375rem]");
+  });
+
+  it("shows an inactive card's last intake without reserving a second row", () => {
+    const html = renderBody(null, false);
+    expect(html).toContain('data-slot="card-content"');
+    expect(html).toContain("Last intake");
+    expect(html).not.toContain("min-h-[3.375rem]");
   });
 });
 
@@ -661,7 +784,7 @@ describe("compliance error fallback (v1.16.8)", () => {
         stateBadges={null}
         headerActions={null}
         windowStatus={null}
-        doseStatus="upcoming"
+        doseState="pending"
         nextLine="Tomorrow, 08:00"
         lastLine="Today, 07:30"
         compliance={

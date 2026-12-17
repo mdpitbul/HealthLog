@@ -11,7 +11,7 @@
  *   2. Combination — one Tdap renders a row in each of its three component
  *      groups, the render-only duplication the series design exists for.
  *   3. Mint + satisfy — confirming the booster prompt writes an ordinary
- *      Vorsorge reminder that shows on `/checkups`; logging the next dose moves
+ *      Vorsorge reminder that shows on `/care`; logging the next dose moves
  *      its due date forward through the real satisfy matcher.
  *   4. Module off — turning the module off in settings drops the nav entry and
  *      the direct visit lands on the module-off notice, not a crash.
@@ -226,19 +226,24 @@ test.describe("vaccinations", () => {
     expect(minted!.nextDueAt).toBeTruthy();
     const dueBefore = new Date(minted!.nextDueAt!).getTime();
 
-    // It presents on /checkups like every other Vorsorge reminder — the file-a
-    // -visit affordance only paints on a rendered reminder card, so it standing
-    // in for "a reminder card is here" is a stable per-card slot.
-    await page.goto("/checkups");
+    // It presents on /care like every other Vorsorge reminder — the postpone
+    // button only paints on a rendered reminder card, so it standing in for
+    // "a reminder card is here" is a stable per-card slot.
+    await page.goto("/care");
     await expect(
-      page.locator('[data-slot="vorsorge-file-visit"]').first(),
+      page.locator('[data-slot="vorsorge-postpone"]').first(),
     ).toBeVisible({ timeout: 15_000 });
 
-    // Log the next dose today. The Phase 1 satisfy matcher re-anchors the
+    // Log the next dose today. The satisfy matcher re-anchors the
     // minted reminder on this dose during the create, so its due date moves
     // forward off the years-old anchor.
+    // Tetanus now has a planned booster, so the save raises no second offer
+    // (#1116).
     await page.goto("/vaccinations");
-    await captureDose(page, { catalogSlug: "tetanus", booster: "decline" });
+    await captureDose(page, { catalogSlug: "tetanus", booster: "none" });
+    await expect(
+      page.locator('[data-slot="vaccination-booster-confirm"]'),
+    ).toHaveCount(0);
 
     // The satisfy re-anchor runs inside the second dose's create transaction;
     // poll the reminder's due date forward rather than reading once, so a scan
@@ -286,9 +291,9 @@ test.describe("vaccinations", () => {
     // itself instead of bouncing. The hero never paints.
     await page.goto("/vaccinations");
     await expect(page).toHaveURL(/\/vaccinations$/, { timeout: 15_000 });
-    await expect(
-      page.locator('[data-slot="module-off-open-settings"]'),
-    ).toBeVisible({ timeout: 15_000 });
+    await expect(page.locator('[data-slot="module-off-turn-on"]')).toBeVisible({
+      timeout: 15_000,
+    });
     await expect(
       page.locator('[data-tour-id="vaccinations-hero"]'),
     ).toHaveCount(0);

@@ -331,6 +331,103 @@ describe("a local day across a clock change", () => {
     ]);
   });
 
+  it("places a symptom against that day's dose, and only that day's", async () => {
+    const db = getPrismaClient();
+    const owner = await makeUser("dose");
+    const med = await db.medication.create({
+      data: { userId: owner.id, name: "Metformin", dose: "500 mg" },
+    });
+    await db.medicationIntakeEvent.create({
+      data: {
+        userId: owner.id,
+        medicationId: med.id,
+        scheduledFor: new Date("2026-03-09T21:00:00.000Z"),
+        takenAt: new Date("2026-03-09T21:00:00.000Z"),
+      },
+    });
+    const intake = await db.medicationIntakeEvent.create({
+      data: {
+        userId: owner.id,
+        medicationId: med.id,
+        scheduledFor: new Date("2026-03-10T07:00:00.000Z"),
+        takenAt: new Date("2026-03-10T07:05:00.000Z"),
+      },
+    });
+    const definition = await db.symptomDefinition.create({
+      data: { userId: owner.id, labelEncrypted: encryptToBytes("Headache") },
+    });
+    for (const at of ["2026-03-10T06:00:00.000Z", "2026-03-10T09:15:00.000Z"]) {
+      await db.symptomEvent.create({
+        data: {
+          userId: owner.id,
+          definitionId: definition.id,
+          occurredAt: new Date(at),
+          intensity: 5,
+        },
+      });
+    }
+    await signIn(owner.id);
+
+    const day = await json<Day>(await getDay("2026-03-10"));
+    const offsets = day.events
+      .filter((e) => e.kind === "symptom")
+      .map((e) => e.doseOffset);
+    // 07:00 Berlin is before the day's dose; the evening dose of the 9th is
+    // another day and never anchors it.
+    expect(offsets).toEqual([
+      { intakeId: intake.id, title: "Metformin", minutes: -65 },
+      { intakeId: intake.id, title: "Metformin", minutes: 130 },
+    ]);
+    expect(
+      day.events.find((e) => e.kind === "intake")?.doseOffset,
+    ).toBeUndefined();
+  });
+
+  it("shows the day's seizures and places them against its dose", async () => {
+    const db = getPrismaClient();
+    // The seizure diary is opt-in.
+    const owner = await makeUser("seizure", { seizures: true });
+    const med = await db.medication.create({
+      data: { userId: owner.id, name: "Levetiracetam", dose: "500 mg" },
+    });
+    const intake = await db.medicationIntakeEvent.create({
+      data: {
+        userId: owner.id,
+        medicationId: med.id,
+        scheduledFor: new Date("2026-03-10T07:00:00.000Z"),
+        takenAt: new Date("2026-03-10T07:00:00.000Z"),
+      },
+    });
+    const seizure = await db.seizureEvent.create({
+      data: {
+        userId: owner.id,
+        onsetAt: new Date("2026-03-10T09:30:00.000Z"),
+        onsetPrecision: "EXACT",
+        count: 2,
+        certainty: "SUSPECTED",
+        loggedByUserId: owner.id,
+      },
+    });
+    await signIn(owner.id);
+
+    const day = await json<Day>(await getDay("2026-03-10"));
+    const shown = day.events.find((e) => e.kind === "seizure");
+    expect(shown).toMatchObject({
+      id: seizure.id,
+      section: "seizures",
+      meta: "SUSPECTED 2",
+      doseOffset: { intakeId: intake.id, title: "Levetiracetam", minutes: 150 },
+    });
+
+    // Off, the section leaves the day without a word.
+    await db.user.update({
+      where: { id: owner.id },
+      data: { modulePreferencesJson: { seizures: false } },
+    });
+    const off = await json<Day>(await getDay("2026-03-10"));
+    expect(off.events.some((e) => e.kind === "seizure")).toBe(false);
+  });
+
   it("holds 25 hours on the fall-back day", async () => {
     const db = getPrismaClient();
     const owner = await makeUser("fall");
@@ -1528,6 +1625,90 @@ describe("scores", () => {
       "score",
       "value",
     ]);
+  });
+
+  it("gives the model a health score without the questionnaire pillar", async () => {
+    const db = getPrismaClient();
+    const owner = await makeUser("scores-wellbeing");
+    // Ten days scored on sleep and wellbeing, then one on wellbeing alone.
+    for (let i = 10; i >= 1; i -= 1) {
+      await db.healthScoreRecord.create({
+        data: {
+          userId: owner.id,
+          dayKey: shift(DAY, -i),
+          timezone: "Europe/Berlin",
+          composite: 55,
+          band: "yellow",
+          scoreVersion: 1,
+          composition: ["SLEEP", "WELLBEING"],
+          pillarScores: { SLEEP: 80, WELLBEING: 30 },
+          inputFingerprint: "b".repeat(64),
+        },
+      });
+    }
+    await db.healthScoreRecord.create({
+      data: {
+        userId: owner.id,
+        dayKey: DAY,
+        timezone: "Europe/Berlin",
+        composite: 57,
+        band: "yellow",
+        scoreVersion: 1,
+        composition: ["SLEEP", "WELLBEING"],
+        pillarScores: { SLEEP: 83, WELLBEING: 31 },
+        inputFingerprint: "c".repeat(64),
+      },
+    });
+    const onlyWellbeing = shift(DAY, 1);
+    await db.healthScoreRecord.create({
+      data: {
+        userId: owner.id,
+        dayKey: onlyWellbeing,
+        timezone: "Europe/Berlin",
+        composite: 31,
+        band: "red",
+        scoreVersion: 1,
+        composition: ["WELLBEING"],
+        pillarScores: { WELLBEING: 31 },
+        inputFingerprint: "d".repeat(64),
+      },
+    });
+
+    // The person sees the score as it was shown.
+    await signIn(owner.id);
+    const day = await json<Day>(await getDay(DAY));
+    expect(day.scores.find((s) => s.key === "healthScore")).toMatchObject({
+      value: 57,
+    });
+
+    // The model reads it, and its usual range, from the other pillars.
+    const { readDayForTool } = await import("@/lib/ai/coach/tools/day-read");
+    const { UNBOUNDED_REACH } = await import("@/lib/ai/coach/history-reach");
+    const now = new Date(`${shift(DAY, 2)}T12:00:00.000Z`);
+    const result = await readDayForTool({
+      userId: owner.id,
+      date: DAY,
+      reach: UNBOUNDED_REACH,
+      now,
+    });
+    expect(result.present).toBe(true);
+    if (!result.present) return;
+    expect(result.data.scores).toEqual([
+      { score: "healthScore", value: 83, max: 100, band: expect.anything() },
+    ]);
+    // The range comes from the recomposed days (80), not the shown ones (55).
+    const band = result.data.scores[0]!.band!;
+    expect(band.n).toBe(10);
+    expect(band.lo).toBeGreaterThanOrEqual(75);
+
+    // A day scored on the questionnaires alone has no score for a model.
+    const alone = await readDayForTool({
+      userId: owner.id,
+      date: onlyWellbeing,
+      reach: UNBOUNDED_REACH,
+      now,
+    });
+    expect(alone).toEqual({ present: false, reason: "no_data" });
   });
 
   it("measures what the scores add to the day", async () => {

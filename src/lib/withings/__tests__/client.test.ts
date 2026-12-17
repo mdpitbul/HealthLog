@@ -81,7 +81,7 @@ describe("MEASURE_TYPE_MAP", () => {
     expect(MEASURE_TYPE_MAP[123]).toEqual({ type: "VO2_MAX" });
   });
 
-  // ── v1.4.25 W5d Withings full coverage ──
+  // ── v1.4.25 Withings full coverage ──
   it("maps Withings meastype 5 (fat free mass) → FAT_FREE_MASS", () => {
     expect(MEASURE_TYPE_MAP[5]).toEqual({ type: "FAT_FREE_MASS" });
   });
@@ -299,7 +299,7 @@ describe("fetchMeasurements — temperature (meastype 12)", () => {
   });
 });
 
-// ── v1.4.25 W5d Withings full coverage ──
+// ── v1.4.25 Withings full coverage ──
 describe("fetchMeasurements — body composition expansion", () => {
   it("decodes a Body+ fat-free mass reading into FAT_FREE_MASS kg", async () => {
     // 65.4 kg of lean body mass. value=65400, unit=-3.
@@ -381,7 +381,7 @@ describe("fetchMeasurements — pulse-wave velocity + vascular age", () => {
   });
 });
 
-// ── v1.4.42 W6 — off-response classifier wire-through ──
+// ── v1.4.42 — off-response classifier wire-through ──
 //
 // Each client entrypoint must throw `WithingsApiError` carrying the
 // classification verdict, NOT a plain `new Error("Withings ... error:
@@ -519,5 +519,40 @@ describe("client off-response handling — subscribeWebhook 294 idempotency", ()
     ).catch((e) => e);
     expect(err).toBeInstanceOf(WithingsApiError);
     expect((err as WithingsApiError).classification).toBe("transient");
+  });
+});
+
+describe("fetchMeasurements — request window", () => {
+  function sentParams(fetchMock: ReturnType<typeof installFetchMock>) {
+    const init = (
+      fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+    )[1];
+    return new URLSearchParams(init.body as string);
+  }
+
+  it("sends `lastupdate` and no measure-date bounds for an upload-time read", async () => {
+    const fetchMock = installFetchMock(fakeGetmeasPayload([]));
+    const since = new Date("2026-03-01T08:00:00Z");
+    await fetchMeasurements(
+      "token",
+      new Date("2026-02-01T00:00:00Z"),
+      undefined,
+      {
+        updatedSince: since,
+      },
+    );
+    const params = sentParams(fetchMock);
+    expect(params.get("lastupdate")).toBe(String(since.getTime() / 1000));
+    expect(params.has("startdate")).toBe(false);
+    expect(params.has("enddate")).toBe(false);
+  });
+
+  it("sends `startdate` for a measure-date read", async () => {
+    const fetchMock = installFetchMock(fakeGetmeasPayload([]));
+    const start = new Date("2026-02-01T00:00:00Z");
+    await fetchMeasurements("token", start);
+    const params = sentParams(fetchMock);
+    expect(params.get("startdate")).toBe(String(start.getTime() / 1000));
+    expect(params.has("lastupdate")).toBe(false);
   });
 });

@@ -6,8 +6,9 @@
  *
  * Resurrects the v1.5.4 `{ medicationId, open, onOpenChange }` contract
  * but inside a Sheet (mobile bottom / desktop right) instead of inline
- * on the settings row. Mounts only when the parent confirms
- * `treatmentClass === "GLP1"` + a course window is set.
+ * on the settings row. Every scheduled medication has phases (the reminder
+ * worker reads them for all of them); the sheet is reached from the
+ * Schedule tab's reminder card.
  *
  * Body hosts the four-row green/yellow/orange/red grid with mode
  * (MINUTES / PERCENT) and value inputs, an `[Auf Standard]` reset, and
@@ -31,10 +32,12 @@ import { toast } from "sonner";
 import { showErrorToast } from "@/lib/errors/error-toast";
 import { Loader2 } from "lucide-react";
 
+import { ActionPair } from "@/components/ui/action-pair";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ResponsiveSheet } from "@/components/ui/responsive-sheet";
+import { ReminderPlanLine } from "@/components/medications/detail/overview-status-section";
 import {
   Select,
   SelectContent,
@@ -71,6 +74,18 @@ const DEFAULT_CONFIG: PhaseConfig = {
   yellow: { value: 30, mode: "MINUTES" },
   orange: { value: 0, mode: "MINUTES" },
   red: { value: 240, mode: "MINUTES" },
+};
+
+/**
+ * What each phase does, in words: the phases are named after the dose
+ * state they announce (due, still due, overdue, missed), not after the
+ * traffic-light colours they used to carry.
+ */
+const PHASE_HINT_KEYS: Record<keyof PhaseConfig, string> = {
+  green: "medications.phaseGreenHint",
+  yellow: "medications.phaseYellowHint",
+  orange: "medications.phaseOrangeHint",
+  red: "medications.phaseRedHint",
 };
 
 const PHASE_KEYS: Array<keyof PhaseConfig> = [
@@ -158,6 +173,7 @@ export function PhaseConfigSheet({
       onOpenChange={onOpenChange}
       title={t("medications.phaseConfig")}
       description={t("medications.phaseConfigDescription")}
+      subheader={<ReminderPlanLine medicationId={medicationId} />}
     >
       {isLoading ? (
         <div
@@ -248,9 +264,14 @@ function PhaseConfigForm({
               key={key}
               className="grid grid-cols-[1fr_auto_120px] items-end gap-2"
             >
-              <Label htmlFor={inputId} className="text-sm font-medium">
-                {labels[key]}
-              </Label>
+              <div className="space-y-0.5">
+                <Label htmlFor={inputId} className="text-sm font-medium">
+                  {labels[key]}
+                </Label>
+                <p className="text-muted-foreground text-xs">
+                  {t(PHASE_HINT_KEYS[key])}
+                </p>
+              </div>
               <Select
                 value={cfg[key].mode}
                 onValueChange={(v) => patch(key, { mode: v as PhaseMode })}
@@ -287,9 +308,9 @@ function PhaseConfigForm({
           );
         })}
       </div>
-      <div className="flex flex-wrap items-center justify-end gap-2">
+      <ActionPair>
         <Button
-          variant="ghost"
+          variant="outline"
           onClick={() => setCfg(DEFAULT_CONFIG)}
           disabled={saving}
           className="min-h-11 sm:min-h-9"
@@ -312,7 +333,7 @@ function PhaseConfigForm({
           )}
           {t("common.save")}
         </Button>
-      </div>
+      </ActionPair>
     </div>
   );
 }

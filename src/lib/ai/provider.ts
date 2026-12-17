@@ -1,13 +1,20 @@
 import type { AIProvider, CompletionResult } from "./types";
-import { readOperatorRow } from "@/lib/settings/operator-row";
+import {
+  appSettingsCentralCodexConnected,
+  readOperatorRow,
+} from "@/lib/settings/operator-row";
 import { bindResponseTimeout } from "./effective-timeout";
 import { bindReasoningEffort } from "./reasoning-effort";
 import { prisma } from "@/lib/db";
 import { openStoredKey } from "./stored-key";
-import { isAnthropicBaseUrl } from "./anthropic-host";
+import {
+  adminProviderSpec,
+  DEFAULT_ANTHROPIC_MODEL,
+  DEFAULT_LOCAL_MODEL,
+  DEFAULT_OPENAI_MODEL,
+} from "./default-models";
 import { CodexClient } from "./codex-client";
 import { codexCredentialKey } from "./codex-slug-cache";
-import { chainEntryReadsImages } from "./codex-slug-chain";
 import { OpenAIClient } from "./openai-client";
 import { AnthropicClient } from "./anthropic-client";
 import { LocalOpenAICompatibleClient } from "./local-client";
@@ -24,10 +31,11 @@ import {
 import { isPublicUrl } from "@/lib/validations/notifications";
 import { isLocalAiHostAllowed } from "./local-host-allowlist";
 import {
-  parseProviderChain,
   PROVIDER_CHAIN_TYPES,
+  servesPickedGateway,
   type ProviderChainType,
 } from "./provider-chain";
+import { providerOrigin } from "./provider-egress";
 import type { ProviderChainResolved } from "./provider-runner";
 import {
   providerCredentialPolicy,
@@ -42,10 +50,27 @@ import {
   PROVIDER_REFRESH_TRANSACTION_OPTIONS,
 } from "@/lib/integrations/oauth-refresh";
 import type { Prisma } from "@/generated/prisma/client";
-import type { AiModality } from "@/lib/ai/capabilities/types";
-import type {
-  ProviderEntryPresence,
-  ProviderPresence,
+import type { AiCapabilityKey, AiModality } from "@/lib/ai/capabilities/types";
+import {
+  chainSelectionFor,
+  defaultChainTypes,
+  parseNamedChains,
+  pinnedChains,
+} from "./named-chains";
+import { chainLabelFor, logChainCalls } from "./chain-call-log";
+import { managedAiServing } from "./managed-ai-source";
+import {
+  credentialPresenceOf,
+  entryVision,
+  guardianChainPresence,
+  NO_PRESENCE,
+  PRESENCE_USER_SELECT,
+  resolveGuardianChain,
+} from "./managed-ai-chain";
+import {
+  everyEntry,
+  type ProviderEntryPresence,
+  type ProviderPresence,
 } from "@/lib/ai/capabilities/resolve";
 
 const TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000; // 5 minutes
@@ -345,26 +370,12 @@ class NoProvider implements AIProvider {
   }
 }
 
-type UserAIRow = {
-  aiProvider: string | null;
-  aiModel: string | null;
-  aiBaseUrl: string | null;
-  aiAnthropicKeyEncrypted: string | null;
-  aiLocalKeyEncrypted: string | null;
-  aiOpenaiKeyEncrypted: string | null;
-  aiCompatBaseUrl: string | null;
-  aiCompatKeyEncrypted: string | null;
-  aiCompatModel: string | null;
-  /**
-   * v1.39.3 — the owning account's role. Provider settings saved on an admin
-   * account are the operator's own, and only those (plus the instance-wide
-   * admin provider) are still covered by the deprecated
-   * `ALLOW_LOCAL_AI_PRIVATE_HOSTS=true`.
-   */
-  role: string;
-};
-
-/** v1.39.3 — see `UserAIRow.role`. */
+/**
+ * v1.39.3 — whether the owning account is an admin. Provider settings saved
+ * on an admin account are the operator's own, and only those (plus the
+ * instance-wide admin provider) are still covered by the deprecated
+ * `ALLOW_LOCAL_AI_PRIVATE_HOSTS=true`.
+ */
 function isOperatorOwned(row: { role: string } | null | undefined): boolean {
   return row?.role === "ADMIN";
 }
@@ -372,7 +383,7 @@ function isOperatorOwned(row: { role: string } | null | undefined): boolean {
 /**
  * v1.33.1 (#470) — build the OpenAI-compatible gateway client from the user's
  * three dedicated columns. The signature names every column this provider is
- * allowed to read: the OpenAI key and `aiBaseUrl` are absent on purpose, so a
+ * allowed to read: the OpenAI key and Local's base URL are absent on purpose, so a
  * future edit that wants to hand it either has to widen this shape first and
  * answer for it.
  *
@@ -413,73 +424,6 @@ function buildCompatProvider(row: {
 }
 
 /**
- * Build a provider from a user-level config row. Returns null if the row does
- * not select a usable per-user provider (caller falls back to admin/codex).
- */
-function buildUserProvider(row: UserAIRow): AIProvider | null {
-  const choice = row.aiProvider?.toUpperCase();
-  if (!choice) return null;
-
-  switch (choice) {
-    case "ANTHROPIC": {
-      if (!row.aiAnthropicKeyEncrypted) return null;
-      // Belt-and-braces: even if a stale `aiBaseUrl` from a prior LOCAL
-      // configuration survived in the row, refuse to forward an Anthropic
-      // key to it. Anthropic has no per-tenant base URL the UI exposes;
-      // the SDK default is correct.
-      const apiKey = openStoredKey(row.aiAnthropicKeyEncrypted);
-      if (apiKey === null) return null;
-      return new AnthropicClient({
-        apiKey,
-        model: row.aiModel ?? "claude-sonnet-4-6",
-      });
-    }
-    case "LOCAL": {
-      if (!row.aiBaseUrl) return null;
-      const apiKey = row.aiLocalKeyEncrypted
-        ? openStoredKey(row.aiLocalKeyEncrypted)
-        : null;
-      if (row.aiLocalKeyEncrypted && apiKey === null) return null;
-      return new LocalOpenAICompatibleClient({
-        apiKey,
-        model: row.aiModel ?? "local-model",
-        baseUrl: row.aiBaseUrl,
-        operatorTrusted: isOperatorOwned(row),
-      });
-    }
-    case "OPENAI_COMPATIBLE": {
-      // v1.33.1 (#470) — the gateway provider. Reads its own three columns
-      // and nothing else; the OpenAI arm below stays pinned.
-      return buildCompatProvider(row);
-    }
-    case "OPENAI": {
-      // v1.4.3: user-level OpenAI key gets first crack — only fall back
-      // to the admin key if the user hasn't supplied their own. The
-      // model-default mirrors the admin path for consistency so a saved
-      // user "OPENAI" without an explicit model still produces an
-      // OpenAIClient with the current full-size default `gpt-4o`.
-      // Belt-and-braces: ignore any persisted `aiBaseUrl`. The column is
-      // shared with LOCAL, so a stale LAN URL there would otherwise
-      // redirect the user's OpenAI key to a private host.
-      const apiKey = row.aiOpenaiKeyEncrypted
-        ? openStoredKey(row.aiOpenaiKeyEncrypted)
-        : null;
-      if (apiKey === null) return null;
-      return new OpenAIClient({
-        apiKey,
-        model: row.aiModel ?? "gpt-4o",
-        baseUrl: "https://api.openai.com/v1",
-      });
-    }
-    case "CHATGPT_OAUTH":
-      // Caller handles Codex OAuth via the dedicated branch; signal here.
-      return null;
-    default:
-      return null;
-  }
-}
-
-/**
  * The operator's global provider — one key, one model, one base URL in the
  * admin settings, serving every user who has configured nothing themselves.
  *
@@ -510,17 +454,13 @@ async function resolveAdminProvider(): Promise<AIProvider> {
     ? openStoredKey(settings.adminAiKeyEncrypted)
     : null;
   if (settings && adminKey !== null) {
-    const baseUrl = settings.adminAiBaseUrl ?? "https://api.openai.com/v1";
-    if (isAnthropicBaseUrl(baseUrl)) {
-      return new AnthropicClient({
-        apiKey: adminKey,
-        model: settings.adminAiModel ?? "claude-sonnet-4-6",
-        baseUrl,
-      });
+    const { wire, model, baseUrl } = adminProviderSpec(settings);
+    if (wire === "anthropic") {
+      return new AnthropicClient({ apiKey: adminKey, model, baseUrl });
     }
     return new OpenAIClient({
       apiKey: adminKey,
-      model: settings.adminAiModel ?? "gpt-4o",
+      model,
       baseUrl,
       // The instance-wide provider is the operator's own configuration.
       operatorTrusted: true,
@@ -711,77 +651,10 @@ async function resolveAdminCodexProvider(): Promise<AIProvider | null> {
 }
 
 /**
- * Test-only, ignoring the chain's switches: use `resolveProviderChain`.
- *
- * Priority:
- *   1. User selected ANTHROPIC / LOCAL with valid creds → that provider.
- *   2. User selected CHATGPT_OAUTH (or no explicit choice but Codex tokens
- *      are connected) → Codex.
- *   3. User selected OPENAI (or no creds for the chosen provider) → admin
- *      OpenAI key from app_settings.
- *   4. Nothing configured → NoProvider().
- */
-export async function resolveProvider(userId: string): Promise<AIProvider> {
-  const authority = providerWorkAuthorityForRecord(userId);
-  if (providerCredentialPolicy(authority) === "deny") return new NoProvider();
-
-  const userRow = await prisma.user.findUnique({
-    where: { id: userId },
-    select: {
-      aiProvider: true,
-      aiModel: true,
-      aiBaseUrl: true,
-      aiAnthropicKeyEncrypted: true,
-      aiLocalKeyEncrypted: true,
-      aiOpenaiKeyEncrypted: true,
-      aiCompatBaseUrl: true,
-      aiCompatKeyEncrypted: true,
-      aiCompatModel: true,
-      role: true,
-      managedProfileAt: true,
-      aiResponseTimeoutSeconds: true,
-      aiProviderChain: true,
-    },
-  });
-  // The record's response-timeout setting rides on whatever this returns, on
-  // every branch, the operator-key fallback for a managed profile included:
-  // the person waiting on the record is who the call serves. The reasoning
-  // effort (#1126) rides the same way; it only lands on a Local or gateway
-  // instance, so the operator fallback never picks one up.
-  const bind = (provider: AIProvider): AIProvider =>
-    bindReasoningEffort(
-      bindResponseTimeout(provider, userRow?.aiResponseTimeoutSeconds),
-      userRow?.aiProviderChain,
-    );
-  const policy = providerCredentialPolicy(
-    authority,
-    userRow?.managedProfileAt ?? null,
-  );
-  if (policy === "operator-default") return bind(await resolveAdminProvider());
-
-  // 1. Per-user Anthropic / Local
-  if (userRow) {
-    const userProvider = buildUserProvider(userRow);
-    if (userProvider) return bind(userProvider);
-  }
-
-  // 2. Codex OAuth (either explicitly selected or implicit fallback)
-  const explicitChoice = userRow?.aiProvider?.toUpperCase();
-  const tryCodex = explicitChoice === "CHATGPT_OAUTH" || !explicitChoice;
-  if (tryCodex) {
-    const codex = await resolveCodexProvider(userId);
-    if (codex) return bind(codex);
-  }
-
-  // 3. Admin OpenAI key (also acts as fallback for user-OPENAI selection)
-  return bind(await resolveAdminProvider());
-}
-
-/**
  * The record owner's `aiResponseTimeoutSeconds` and `aiProviderChain`, for
  * `resolveProviderForTest`, whose many branches (saved config, unsaved
- * override, the chain) are bound in one place on the way out. The other two
- * resolvers read them with their row.
+ * override, the chain) are bound in one place on the way out. The chain reads
+ * them with its row.
  */
 async function readBoundSettings(userId: string): Promise<{
   aiResponseTimeoutSeconds: number | null;
@@ -804,8 +677,10 @@ async function readBoundSettings(userId: string): Promise<{
  * accept `generateCompletion()` calls.
  *
  * Steps:
- *   1. Read `User.aiProviderChain` (or `PROVIDER_CHAIN_DEFAULT` when
- *      null). Already sorted + deduplicated by `parseProviderChain`.
+ *   1. Read the default chain (`defaultChainTypes`): `User.aiProviderChain`
+ *      (or `PROVIDER_CHAIN_DEFAULT`), or a named chain marked default. The
+ *      main chain's `local` entry counts only while Local is the picked
+ *      provider (`localServesMainChain`, #1417).
  *   2. For each enabled entry, attempt to materialise the provider
  *      from the user's saved credentials. Drop entries that have no
  *      usable credential (e.g. chain says `anthropic` but
@@ -814,9 +689,13 @@ async function readBoundSettings(userId: string): Promise<{
  *   4. Still empty: the picked gateway, unless the chain switched it off
  *      (`servesPickedGateway`), else nothing. Every caller treats an
  *      empty result as "no provider"; none falls back on its own.
+ *
+ * #1404 — `capability` (null: the default chain itself) attached to a named
+ * chain resolves exactly its entries, `pinned`, without steps 3 and 4.
  */
 export async function resolveProviderChain(
   userId: string,
+  capability: AiCapabilityKey | null,
 ): Promise<ProviderChainResolved[]> {
   const authority = providerWorkAuthorityForRecord(userId);
   if (providerCredentialPolicy(authority) === "deny") return [];
@@ -826,7 +705,8 @@ export async function resolveProviderChain(
     select: {
       aiProvider: true,
       aiModel: true,
-      aiBaseUrl: true,
+      aiLocalBaseUrl: true,
+      aiLocalModel: true,
       aiAnthropicKeyEncrypted: true,
       aiLocalKeyEncrypted: true,
       aiOpenaiKeyEncrypted: true,
@@ -835,6 +715,7 @@ export async function resolveProviderChain(
       aiCompatModel: true,
       role: true,
       aiProviderChain: true,
+      aiNamedChains: true,
       useCentralCodex: true,
       managedProfileAt: true,
       aiResponseTimeoutSeconds: true,
@@ -850,30 +731,64 @@ export async function resolveProviderChain(
     authority,
     userRow?.managedProfileAt ?? null,
   );
+  const named = parseNamedChains(userRow?.aiNamedChains ?? null);
+  const selection = chainSelectionFor(named, capability);
+  const pinned = selection.kind === "pinned";
+  // #1404 — every call an entry makes writes which chain and provider served
+  // it (`chain-call-log.ts`), whichever way the caller reaches the entry.
+  const label = chainLabelFor(selection, capability);
+  const logged = (providerType: ProviderChainType, provider: AIProvider) =>
+    logChainCalls(bind(provider), providerType, label);
   if (policy === "operator-default") {
+    // #1403 — the guardian's choice for the profile decides the credential
+    // source before anything else is read.
+    const serving = await managedAiServing(userId);
+    if (serving.kind === "none") return [];
+    if (serving.kind === "guardian") {
+      return resolveGuardianChain(serving, capability, (type, id, row) =>
+        type === "admin-codex"
+          ? resolveAdminCodexProvider()
+          : resolveProviderForType(type, {
+              userId: id,
+              userRow: row,
+              policy: "personal",
+            }),
+      );
+    }
+  }
+  if (!pinned && policy === "operator-default") {
     const provider = await resolveAdminProvider();
     return provider.type === "none"
       ? []
-      : [{ providerType: "admin-openai", instance: bind(provider) }];
+      : [
+          {
+            providerType: "admin-openai",
+            instance: logged("admin-openai", provider),
+          },
+        ];
   }
-
-  const rawChain = userRow?.aiProviderChain ?? null;
-  const chain = parseProviderChain(rawChain).filter((e) => e.enabled);
 
   const resolved: ProviderChainResolved[] = [];
-  for (const entry of chain) {
-    const instance = await resolveProviderForType(entry.providerType, {
-      userId,
-      userRow,
-      policy,
-    });
+  for (const providerType of pinned
+    ? selection.entries
+    : defaultChainTypes(named, userRow ?? null)) {
+    // Only a pinned chain may list the central Codex, behind the same opt-in.
+    const instance =
+      pinned && providerType === "admin-codex"
+        ? userRow?.useCentralCodex && policy !== "operator-default"
+          ? await resolveAdminCodexProvider()
+          : null
+        : await resolveProviderForType(providerType, {
+            userId,
+            userRow,
+            policy,
+          });
     if (instance) {
-      resolved.push({
-        providerType: entry.providerType,
-        instance: bind(instance),
-      });
+      const entry = { providerType, instance: logged(providerType, instance) };
+      resolved.push(pinned ? { ...entry, pinned: true } : entry);
     }
   }
+  if (pinned) return resolved;
 
   // Operator-shared central Codex — appended LAST, and ONLY when the user opted
   // in AND the operator has connected it. It is never part of the persisted
@@ -886,7 +801,7 @@ export async function resolveProviderChain(
     if (centralCodex) {
       resolved.push({
         providerType: "admin-codex",
-        instance: bind(centralCodex),
+        instance: logged("admin-codex", centralCodex),
       });
     }
   }
@@ -896,7 +811,7 @@ export async function resolveProviderChain(
     if (gateway) {
       resolved.push({
         providerType: "openai-compatible",
-        instance: bind(gateway),
+        instance: logged("openai-compatible", gateway),
       });
     }
   }
@@ -912,28 +827,9 @@ export async function resolveProviderChain(
  */
 export async function hasAnyConfiguredProvider(
   userId: string,
+  capability: AiCapabilityKey = "briefing",
 ): Promise<boolean> {
-  return probeProviderPresence(userId, "text");
-}
-
-/**
- * Presence-only check that the operator's central Codex is connected, over an
- * already-loaded `AppSettings` subset. No decrypt, no network.
- */
-function appSettingsCentralCodexConnected(
-  settings: {
-    adminCodexConnectionStatus: string | null;
-    adminCodexAccessTokenEncrypted: string | null;
-    adminCodexRefreshTokenEncrypted: string | null;
-    adminCodexAccountIdEncrypted: string | null;
-  } | null,
-): boolean {
-  return (
-    settings?.adminCodexConnectionStatus === "connected" &&
-    !!settings.adminCodexAccessTokenEncrypted &&
-    !!settings.adminCodexRefreshTokenEncrypted &&
-    !!settings.adminCodexAccountIdEncrypted
-  );
+  return probeProviderPresence(userId, "text", capability);
 }
 
 /**
@@ -953,37 +849,6 @@ function appSettingsCentralCodexConnected(
  */
 export type ProviderManagedBy = "user" | "local" | "server";
 
-/** Where the credential behind one chain entry comes from. */
-function providerOrigin(providerType: string): ProviderManagedBy {
-  if (providerType === "local") return "local";
-  if (providerType === "admin-openai" || providerType === "admin-codex") {
-    return "server";
-  }
-  return "user";
-}
-
-/**
- * What a chain that resolves empty falls back to: the OpenAI-compatible
- * gateway picked under Settings, AI, unless the chain switched it off. The
- * default chain has no entry for the gateway, so a chain never saved, reset
- * to the default, or reordered without it says nothing about the gateway.
- * Nor does a disabled gateway entry that carries a reasoning effort: that is
- * the holder the gateway form wrote for the setting
- * (`chainWithReasoningEffort`), not a switch somebody turned off; the chain
- * editor drops the effort of a gateway it switches off. Resolution and the
- * presence probe both read this, so they cannot disagree about it.
- */
-function servesPickedGateway(row: {
-  aiProvider: string | null;
-  aiProviderChain: unknown;
-}): boolean {
-  if (row.aiProvider?.toUpperCase() !== "OPENAI_COMPATIBLE") return false;
-  const gateway = parseProviderChain(row.aiProviderChain ?? null).find(
-    (entry) => entry.providerType === "openai-compatible",
-  );
-  return !gateway || gateway.enabled || gateway.reasoningEffort !== undefined;
-}
-
 /**
  * Effective AI availability for a user: whether any provider can serve
  * them, and which origin manages it. The presence probe, projected; feeds the
@@ -994,55 +859,14 @@ export async function resolveProviderAvailability(
   userId: string,
 ): Promise<{ aiAvailable: boolean; managedBy: ProviderManagedBy | null }> {
   const presence = await probeProviderChain(userId);
-  return presence.entries.length > 0
+  return everyEntry(presence).length > 0
     ? { aiAvailable: true, managedBy: presence.managedBy }
     : { aiAvailable: false, managedBy: null };
 }
 
 // ── The one presence definition ────────────────────────────────────────────
-
-/** The credential-presence columns the probe reads off the record's row. */
-const PRESENCE_USER_SELECT = {
-  aiProvider: true,
-  aiProviderChain: true,
-  aiAnthropicKeyEncrypted: true,
-  aiLocalKeyEncrypted: true,
-  aiOpenaiKeyEncrypted: true,
-  aiBaseUrl: true,
-  aiCompatBaseUrl: true,
-  aiCompatModel: true,
-  aiModel: true,
-  codexConnectionStatus: true,
-  codexAccessTokenEncrypted: true,
-  codexRefreshTokenEncrypted: true,
-  useCentralCodex: true,
-  managedProfileAt: true,
-  labsLocalOcrEnabled: true,
-  aiResponseTimeoutSeconds: true,
-} as const;
-
-const NO_PRESENCE: ProviderPresence = Object.freeze({
-  entries: [],
-  localOcrEnabled: false,
-  managedBy: null,
-  availableTypes: [],
-});
-
-/**
- * Whether one chain entry's model can read an image. Mirrors the model each
- * entry runs on (`src/lib/labs/ocr-capability.ts`): each Codex path asks its
- * own sign-in, the operator's slot uses the operator's model, every other
- * entry the person's own.
- */
-function entryVision(
-  providerType: string,
-  recordId: string,
-  userModel: string | null,
-  adminModel: string | null,
-): boolean {
-  const model = providerType === "admin-openai" ? adminModel : userModel;
-  return chainEntryReadsImages(providerType, recordId, model);
-}
+// The row it reads, the entry vision and the credential check live in
+// `./managed-ai-chain.ts`.
 
 /**
  * The provider chain that would serve a record, presence only: which entries
@@ -1087,13 +911,29 @@ export function probeProviderChain(
       const adminModel = settings?.adminAiModel ?? null;
       const vision = (providerType: string): ProviderEntryPresence => ({
         providerType,
-        vision: entryVision(providerType, recordId, row.aiModel, adminModel),
+        vision: entryVision(providerType, recordId, {
+          user: row.aiModel,
+          local: row.aiLocalModel,
+          admin: adminModel,
+          adminBaseUrl: settings?.adminAiBaseUrl ?? null,
+        }),
       });
 
       if (policy === "deny") return NO_PRESENCE;
+      const named = parseNamedChains(row.aiNamedChains ?? null);
       if (policy === "operator-default") {
+        const serving = await managedAiServing(recordId);
+        if (serving.kind === "none") return NO_PRESENCE;
+        if (serving.kind === "guardian") {
+          return guardianChainPresence(serving, settings, row);
+        }
         return {
           entries: adminKey ? [vision("admin-openai")] : [],
+          pinned: pinnedChains(
+            named,
+            (type) => type === "admin-openai" && adminKey,
+            vision,
+          ),
           operatorKeyBaseUrl: settings?.adminAiBaseUrl ?? null,
           // A guardian's in-browser OCR is not the record's opt-in to use.
           localOcrEnabled: false,
@@ -1103,41 +943,12 @@ export function probeProviderChain(
         };
       }
 
-      const codexConnected =
-        row.codexConnectionStatus === "connected" &&
-        !!row.codexAccessTokenEncrypted &&
-        !!row.codexRefreshTokenEncrypted;
-      const credentialPresent = (providerType: ProviderChainType): boolean => {
-        switch (providerType) {
-          case "codex":
-            return codexConnected;
-          case "openai":
-            return !!row.aiOpenaiKeyEncrypted;
-          case "anthropic":
-            return !!row.aiAnthropicKeyEncrypted;
-          case "local":
-            return !!row.aiBaseUrl;
-          case "openai-compatible":
-            return !!(
-              row.aiCompatBaseUrl &&
-              (row.aiCompatModel || row.aiModel)
-            );
-          case "admin-openai":
-            return adminKey;
-          default:
-            // `admin-codex` is never resolved from a stored chain entry.
-            return false;
-        }
-      };
+      const credentialPresent = credentialPresenceOf(row, adminKey);
       const centralCodex =
         row.useCentralCodex && appSettingsCentralCodexConnected(settings);
-      const entries: ProviderEntryPresence[] = [];
-      for (const entry of parseProviderChain(row.aiProviderChain ?? null)) {
-        if (!entry.enabled) continue;
-        if (credentialPresent(entry.providerType)) {
-          entries.push(vision(entry.providerType));
-        }
-      }
+      const entries: ProviderEntryPresence[] = defaultChainTypes(named, row)
+        .filter(credentialPresent)
+        .map(vision);
       if (centralCodex) {
         entries.push(vision("admin-codex"));
       }
@@ -1152,11 +963,18 @@ export function probeProviderChain(
         entries.push(vision("openai-compatible"));
       }
 
+      const pinned = pinnedChains(
+        named,
+        (type) =>
+          type === "admin-codex" ? centralCodex : credentialPresent(type),
+        vision,
+      );
+      const head = everyEntry({ entries, pinned })[0];
       return {
         entries,
+        pinned,
         localOcrEnabled: row.labsLocalOcrEnabled,
-        managedBy:
-          entries.length > 0 ? providerOrigin(entries[0].providerType) : null,
+        managedBy: head ? providerOrigin(head.providerType) : null,
         availableTypes,
         responseTimeoutSeconds: row.aiResponseTimeoutSeconds,
         operatorKeyBaseUrl: settings?.adminAiBaseUrl ?? null,
@@ -1174,12 +992,16 @@ export function probeProviderChain(
 export async function probeProviderPresence(
   recordId: string,
   modality: AiModality = "text",
+  capability: AiCapabilityKey | null = null,
 ): Promise<boolean> {
   const presence = await probeProviderChain(recordId);
-  if (modality === "text") return presence.entries.length > 0;
+  const entries =
+    (capability ? presence.pinned?.[capability] : undefined) ??
+    presence.entries;
+  if (modality === "text") return entries.length > 0;
   return (
-    presence.entries.some((entry) => entry.vision) ||
-    (presence.localOcrEnabled && presence.entries.length > 0)
+    entries.some((entry) => entry.vision) ||
+    (presence.localOcrEnabled && entries.length > 0)
   );
 }
 
@@ -1195,7 +1017,8 @@ async function resolveProviderForType(
       aiAnthropicKeyEncrypted: string | null;
       aiLocalKeyEncrypted: string | null;
       aiOpenaiKeyEncrypted: string | null;
-      aiBaseUrl: string | null;
+      aiLocalBaseUrl: string | null;
+      aiLocalModel: string | null;
       aiModel: string | null;
       aiCompatBaseUrl: string | null;
       aiCompatKeyEncrypted: string | null;
@@ -1221,7 +1044,7 @@ async function resolveProviderForType(
       if (apiKey === null) return null;
       return new OpenAIClient({
         apiKey,
-        model: ctx.userRow?.aiModel ?? "gpt-4o",
+        model: ctx.userRow?.aiModel ?? DEFAULT_OPENAI_MODEL,
         baseUrl: "https://api.openai.com/v1",
       });
     }
@@ -1231,25 +1054,25 @@ async function resolveProviderForType(
       if (apiKey === null) return null;
       return new AnthropicClient({
         apiKey,
-        model: ctx.userRow?.aiModel ?? "claude-sonnet-4-6",
+        model: ctx.userRow?.aiModel ?? DEFAULT_ANTHROPIC_MODEL,
       });
     }
     case "local": {
-      if (!ctx.userRow?.aiBaseUrl) return null;
+      if (!ctx.userRow?.aiLocalBaseUrl) return null;
       const apiKey = ctx.userRow.aiLocalKeyEncrypted
         ? openStoredKey(ctx.userRow.aiLocalKeyEncrypted)
         : null;
       if (ctx.userRow.aiLocalKeyEncrypted && apiKey === null) return null;
       return new LocalOpenAICompatibleClient({
         apiKey,
-        model: ctx.userRow.aiModel ?? "local-model",
-        baseUrl: ctx.userRow.aiBaseUrl,
+        model: ctx.userRow.aiLocalModel ?? DEFAULT_LOCAL_MODEL,
+        baseUrl: ctx.userRow.aiLocalBaseUrl,
         operatorTrusted: isOperatorOwned(ctx.userRow),
       });
     }
     case "openai-compatible": {
       // v1.33.1 (#470) — the user's gateway. Note what is NOT read here:
-      // `aiOpenaiKeyEncrypted` and `aiBaseUrl`. The gateway gets the
+      // `aiOpenaiKeyEncrypted` and `aiLocalBaseUrl`. The gateway gets the
       // credential the user issued for it, or none at all.
       if (!ctx.userRow) return null;
       return buildCompatProvider(ctx.userRow);
@@ -1290,12 +1113,31 @@ export type AITestOverride = {
   compatModel?: string | null;
 };
 
+/**
+ * #1417 — why a connection test could not even be attempted, as a stable code
+ * the settings page translates (`apiErrors.ai_test.<code>`). Before the code a
+ * missing Local base URL arrived as the generic "some entries were not
+ * accepted" sentence, which named nothing.
+ */
+export type AITestConfigErrorCode =
+  | "anthropic_key_missing"
+  | "local_base_url_missing"
+  | "private_host"
+  | "compat_base_url_missing"
+  | "compat_model_missing"
+  | "codex_not_connected"
+  | "openai_key_missing"
+  | "unknown_provider";
+
 export class AITestConfigError extends Error {
   readonly status: number;
-  constructor(status: number, message: string) {
+  /** `ai_test.<code>`, the envelope's `meta.errorCode`. */
+  readonly errorCode: `ai_test.${AITestConfigErrorCode}`;
+  constructor(status: number, message: string, code: AITestConfigErrorCode) {
     super(message);
     this.name = "AITestConfigError";
     this.status = status;
+    this.errorCode = `ai_test.${code}`;
   }
 }
 
@@ -1330,7 +1172,8 @@ async function resolveProviderForTestUnbound(
     select: {
       aiProvider: true,
       aiModel: true,
-      aiBaseUrl: true,
+      aiLocalBaseUrl: true,
+      aiLocalModel: true,
       aiAnthropicKeyEncrypted: true,
       aiLocalKeyEncrypted: true,
       aiOpenaiKeyEncrypted: true,
@@ -1348,10 +1191,10 @@ async function resolveProviderForTestUnbound(
     .toString()
     .trim()
     .toUpperCase();
+  // The shared model of the OpenAI and Anthropic arms (and the gateway's
+  // fallback). Local reads its own model and base URL in its arm below, so no
+  // other arm can see Local's address.
   const model = (override.model ?? stored?.aiModel ?? "").toString().trim();
-  const baseUrl = (override.baseUrl ?? stored?.aiBaseUrl ?? "")
-    .toString()
-    .trim();
 
   // Empty selection ("test my saved config" — the ai-section calls
   // /api/ai/test with an empty body): resolve via the SAME path generation
@@ -1361,7 +1204,7 @@ async function resolveProviderForTestUnbound(
   // no signal about whether overnight generation would work.
   // Nothing resolving is the route's `ai.provider.none`, not a refused entry.
   if (!provider) {
-    const chain = await resolveProviderChain(userId);
+    const chain = await resolveProviderChain(userId, null);
     return chain.length > 0 ? chain[0].instance : new NoProvider();
   }
 
@@ -1373,19 +1216,32 @@ async function resolveProviderForTestUnbound(
           ? (openStoredKey(stored.aiAnthropicKeyEncrypted) ?? "")
           : "");
       if (!apiKey) {
-        throw new AITestConfigError(422, "Anthropic API key not configured");
+        throw new AITestConfigError(
+          422,
+          "Anthropic API key not configured",
+          "anthropic_key_missing",
+        );
       }
-      // Anthropic has no UI base-URL input. Ignore the merged value to
-      // avoid leaking the key to a stale LOCAL URL still parked in the
-      // shared column.
+      // Anthropic has no UI base-URL input, and Local's address is never
+      // read here, so the key cannot leave for it.
       return new AnthropicClient({
         apiKey,
-        model: model || "claude-sonnet-4-6",
+        model: model || DEFAULT_ANTHROPIC_MODEL,
       });
     }
     case "LOCAL": {
+      const baseUrl = (override.baseUrl ?? stored?.aiLocalBaseUrl ?? "")
+        .toString()
+        .trim();
+      const localModel = (override.model ?? stored?.aiLocalModel ?? "")
+        .toString()
+        .trim();
       if (!baseUrl) {
-        throw new AITestConfigError(422, "Local provider requires a base URL");
+        throw new AITestConfigError(
+          422,
+          "Local provider requires a base URL",
+          "local_base_url_missing",
+        );
       }
       // A private host only when the operator granted its origin
       // (`AI_PRIVATE_ORIGINS` or the legacy host list; v1.39.3).
@@ -1394,6 +1250,7 @@ async function resolveProviderForTestUnbound(
         throw new AITestConfigError(
           422,
           "Base URL points to an internal/private host",
+          "private_host",
         );
       }
       const apiKey =
@@ -1403,15 +1260,14 @@ async function resolveProviderForTestUnbound(
           : null);
       return new LocalOpenAICompatibleClient({
         apiKey,
-        model: model || "local-model",
+        model: localModel || "local-model",
         baseUrl,
         ...owner,
       });
     }
     case "OPENAI_COMPATIBLE": {
-      // v1.33.1 (#470) — the gateway. Reads `aiCompatBaseUrl`, never the
-      // merged `baseUrl` above (which can carry a stale LOCAL URL) and never
-      // the OpenAI key. Same host policy as LOCAL: public always, private
+      // v1.33.1 (#470) — the gateway. Reads `aiCompatBaseUrl`, never Local's
+      // address and never the OpenAI key. Same host policy as LOCAL: public always, private
       // only when the operator allowlisted it.
       const compatBaseUrl = (
         override.compatBaseUrl ??
@@ -1424,6 +1280,7 @@ async function resolveProviderForTestUnbound(
         throw new AITestConfigError(
           422,
           "OpenAI-compatible provider requires a base URL",
+          "compat_base_url_missing",
         );
       }
       if (
@@ -1433,6 +1290,7 @@ async function resolveProviderForTestUnbound(
         throw new AITestConfigError(
           422,
           "Base URL points to an internal/private host",
+          "private_host",
         );
       }
       const compatModel =
@@ -1443,6 +1301,7 @@ async function resolveProviderForTestUnbound(
         throw new AITestConfigError(
           422,
           "OpenAI-compatible provider requires a model name",
+          "compat_model_missing",
         );
       }
       const apiKey =
@@ -1461,15 +1320,18 @@ async function resolveProviderForTestUnbound(
     case "CHATGPT_OAUTH": {
       const codex = await resolveCodexProvider(userId);
       if (codex) return codex;
-      throw new AITestConfigError(422, "ChatGPT OAuth is not connected");
+      throw new AITestConfigError(
+        422,
+        "ChatGPT OAuth is not connected",
+        "codex_not_connected",
+      );
     }
     case "OPENAI": {
       // Test path mirrors the persistent resolution: user key first,
       // admin fallback if absent. We accept an `openaiKey` override
       // from the test endpoint so a user can verify a not-yet-saved
       // key dropdown change without persisting anything. Always use
-      // the canonical OpenAI base URL — the merged `baseUrl` may carry
-      // a stale LOCAL URL through `stored.aiBaseUrl`.
+      // the canonical OpenAI base URL, never Local's address.
       const userKey =
         override.openaiKey?.trim() ||
         (stored?.aiOpenaiKeyEncrypted
@@ -1478,7 +1340,7 @@ async function resolveProviderForTestUnbound(
       if (userKey) {
         return new OpenAIClient({
           apiKey: userKey,
-          model: model || "gpt-4o",
+          model: model || DEFAULT_OPENAI_MODEL,
           baseUrl: "https://api.openai.com/v1",
         });
       }
@@ -1487,11 +1349,16 @@ async function resolveProviderForTestUnbound(
         throw new AITestConfigError(
           422,
           "OpenAI key not configured (neither user nor admin)",
+          "openai_key_missing",
         );
       }
       return admin;
     }
     default:
-      throw new AITestConfigError(422, `Unknown provider: ${provider}`);
+      throw new AITestConfigError(
+        422,
+        `Unknown provider: ${provider}`,
+        "unknown_provider",
+      );
   }
 }

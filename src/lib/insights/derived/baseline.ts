@@ -2,8 +2,8 @@
  * v1.10.0 — the FLAGSHIP shared baseline engine (catalogue metric #1:
  * personal typical-range / vitals baseline).
  *
- * `computeVitalsBaseline(userId, profile, opts)` is the one real metric
- * Wave 1 ships end-to-end. It returns the band of values that is "normal
+ * `computeVitalsBaseline(userId, profile, opts)` is the one metric
+ * implemented end-to-end. It returns the band of values that is "normal
  * for you" for a single vital, computed as a rolling personal baseline:
  *
  *   - **center** = median of the per-day means over the window. The DAY
@@ -28,13 +28,17 @@
  * statistics helpers below are exported so the unit test can assert the
  * composed-bucket baseline matches the raw-DAY baseline within tolerance.
  */
+import { pregnancyContextActive } from "@/lib/cycle/pregnancy-context";
 import {
   resolveTrendVerdict,
   type TrendVerdict,
 } from "@/lib/targets/trend-verdict";
 import type { MeasurementType, PrismaClient } from "@/generated/prisma/client";
 import { readDayAggregates } from "@/lib/measurements/day-aggregates";
-import { getAgeFromDateOfBirth } from "@/lib/analytics/pulse-targets";
+import { isSourceRankedType } from "@/lib/analytics/source-rank-sql";
+import { loadUserSourcePriority } from "@/lib/rollups/measurement-read";
+import { ageInYears } from "@/lib/tz/date-only";
+import { DEFAULT_TIMEZONE } from "@/lib/tz/format";
 import { toProfileSex } from "@/lib/profile/sex";
 import {
   clampDerivedLowerBound,
@@ -60,6 +64,7 @@ import {
   type DerivedProvenanceSource,
 } from "./types";
 import { dateOnlyKey } from "@/lib/tz/date-only";
+import { median, medianAbsoluteDeviation } from "@/lib/stats/central";
 
 /** k for the median ± k·MAD band — ≈3σ-equivalent for normal data. */
 const DEFAULT_MAD_K = 3;
@@ -67,6 +72,17 @@ const DEFAULT_MAD_K = 3;
 const MAD_SIGMA_SCALE = 1.4826;
 /** Default trailing window (days). Apple establishes the band after ≥7. */
 const DEFAULT_WINDOW_DAYS = 30;
+/** Fewest reading days a band is built from. */
+export const BASELINE_MIN_HISTORY_DAYS = 7;
+/**
+ * How far back the default band reaches for a metric that is logged, but not
+ * every day. Blood pressure from a cuff, weight from a scale used on
+ * weekends: a few readings a month is the normal rhythm, and a trailing
+ * 30-day window then never holds seven reading days, however many years of
+ * readings exist. Such a metric is banded from its newest
+ * `DEFAULT_WINDOW_DAYS` reading days within this lookback instead.
+ */
+export const BASELINE_SPARSE_LOOKBACK_DAYS = 365;
 
 /** The successful `value` payload for a vitals baseline. */
 export interface VitalsBaselineValue {
@@ -128,13 +144,22 @@ export interface BaselineProfile {
    */
   dateOfBirth?: Date | null;
   thresholdsJson?: unknown;
+  /** The record's zone, the day `dateOfBirth` turns a year in. */
+  timezone?: string;
+  /**
+   * In a pregnancy or its postpartum weeks today (`pregnancyContextActive`):
+   * the weight verdict then judges no direction against a target. Read by
+   * `loadBaselineProfile`; a caller that builds a profile by hand without it
+   * judges as if there were none.
+   */
+  pregnancy?: boolean;
 }
 
 /**
  * Build the `BaselineProfile` the baseline engine + readiness blend need from
  * the `User` row. This is the one loader the persisting score engines and the
  * live `/api/insights/derived` route share — previously each inlined a
- * byte-identical `findUnique` + gender-narrow + `getAgeFromDateOfBirth`. The
+ * byte-identical `findUnique` + gender-narrow + `ageInYears`. The
  * `prisma` arg is the caller's client (the nightly worker passes its shared
  * connection; the route passes the request client) so both reads hit one
  * pool. `now` is unused here but accepted so a future age-as-of-date refinement
@@ -151,22 +176,32 @@ export async function loadBaselineProfile(
       gender: true,
       heightCm: true,
       thresholdsJson: true,
+      timezone: true,
     },
   });
   const sex = toProfileSex(user?.gender);
+  const timezone = user?.timezone ?? DEFAULT_TIMEZONE;
   return {
-    ageYears: getAgeFromDateOfBirth(user?.dateOfBirth ?? null),
+    pregnancy: await pregnancyContextActive(prisma, userId, timezone),
+    ageYears: ageInYears(user?.dateOfBirth, user?.timezone ?? DEFAULT_TIMEZONE),
     sex,
     heightCm: user?.heightCm ?? null,
     dateOfBirth: user?.dateOfBirth ?? null,
     thresholdsJson: user?.thresholdsJson ?? null,
+    timezone: user?.timezone ?? DEFAULT_TIMEZONE,
   };
 }
 
 export interface VitalsBaselineOpts {
   /** Which vital to baseline. */
   type: MeasurementType;
-  /** Trailing window in days. Defaults to 30. */
+  /**
+   * Trailing window in days. Defaults to 30. Left unset, a metric with a
+   * reading in the last 30 days but fewer than seven reading days there is
+   * banded from its newest 30 reading days within the past year (see
+   * `BASELINE_SPARSE_LOOKBACK_DAYS`). A caller that sets it gets exactly
+   * that window.
+   */
   windowDays?: number;
   /** k for the MAD band. Defaults to 3. */
   k?: number;
@@ -178,32 +213,18 @@ export interface VitalsBaselineOpts {
    * probes itself.
    */
   coverage?: RollupCoverageMap;
+  /**
+   * Read nothing after `now`. A score page asking for a past day's parts
+   * sets it, so a later reading cannot move that day's baseline. Off for the
+   * live read, which has nothing after `now` to exclude.
+   */
+  untilNow?: boolean;
 }
 
 /** A per-day mean point used to build the baseline. */
 export interface DayMeanPoint {
   day: string;
   mean: number;
-}
-
-// ── pure statistics (exported for the parity test) ───────────────────
-
-/** Median of a numeric array (does not mutate the input). */
-export function median(values: number[]): number {
-  if (values.length === 0) return NaN;
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 0
-    ? (sorted[mid - 1] + sorted[mid]) / 2
-    : sorted[mid];
-}
-
-/** Median absolute deviation about the median (raw, unscaled). */
-export function medianAbsoluteDeviation(values: number[]): number {
-  if (values.length === 0) return NaN;
-  const center = median(values);
-  const deviations = values.map((v) => Math.abs(v - center));
-  return median(deviations);
 }
 
 /**
@@ -227,9 +248,9 @@ export function buildBaselineBand(
   type: MeasurementType | null,
   k: number = DEFAULT_MAD_K,
 ): Omit<VitalsBaselineValue, "type" | "series"> | null {
-  if (dayMeans.length === 0) return null;
   const center = median(dayMeans);
   const mad = medianAbsoluteDeviation(dayMeans);
+  if (center === null || mad === null) return null;
   // Scale MAD to a σ-equivalent so the band reads like a robust ±kσ.
   const spread = k * mad * MAD_SIGMA_SCALE;
   // The edges never sit closer than the measurement's own day-to-day wobble:
@@ -266,6 +287,7 @@ export async function readDayMeanSeries(
   now: Date,
   coverage: RollupCoverageMap,
   timeZone?: string,
+  until?: Date,
 ): Promise<{ points: DayMeanPoint[]; source: DerivedProvenanceSource }> {
   const hasBuckets = timeZone === undefined && coverage.get(type) === true;
 
@@ -312,14 +334,20 @@ export async function readDayMeanSeries(
   // mean with it and the median would carry it into the band. A day whose
   // every reading is implausible produces no point at all. Days are UTC
   // days, matching the DAY rollup path above, unless the caller asked for
-  // the user's own days.
+  // the user's own days. Each day keeps to its ladder-winning source, the
+  // pick the DAY rollup path makes, so the band and today's value
+  // (`readLatestDayMean`) describe the same device.
   const since = new Date(now.getTime() - windowDays * 24 * 60 * 60 * 1000);
   const days = await readDayAggregates({
     userId,
     type,
     since,
+    until,
     timeZone: timeZone ?? "UTC",
     valueRange: plausibleMetricRange(type),
+    sourcePriority: isSourceRankedType(type)
+      ? await loadUserSourcePriority(userId)
+      : undefined,
   });
   // A pulse day is the mean of its local hours' means (`dayMean`, see
   // `day-mean.ts`); every other type's day is the mean of its readings.
@@ -334,7 +362,7 @@ export async function readDayMeanSeries(
 }
 
 /**
- * FLAGSHIP — the one real Wave 1 metric. Pure `(userId, profile, opts) =>
+ * FLAGSHIP — the one implemented derived metric. Pure `(userId, profile, opts) =>
  * Promise<Derived<VitalsBaselineValue>>`: rolling personal baseline
  * (median ± k·MAD) for a single vital, reading the rollup tier with a
  * per-type live fallback on a coverage miss. Below the min-history floor
@@ -346,20 +374,47 @@ export async function computeVitalsBaseline(
   profile: BaselineProfile,
   opts: VitalsBaselineOpts,
 ): Promise<Derived<VitalsBaselineValue>> {
-  const windowDays = opts.windowDays ?? DEFAULT_WINDOW_DAYS;
+  let windowDays = opts.windowDays ?? DEFAULT_WINDOW_DAYS;
   const k = opts.k ?? DEFAULT_MAD_K;
   const now = opts.now ?? new Date();
   const type = opts.type;
-  const minHistoryDays = 7;
+  const minHistoryDays = BASELINE_MIN_HISTORY_DAYS;
 
   const coverage = opts.coverage ?? (await probeRollupCoverage(userId));
-  const { points, source } = await readDayMeanSeries(
+  let { points, source } = await readDayMeanSeries(
     userId,
     type,
     windowDays,
     now,
     coverage,
+    undefined,
+    opts.untilNow ? now : undefined,
   );
+
+  // A metric logged recently, but on too few days for the trailing window,
+  // reaches back for its newest reading days rather than staying "still
+  // learning" for good. A metric with nothing in the window is not current
+  // and stays without a band.
+  if (
+    opts.windowDays === undefined &&
+    points.length > 0 &&
+    points.length < minHistoryDays
+  ) {
+    const wider = await readDayMeanSeries(
+      userId,
+      type,
+      BASELINE_SPARSE_LOOKBACK_DAYS,
+      now,
+      coverage,
+      undefined,
+      opts.untilNow ? now : undefined,
+    );
+    if (wider.points.length > points.length) {
+      points = wider.points.slice(-DEFAULT_WINDOW_DAYS);
+      source = wider.source;
+      windowDays = BASELINE_SPARSE_LOOKBACK_DAYS;
+    }
+  }
 
   const historyDays = points.length;
   const computedAt = nowProvenanceTimestamp(now);
@@ -440,10 +495,12 @@ export async function computeVitalsBaseline(
   const direction =
     profile.dateOfBirth !== undefined
       ? resolveTrendVerdict(type, {
+          pregnancy: profile.pregnancy === true,
           profile: {
             dateOfBirth: profile.dateOfBirth,
             gender: profile.sex,
             heightCm: profile.heightCm ?? null,
+            timezone: profile.timezone,
           },
           thresholdsJson: profile.thresholdsJson ?? null,
           referenceValue: band.center,

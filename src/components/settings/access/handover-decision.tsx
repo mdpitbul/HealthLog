@@ -89,9 +89,8 @@ export function HandoverDecisionForm({
               >
                 <div className="min-w-0 flex-1">
                   <Label
-                    noColon
                     htmlFor={guardian.decidable ? id : undefined}
-                    className="block truncate pl-0 text-sm font-medium"
+                    className="block truncate text-sm font-medium"
                   >
                     {guardian.displayName}
                   </Label>
@@ -154,7 +153,6 @@ export function HandoverDecisionForm({
         <Button
           type="submit"
           size="sm"
-          className="min-h-11 sm:min-h-9"
           data-slot="handover-decision-submit"
           disabled={decide.isPending}
         >

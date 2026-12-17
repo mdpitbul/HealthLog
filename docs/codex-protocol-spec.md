@@ -51,7 +51,7 @@ Serde rules from `codex-rs/codex-api/src/common.rs:169-190`:
 | Field              | Skip-rule                                                         |
 | ------------------ | ----------------------------------------------------------------- |
 | `instructions`     | skipped when empty string                                         |
-| `reasoning`        | always emitted (Option, but no skip attribute → `null` when None) |
+| `reasoning`        | always emitted (Option, but no skip attribute > `null` when None) |
 | `service_tier`     | skipped when `None`                                               |
 | `prompt_cache_key` | skipped when `None`                                               |
 | `text`             | skipped when `None`                                               |
@@ -126,7 +126,7 @@ For a plain text turn with no tools and no reasoning, the smallest body the Code
 
 ### 1d. `client_metadata`
 
-Free-form `Record<string,string>`. The CLI uses it to forward an installation id and (over WebSocket) trace-context headers — none of these are mandatory for the HTTP path. Safe to omit (`None` → field skipped).
+Free-form `Record<string,string>`. The CLI uses it to forward an installation id and (over WebSocket) trace-context headers — none of these are mandatory for the HTTP path. Safe to omit (`None` > field skipped).
 
 ---
 
@@ -640,21 +640,21 @@ The `codex-rs/tui/src/model_migration.rs` references to `gpt-5-codex` etc. are _
 
 ### 7b. Slug-drift defence — fallback chain (HealthLog v1.4.15+)
 
-The ChatGPT-Codex allow-list is rotated by OpenAI without prior notice (`gpt-5-codex` → `gpt-5.3-codex` happened over 48 h in May 2026 and bricked HealthLog twice while the v1.4.7..v1.4.13 saga unrolled). The cause: a single hard-coded slug in `CODEX_MODEL` flips invalid the moment the upstream rotates it. Operator brief, verbatim 2026-05-09: "Die Integration des Slug Drift Risiko darf halt immer überhaupt nicht sein."
+The ChatGPT-Codex allow-list is rotated by OpenAI without prior notice (`gpt-5-codex` to `gpt-5.3-codex` happened over 48 h in May 2026 and bricked HealthLog twice while the v1.4.7..v1.4.13 saga unrolled). The cause: a single hard-coded slug in `CODEX_MODEL` flips invalid the moment the upstream rotates it. Operator brief, verbatim 2026-05-09: "Die Integration des Slug Drift Risiko darf halt immer überhaupt nicht sein."
 
 To eliminate that risk class, HealthLog's `CodexClient` tries its sign-in's working slug first and otherwise walks an ordered chain built from the models the account is offered.
 
 **The account's model list.** Before it walks, the client reads the list the Codex CLI reads, on the same sign-in as the responses call:
 
 ```http
-GET /backend-api/codex/models?client_version=0.165.0 HTTP/1.1
+GET /backend-api/codex/models?client_version=0.170.0 HTTP/1.1
 Host: chatgpt.com
 Authorization: Bearer <oauth-access-token>
 ChatGPT-Account-ID: <chatgpt_account_id>
 originator: healthlog
 ```
 
-The answer is `ModelsResponse` from `codex-rs/protocol/src/openai_models.rs`: `{ "models": [ModelInfo, ...] }`, where the client reads `slug`, `visibility` (`list` / `hide` / `none`), `priority` (lower first), `input_modalities` (`text`, `image`, `audio`) and `model_specialty`. `codex-rs/codex-api/src/endpoint/models.rs` appends `client_version`; the backend leaves out models whose `minimal_client_version` is above it, so the version sent tracks a current Codex CLI release (`CODEX_MODELS_CLIENT_VERSION` in `src/lib/ai/codex-model-catalog.ts`). The read is bounded like the CLI's (5 s, `codex-rs/model-provider/src/models_endpoint.rs`) and to 4 MiB, cached per sign-in for an hour, and a failed read waits ten minutes before the next attempt. The list is a hint, never a gate: a read that fails, times out, does not parse or comes back empty leaves the static chain below, and one `ai.codex.models_unreadable` warning per sign-in reports the stretch.
+The answer is `ModelsResponse` from `codex-rs/protocol/src/openai_models.rs`: `{ "models": [ModelInfo, ...] }`, where the client reads `slug`, `visibility` (`list` / `hide` / `none`), `priority` (lower first), `input_modalities` (`text`, `image`, `audio`) and `model_specialty`. `codex-rs/codex-api/src/endpoint/models.rs` appends `client_version`; the backend leaves out models whose `minimal_client_version` is above it, so the version sent tracks a current Codex CLI release: `0.170.0` by default (`CODEX_DEFAULT_CLIENT_VERSION` in `src/lib/ai/codex-client-version.ts`; the gpt-6.2 line names 0.166.0 and 0.170.0), or the operator's `CODEX_CLIENT_VERSION` when it is a plain `x.y.z`. An invalid value is ignored, the default applies, and one `ai.codex.client_version_invalid` warning names its length. HealthLog never looks the version up at runtime. The read is bounded like the CLI's (5 s, `codex-rs/model-provider/src/models_endpoint.rs`) and to 4 MiB, cached per sign-in for an hour under the version it was read with (a changed version reads the list again on the next request), and a failed read waits ten minutes before the next attempt. The list is a hint, never a gate: a read that fails, times out, does not parse or comes back empty leaves the static chain below, and one `ai.codex.models_unreadable` warning per sign-in reports the stretch.
 
 **Order.** `CODEX_MODEL` first when set. `CODEX_MODEL_FALLBACK_CHAIN`, when set, replaces everything after it and the list is not read. Otherwise: the default chain below kept to what the account is offered; then every other offered model in the list's `priority` order, leaving out what the list hides (`visibility` other than `list`), the specialist lines (`model_specialty`) and the `-astra` frontier tier; then the rest of the default chain, so the walk never holds fewer models than before the list existed. `supported_in_api` is not a filter: it describes API-key access, and the CLI ignores it for a ChatGPT sign-in (`ModelPreset::filter_by_auth`). A slug this sign-in was refused in the last six hours goes to the very end, even while its list still offers it. With the list's `input_modalities` for the slug in hand, the Codex vision gate reads them; without, it falls back to the model family.
 
@@ -776,10 +776,10 @@ A TS client should:
 
 ## 9. Quick reference — the original errors we hit
 
-- **"Input must be a list"** → `input` was a string. Wrap as `[{ type: "message", role: "user", content: [{ type: "input_text", text: "..." }] }]`.
-- **"Stream must be set to true"** → must set `stream: true`. The chatgpt.com endpoint has no non-streaming mode.
+- **"Input must be a list"** > `input` was a string. Wrap as `[{ type: "message", role: "user", content: [{ type: "input_text", text: "..." }] }]`.
+- **"Stream must be set to true"** > must set `stream: true`. The chatgpt.com endpoint has no non-streaming mode.
 
-Both come back as HTTP 400 with `error.code == "invalid_prompt"` (no `cyber_policy` flag) → mapped to `ApiError::InvalidRequest` per `api_bridge.rs:75-77`.
+Both come back as HTTP 400 with `error.code == "invalid_prompt"` (no `cyber_policy` flag) > mapped to `ApiError::InvalidRequest` per `api_bridge.rs:75-77`.
 
 ---
 

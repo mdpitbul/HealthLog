@@ -7,6 +7,9 @@
  * everything after it run here, in the order they always ran. The outcome is
  * a refusal the route answers with `apiError`, or the edited medication.
  */
+import type { MedicineRegistryChoice } from "@/lib/medications/leaflet-registries";
+import { afterMedicationChange } from "@/lib/medications/after-dose-change";
+import { invalidateUserMedications } from "@/lib/cache/invalidate";
 import {
   medicationDetail,
   type ReadUser,
@@ -19,7 +22,6 @@ import {
 import { annotate } from "@/lib/logging/context";
 import { auditLog } from "@/lib/auth/audit";
 import { overwriteDetails } from "@/lib/sharing/audit-details";
-import { invalidateUserMedications } from "@/lib/cache/invalidate";
 import {
   isAssignableCategory,
   resolveMedicationCategories,
@@ -31,6 +33,7 @@ import {
 } from "@/lib/medications/courses";
 import { refreshDoseDay } from "@/lib/medications/dose-day-refresh";
 import { DEFAULT_TIMEZONE } from "@/lib/tz/format";
+import { isMedicationActiveAt } from "@/lib/medications/medication-active";
 import {
   applyRecordOnlyRule,
   findPrimaryScheduleGracePatch,
@@ -49,6 +52,7 @@ import {
   type MedicationEditWrite,
 } from "./write";
 import { MEDICATION_SCHEDULE_ORDER } from "@/lib/medications/read-order";
+import { readMedicationNote } from "@/lib/medications/medication-note";
 
 type EditUser = ReadUser;
 type EditedMedication = Awaited<ReturnType<typeof writeMedicationEdit>>;
@@ -143,12 +147,27 @@ async function planMedicationEdit(input: {
     if (refusal) return refusal;
   }
 
+  // #1952 — switching off is a pause only while the medication is active by
+  // the one rule. A course that is already over was not being taken, so no
+  // "paused since" is stamped and no pause era opens. The course window is
+  // the one this edit leaves behind.
+  const pauses =
+    active === false &&
+    isMedicationActiveAt(
+      {
+        active: existing.active,
+        ...nextWindow,
+        endedAt: normalisedEndsOn !== undefined ? null : existing.endedAt,
+      },
+      new Date(),
+      courseTz,
+    );
   const pausedAtPatch =
     active === undefined
       ? {}
       : active
         ? { pausedAt: null as Date | null }
-        : existing.active
+        : pauses
           ? { pausedAt: new Date() }
           : {};
 
@@ -165,6 +184,7 @@ async function planMedicationEdit(input: {
       willTrack,
       trackingChanged,
       pausedAtPatch,
+      pauses,
       touchesWindow,
       nextWindow,
       courseTz,
@@ -298,6 +318,32 @@ async function auditMedicationEdit(
   });
 }
 
+/**
+ * Everything an edit can change on the medication, as one comparable string:
+ * the row (the note decrypted, since the same note re-seals to a different
+ * ciphertext), its schedules without their ids (a replace re-creates them)
+ * and its category. Equal before and after means the save changed nothing a
+ * device shows, so no device is woken for it.
+ */
+async function medicationStateKey(id: string): Promise<string | null> {
+  const row = await prisma.medication.findUnique({
+    where: { id },
+    include: {
+      schedules: { orderBy: MEDICATION_SCHEDULE_ORDER },
+      categoryAssignment: { select: { category: true } },
+    },
+  });
+  if (!row) return null;
+  const { updatedAt: _updatedAt, noteEncrypted, schedules, ...rest } = row;
+  return JSON.stringify({
+    ...rest,
+    note: readMedicationNote(noteEncrypted),
+    schedules: schedules
+      .map(({ id: _scheduleId, ...schedule }) => JSON.stringify(schedule))
+      .sort(),
+  });
+}
+
 /** Edit one medication the route found and authorised. */
 export async function updateMedication(input: {
   user: EditUser;
@@ -308,11 +354,14 @@ export async function updateMedication(input: {
   existing: EditableMedication;
   data: MedicationEdit;
   ipAddress: string | null;
+  /** The caller's medicine registry (#1430), for the read model. */
+  leafletRegistry: MedicineRegistryChoice;
 }): Promise<MedicationEditOutcome> {
   const { user, grantId, id } = input;
   const plan = await planMedicationEdit(input);
   if (!plan.ok) return plan;
   const { write } = plan;
+  const stateBefore = await medicationStateKey(id);
 
   let medication: EditedMedication;
   try {
@@ -357,9 +406,21 @@ export async function updateMedication(input: {
     },
   });
 
-  // Bust per-user medications + compliance + achievement caches so the next
-  // read reflects the schedule change.
-  invalidateUserMedications(user.id, { evict: true });
+  // A schedule, a pause, a course or intake tracking decides what is due on
+  // every device. A save that changed nothing (the form echoing the stored
+  // medication back) tells no device: the silent budget is small. It still
+  // evicts the per-user medications, compliance and achievement caches: a
+  // save is the documented way to make the next read reflect the stored row,
+  // and a cell memoised before an out-of-band edit would otherwise outlive
+  // the save by its full TTL.
+  if (
+    (write.trail.tombstonedSlotCount ?? 0) > 0 ||
+    (await medicationStateKey(id)) !== stateBefore
+  ) {
+    afterMedicationChange(user.id);
+  } else {
+    invalidateUserMedications(user.id, { evict: true });
+  }
 
   // The read model, exactly as `GET /api/medications/{id}` answers it.
   const body = await medicationDetail({
@@ -367,6 +428,7 @@ export async function updateMedication(input: {
     grantId,
     medication,
     announce: false,
+    leafletRegistry: input.leafletRegistry,
   });
   return { ok: true, body };
 }

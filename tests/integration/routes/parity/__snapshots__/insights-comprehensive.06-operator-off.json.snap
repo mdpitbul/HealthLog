@@ -115,23 +115,23 @@
           "avg30LastYear": null
         },
         "SLEEP_DURATION": {
-          "count": 81,
-          "latest": 12,
-          "min": 12,
-          "max": 240,
-          "mean": 98.64,
-          "median": null,
-          "avg7": 96.17,
-          "avg30": 98.64,
+          "count": 20,
+          "latest": 355,
+          "min": 355,
+          "max": 415,
+          "mean": 385.75,
+          "median": 390,
+          "avg7": 381.43,
+          "avg30": 385.75,
           "slope7": {
-            "slope": -2.121,
+            "slope": -1.964,
             "direction": "down",
-            "confidence": 0
+            "confidence": 0.06
           },
           "slope30": {
-            "slope": -0.379,
+            "slope": -0.457,
             "direction": "down",
-            "confidence": 0
+            "confidence": 0.03
           },
           "anomalyCount": 0,
           "avg30LastMonth": null,
@@ -1197,7 +1197,8 @@
           "streak": 0,
           "taken7": 6,
           "skipped7": 0,
-          "missed7": 0
+          "missed7": 0,
+          "expected30": 29
         },
         {
           "id": "<id:2>",
@@ -1207,10 +1208,11 @@
           "categoryLabel": null,
           "compliance7": 43,
           "compliance30": 47,
-          "streak": 1,
+          "streak": 0,
           "taken7": 3,
           "skipped7": 0,
-          "missed7": 4
+          "missed7": 4,
+          "expected30": 30
         }
       ],
       "alerts": [

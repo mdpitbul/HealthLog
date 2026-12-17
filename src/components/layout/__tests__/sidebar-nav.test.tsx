@@ -107,7 +107,7 @@ function render({
 
 // CORE destinations have no owner in the surface map and always render.
 // `/insights` is one of them: the `insights` key is AI analysis only.
-const CORE_HREFS = ["/", "/measurements", "/checkups", "/insights"] as const;
+const CORE_HREFS = ["/", "/measurements", "/care", "/insights"] as const;
 // A representative slice of the module-gated entries that must stay out of
 // the first-paint markup whatever the module map says.
 const GATED_HREFS = [
@@ -210,11 +210,11 @@ describe("<SidebarNav> shared utility tail (v1.17.1 N-1 parity guard)", () => {
   // The footer renders the shared utility tail EXCEPT Notifications, which
   // lives in the avatar dropdown (a Radix menu that is collapsed — and so
   // not in the SSR markup — until opened). The footer-visible utilities are
-  // therefore the shared list minus `/notifications`. Asserting they all
+  // therefore the shared list minus Notifications. Asserting they all
   // render straight from the shared list is the parity net that keeps the
   // sidebar footer from drifting away from the mobile More-hub tail.
   const footerUtilities = () =>
-    visibleUtilityDestinations().filter((d) => d.href !== "/notifications");
+    visibleUtilityDestinations().filter((d) => d.id !== "notifications");
 
   it("renders every footer utility destination straight from the shared list", () => {
     const html = render();
@@ -332,7 +332,12 @@ describe("<SidebarNav> inside somebody else's record (#939)", () => {
             canWrite: active.level !== "read",
             sections: null,
             writableDomains: [],
-            manageableDomains: delegatedDomains(active.level, null, "manage"),
+            manageableDomains: delegatedDomains(
+              active.level,
+              null,
+              "manage",
+              active.recordKind,
+            ),
           },
         }
       : undefined;
@@ -365,7 +370,7 @@ describe("<SidebarNav> inside somebody else's record (#939)", () => {
     expect(html).not.toContain(
       `<span class="sr-only">${accountSettingsLabel}</span>`,
     );
-    expect(html).not.toContain('href="/notifications"');
+    expect(html).not.toContain('href="/settings/notifications"');
   });
 
   it("lands an adult MANAGE share on the one Settings page it opens", () => {
@@ -524,6 +529,22 @@ describe("<SidebarNav> collapse preference persistence", () => {
     const toggle = html.indexOf('data-slot="sidebar-collapse-toggle"');
     expect(toggle).toBeGreaterThan(html.indexOf("</nav>"));
     expect(html.indexOf('href="/admin"')).toBeGreaterThan(toggle);
+  });
+
+  it("gives every icon-only link in the rail an accessible name", () => {
+    // Collapsed, a rail link shows only its icon and the label lives in a
+    // tooltip that exists only while hovered, so without `aria-label` every
+    // destination read as an unnamed link (axe `link-name` at tablet width).
+    stubStorage({ [KEY]: "true" });
+    mockMountedRef.value = true;
+    const html = render({ role: "ADMIN" });
+    const links = html.match(/<a\b[^>]*>/g) ?? [];
+    expect(links.length).toBeGreaterThan(5);
+    const unnamed = links.filter((tag) => !/aria-label="[^"]+"/.test(tag));
+    expect(unnamed).toEqual([]);
+    expect(links.find((tag) => tag.includes('href="/admin"'))).toContain(
+      'aria-label="Admin console"',
+    );
   });
 });
 

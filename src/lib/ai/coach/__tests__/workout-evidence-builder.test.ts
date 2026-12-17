@@ -28,6 +28,7 @@ describe("workout evidence builder", () => {
       sourcePriorityJson: { workouts: ["APPLE_HEALTH"] },
       dateOfBirth: new Date("1990-01-01T00:00:00Z"),
       timezone: "Europe/London",
+      unitPreference: "imperial",
     }));
     const buildHrSeries = vi.fn(async () => ({
       source: "workout_series" as const,
@@ -55,8 +56,9 @@ describe("workout evidence builder", () => {
       findProfile,
       buildHrSeries,
       computeZones,
-      hrMaxFromAge: vi.fn(() => 185),
-      getAgeFromDateOfBirth: vi.fn(() => 36),
+      findMeasuredHrMax: vi.fn(async () => null),
+      resolveHrMax: vi.fn(() => 185),
+      ageInYears: vi.fn(() => 36),
       parseWhoopZoneDurations: vi.fn(() => [0, 0, 900, 0, 0]),
       buildSportContext,
       buildEvidence,
@@ -86,6 +88,9 @@ describe("workout evidence builder", () => {
       expect.objectContaining({
         sportType: "running",
         timezone: "Europe/London",
+        // The reader's unit choice reaches the projection, which states every
+        // length in it.
+        unitPreference: "imperial",
         zones: {
           model: "tanaka",
           hrMax: 185,
@@ -113,8 +118,9 @@ describe("workout evidence builder", () => {
       findProfile: vi.fn(),
       buildHrSeries: vi.fn(),
       computeZones: vi.fn(),
-      hrMaxFromAge: vi.fn(),
-      getAgeFromDateOfBirth: vi.fn(),
+      findMeasuredHrMax: vi.fn(),
+      resolveHrMax: vi.fn(),
+      ageInYears: vi.fn(),
       parseWhoopZoneDurations: vi.fn(),
       buildSportContext: vi.fn(),
       buildEvidence: vi.fn(),

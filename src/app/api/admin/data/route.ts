@@ -1,4 +1,6 @@
 import { prisma } from "@/lib/db";
+import { queueRelayUnbindsWhere } from "@/lib/push-relay/unbind-rows";
+import { withdrawWalletPassesBeforeWipe } from "@/lib/emergency-card/wallet-pass/wipe";
 import {
   apiHandler,
   requireAdmin,
@@ -12,12 +14,13 @@ import { NextRequest, NextResponse } from "next/server";
 import { invalidateAllCaches } from "@/lib/cache/invalidate";
 import {
   ADMIN_WIPE_MODELS,
-  resolveGlobalWipeDelegate,
   USER_RESET,
   wipeDelegateKey,
   WIPE_TRANSACTION_MAX_WAIT_MS,
   WIPE_TRANSACTION_TIMEOUT_MS,
 } from "@/lib/data-wipe/wipe-plan";
+import { resolveGlobalWipeDelegate } from "@/lib/data-wipe/wipe-delegates";
+import { ownRecord } from "@/lib/own-key";
 
 export const dynamic = "force-dynamic";
 
@@ -101,9 +104,16 @@ export const DELETE = apiHandler(async (request: NextRequest) => {
     details: { confirm: "DELETE ALL" },
   });
 
+  // Every Apple Wallet pass goes with the wipe: withdrawn and its devices
+  // told first, bounded, never in the way of the wipe.
+  await withdrawWalletPassesBeforeWipe({});
+
   const counts = await prisma.$transaction(
     async (tx) => {
-      const perModel: Record<string, number> = {};
+      // Every device row goes: queue their relay unbinds first, as account
+      // deletion does (`delete-devices.ts`); the unbind queue is kept.
+      await queueRelayUnbindsWhere(tx, {});
+      const perModel = ownRecord<number>();
       for (const model of ADMIN_WIPE_MODELS) {
         const { count } = await resolveGlobalWipeDelegate(tx, model).deleteMany(
           {},

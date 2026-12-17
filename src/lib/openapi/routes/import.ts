@@ -18,6 +18,7 @@ import { glucoseContextEnum } from "@/lib/validations/measurement";
 import { moodLevelEnum } from "@/lib/validations/mood";
 import { SLEEP_STAGE_NAMES } from "@/lib/validations/sleep-stage-entry";
 import { RhythmClassification } from "@/generated/prisma/enums";
+import { stagedUploadErrorResponses } from "./import-files";
 import { moodContextWire } from "./mood";
 import {
   dataEnvelope,
@@ -32,9 +33,12 @@ import {
   medicationsCsvQuerySchema,
   recordImportResultSchema,
 } from "@/lib/validations/record-import";
+import { IMPORT_RATE_LIMIT_DOC } from "@/lib/import/import-rate-limit-policy";
 
 const RECORD_IMPORT_COMMON =
-  "Body is the raw CSV file (`text/csv`, ≤ 16 MB), read as a stream: a UTF-8 byte-order mark is dropped, the separator is `,`, `;` or a tab, quoted fields may hold separators and line breaks. Every row is checked on its own and a refused row is reported by line with a reason, never guessed (a number or date that reads two ways is refused). Re-uploading the same file writes nothing: every row is reported as a duplicate. `dryRun=1` checks the whole file without writing and returns the first rows as they would be stored; it spends a separate bucket of 30 checks an hour, the import itself the shared 5-an-hour `import:` bucket. Owner only; refused with `module.disabled` when the module is switched off. An unknown query parameter is refused with 422, so a misspelt `dryRun` never writes.";
+  "Body is the raw CSV file (`text/csv`, ≤ 16 MB), read as a stream: a UTF-8 byte-order mark is dropped, the separator is `,`, `;` or a tab, quoted fields may hold separators and line breaks. Every row is checked on its own and a refused row is reported by line with a reason, never guessed (a number or date that reads two ways is refused). Re-uploading the same file writes nothing: every row is reported as a duplicate. `dryRun=1` checks the whole file without writing and returns the first rows as they would be stored; it spends a separate bucket of 30 checks an hour, the import itself the shared `import:` bucket, " +
+  IMPORT_RATE_LIMIT_DOC +
+  ". Owner only; refused with `module.disabled` when the module is switched off. An unknown query parameter is refused with 422, so a misspelt `dryRun` never writes.";
 
 function recordImportResponses(id: string) {
   return {
@@ -142,6 +146,14 @@ const jsonImportMeasurement = z
       .max(32)
       .optional()
       .describe("The writer of the reading (watch, phone)."),
+    timeZone: z
+      .string()
+      .min(1)
+      .max(64)
+      .optional()
+      .describe(
+        "The IANA zone the reading was taken in, as `POST /api/measurements/batch` stores it. A name the server cannot read is stored as null (the profile zone), never a refusal.",
+      ),
     notes: z.string().optional().describe("Encrypted at rest."),
     externalId: z
       .string()
@@ -412,13 +424,79 @@ const healthConnectImportJob = z
   })
   .meta({ id: "HealthConnectImportJob" });
 
+const fitImportResult = z
+  .object({
+    container: z
+      .enum(["fit", "gzip", "zip"])
+      .describe("How the upload was wrapped."),
+    sessions: z
+      .number()
+      .int()
+      .describe("Sessions in the file that became a workout entry."),
+    sessionsSkipped: z
+      .number()
+      .int()
+      .describe(
+        "Sessions that could not become a workout (no start or duration, or refused by the workout schema).",
+      ),
+    imported: z.number().int().describe("New workouts stored."),
+    merged: z
+      .number()
+      .int()
+      .describe(
+        "Stored workouts (from Garmin, Apple Health, another file, ...) that gained the file's series or GPS track instead of a second copy.",
+      ),
+    alreadyPresent: z
+      .number()
+      .int()
+      .describe(
+        "Sessions already stored with everything the file adds; nothing written.",
+      ),
+    withSeries: z
+      .number()
+      .int()
+      .describe(
+        "Sessions carrying a heart-rate, speed, power or cadence series.",
+      ),
+    withRoute: z
+      .number()
+      .int()
+      .describe(
+        "Sessions carrying a GPS track the account keeps (`storeWorkoutRoutes`).",
+      ),
+  })
+  .meta({ id: "FitImportResult" });
+
+const fitImportJob = z
+  .object({
+    jobId: z.string(),
+    status: z
+      .string()
+      .describe("`queued`, `parsing`, `upserting`, `done` or `failed`."),
+    startedAt: isoDateTime(),
+    completedAt: isoDateTime().nullable(),
+    uploadBytes: z.number().int(),
+    result: fitImportResult
+      .nullable()
+      .describe(
+        "The outcome, null until the job finishes. Counts only, never a value, a timestamp or text from the file.",
+      ),
+    failureReason: z
+      .string()
+      .nullable()
+      .describe(
+        "Why the job failed. Starts with a code when the file was refused: `unsupported_file` (not FIT, gzip or ZIP), `archive_invalid` (a ZIP without exactly one `.fit`, encrypted, or unreadable), `too_large` (over 10 MB, or inflating past 32 MB), `not_fit`, `crc_mismatch` (header or file checksum), `malformed`, `too_complex` (more messages, definitions or developer fields than the caps), `not_activity` (a course, monitoring or other non-activity FIT), `no_session`, `staging_missing`; `interrupted_by_restart` after a worker restart; else free text.",
+      ),
+  })
+  .meta({ id: "FitImportJob" });
+
 export const importPaths: NonNullable<ZodOpenApiObject["paths"]> = {
   "/api/import/health-connect-export": {
     post: {
       tags: ["Import"],
       summary: "Upload a Health Connect export for background import",
       description:
-        "Takes the ZIP the Android Health Connect app writes (it holds `health_connect_export.db`) and hands it to a background worker. The response is **202 with a `jobId`**; poll `GET /api/import/health-connect-export/status`. Body is `multipart/form-data` with the file under `file`, streamed to disk after authentication like the Apple Health upload. Re-uploading the same bytes resolves to the still-viable job and returns `idempotent: true`. Imported rows carry `source = HEALTH_CONNECT`. Cookie or wildcard Bearer.",
+        "Takes the ZIP the Android Health Connect app writes (it holds `health_connect_export.db`) and hands it to a background worker. The response is **202 with a `jobId`**; poll `GET /api/import/health-connect-export/status`. Body is `multipart/form-data` with the file under `file`, streamed to disk after authentication like the Apple Health upload. Re-uploading the same bytes resolves to the still-viable job and returns `idempotent: true`. Imported rows carry `source = HEALTH_CONNECT`. Five uploads a minute per account. Cookie or wildcard Bearer.",
       requestBody: {
         required: true,
         content: {
@@ -456,31 +534,7 @@ export const importPaths: NonNullable<ZodOpenApiObject["paths"]> = {
             },
           },
         },
-        "400": {
-          description: "The request carried no body at all.",
-          content: { "application/json": { schema: errorEnvelope } },
-        },
-        "409": {
-          description:
-            "An import for this account (Health Connect or Apple Health) is already queued or running. The upload was discarded. `errorCode` is `import.apple_health.busy` for either kind, `jobId` names the running job.",
-          content: { "application/json": { schema: errorEnvelope } },
-        },
-        "413": {
-          description:
-            "The declared `Content-Length` exceeds the 1 GiB upload cap.",
-          content: { "application/json": { schema: errorEnvelope } },
-        },
-        ...stdResponses,
-        "422": {
-          description:
-            "The multipart body could not be read: no `file` part, a malformed body, or more bytes than the cap. Whether the ZIP is a readable Health Connect export is decided by the worker and reported on the job (`status: failed`, `failureReason`).",
-          content: { "application/json": { schema: errorEnvelope } },
-        },
-        "503": {
-          description:
-            "No background worker is bound, or the queue did not take the job, so nothing would run the import.",
-          content: { "application/json": { schema: errorEnvelope } },
-        },
+        ...stagedUploadErrorResponses("1 GiB"),
       },
     },
   },
@@ -506,12 +560,80 @@ export const importPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       },
     },
   },
+  "/api/import/fit": {
+    post: {
+      tags: ["Import"],
+      summary: "Upload an activity FIT file for background import",
+      description:
+        'Takes one activity file: a bare `.fit`, a gzipped `.fit.gz`, or the ZIP Garmin Connect\'s "Export original" writes (exactly one `.fit` member). The response is **202 with a `jobId`**; poll `GET /api/import/fit/status`. Body is `multipart/form-data` with the file under `file`, streamed to disk after authentication and capped at 10 MB. The worker checks the FIT header and both checksums, caps the messages, definitions and developer fields before decoding, and maps each session to a workout with its heart-rate / speed / power / cadence series (at most 30 000 points, averaged down above that) and, when the account keeps routes, its GPS track (stored encrypted). A session that duplicates a stored workout from another source (same sport, start within the duplicate window) adds its series and track to that workout instead of being stored twice. New rows carry `source = IMPORT` and the external id `fit:<sha-256 of the FIT bytes>:<session start>`, so re-importing the same file changes nothing. Re-uploading the same bytes resolves to the still-viable job and returns `idempotent: true`. Five uploads a minute per account. Cookie or wildcard Bearer.',
+      requestBody: {
+        required: true,
+        content: {
+          "multipart/form-data": {
+            schema: z.object({
+              file: z
+                .string()
+                .describe(
+                  "The activity file (`.fit`, `.fit.gz` or `.zip`), under the field name `file`.",
+                ),
+            }),
+          },
+        },
+      },
+      responses: {
+        "202": {
+          description:
+            "Accepted and queued, or matched to a job already carrying these bytes.",
+          content: {
+            "application/json": {
+              schema: dataEnvelope(
+                z.object({
+                  jobId: z.string(),
+                  status: z.enum(["queued", "parsing", "upserting", "done"]),
+                  idempotent: z.boolean().optional(),
+                }),
+                "FitImportKickoffEnvelope",
+              ),
+            },
+          },
+        },
+        ...stagedUploadErrorResponses("10 MB"),
+      },
+    },
+  },
+  "/api/import/fit/status": {
+    get: {
+      tags: ["Import"],
+      summary: "The caller's latest activity file import",
+      description:
+        "The most recent activity FIT file import job of the caller, or `null` when there has never been one. `importRunning` is true while an import of any kind holds the account, the same rule an upload is refused on with 409; a client waits on this read instead of sending the file again.",
+      responses: {
+        "200": {
+          description: "The latest job, or null.",
+          content: {
+            "application/json": {
+              schema: dataEnvelope(
+                z.object({
+                  job: fitImportJob.nullable(),
+                  importRunning: z.boolean(),
+                }),
+                "FitImportStatusEnvelope",
+              ),
+            },
+          },
+        },
+        ...stdResponses,
+      },
+    },
+  },
   "/api/import/csv": {
     post: {
       tags: ["Import"],
       summary: "Import measurements from CSV",
       description:
-        "Bulk-import measurements from a CSV file (web cold-start escape hatch). Body is raw `text/csv` (≤ 16 MB, ≤ 10 000 valid rows). Header (order-independent): `type,value,unit,measuredAt[,glucoseContext,notes,externalId]`. `measuredAt` must carry an explicit ISO-8601 offset and is bounded (no future beyond a 5-min skew, no instant before 1900). Glucose accepts `mmol/L` (converted to canonical `mg/dL`); weight accepts `lb` (converted to `kg`). `glucoseContext` is optional on a `BLOOD_GLUCOSE` row — a blank cell stores no context, which is the normal shape of a continuous-sensor export; a non-empty value is still checked against the enum, and the column is refused on any other type. Re-uploading a file is idempotent. With an `externalId` column a row upserts on `(userId, type, source=IMPORT, externalId)`: a changed row is `updated`, an unchanged one is `skipped` with reason `duplicate` and not written. Without it a row is deduplicated on `(type, measuredAt)` and a repeat is `skipped` / `duplicate`. Writes commit in chunks rather than as one transaction; a failure part-way leaves earlier chunks written, and re-uploading the same file completes the rest. `?dryRun=1` validates + previews without writing. Shares the 5/hour `import:` rate bucket. An unknown query parameter is refused with 422, so a misspelt `dryRun` never writes.",
+        "Bulk-import measurements from a CSV file (web cold-start escape hatch). Body is raw `text/csv` (≤ 16 MB, ≤ 10 000 valid rows). Header (order-independent): `type,value,unit,measuredAt[,glucoseContext,notes,externalId]`. `measuredAt` must carry an explicit ISO-8601 offset and is bounded (no future beyond a 5-min skew, no instant before 1900). Glucose accepts `mmol/L` (converted to canonical `mg/dL`); weight accepts `lb` (converted to `kg`). `glucoseContext` is optional on a `BLOOD_GLUCOSE` row — a blank cell stores no context, which is the normal shape of a continuous-sensor export; a non-empty value is still checked against the enum, and the column is refused on any other type. Re-uploading a file is idempotent. With an `externalId` column a row upserts on `(userId, type, source=IMPORT, externalId)`: a changed row is `updated`, an unchanged one is `skipped` with reason `duplicate` and not written. Without it a row is deduplicated on `(type, measuredAt)` and a repeat is `skipped` / `duplicate`. Writes commit in chunks rather than as one transaction; a failure part-way leaves earlier chunks written, and re-uploading the same file completes the rest. `?dryRun=1` validates + previews without writing. Shares the `import:` rate bucket, " +
+        IMPORT_RATE_LIMIT_DOC +
+        ". An unknown query parameter is refused with 422, so a misspelt `dryRun` never writes.",
       requestParams: { query: csvImportQuerySchema },
       requestBody: {
         required: true,
@@ -596,7 +718,9 @@ export const importPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       tags: ["Import"],
       summary: "Import measurements and mood entries from JSON",
       description:
-        "Imports the app's own files back: the JSON export (`GET /api/export?format=json`, read inside its `data` envelope) or the portable full backup (`GET /api/export/full-backup`). Every field either file writes for a reading or a mood entry is carried, apart from the row ids, the source and the sync bookkeeping; a backup's deletion records are skipped and counted. Up to 10 000 measurements plus 10 000 mood entries per call, body ≤ 16 MB. Rows carrying an `externalId` upsert idempotently (re-import updates in place); rows without one are first-write-wins and dedup against the existing unique keys, so an exact duplicate is `skipped` rather than doubled. A row with an unstable `externalId` is skipped while the rest of the file still lands. Every imported row stores `source = IMPORT`; a mood entry without `a1` derives pleasantness from its label. Writes are per-row, not transactional: on a mid-file write failure the response is 503 (`meta.errorCode` = `import.write_failed`, `meta.retryable` = true) with `meta.stats` carrying what landed — rows already written stay written, and a retry is only safe against duplication for rows that carry an `externalId`. Validation is fail-fast (the 422 carries the first issue's message, not the multi-issue envelope). Rate-limited 5/hour per user (shared `import:` bucket with the CSV importer).",
+        "Imports the app's own files back: the JSON export (`GET /api/export?format=json`, read inside its `data` envelope) or the portable full backup (`GET /api/export/full-backup`). Every field either file writes for a reading or a mood entry is carried, apart from the row ids, the source and the sync bookkeeping; a backup's deletion records are skipped and counted. Up to 10 000 measurements plus 10 000 mood entries per call, body ≤ 16 MB. Rows carrying an `externalId` upsert idempotently (re-import updates in place); rows without one are first-write-wins and dedup against the existing unique keys, so an exact duplicate is `skipped` rather than doubled. A row with an unstable `externalId` is skipped while the rest of the file still lands. Every imported row stores `source = IMPORT`; a mood entry without `a1` derives pleasantness from its label. Writes are per-row, not transactional: on a mid-file write failure the response is 503 (`meta.errorCode` = `import.write_failed`, `meta.retryable` = true) with `meta.stats` carrying what landed — rows already written stay written, and a retry is only safe against duplication for rows that carry an `externalId`. Validation is fail-fast (the 422 carries the first issue's message, not the multi-issue envelope). Rate-limited per user through the `import:` bucket it shares with the CSV importers, " +
+        IMPORT_RATE_LIMIT_DOC +
+        ".",
       requestBody: {
         required: true,
         content: { "application/json": { schema: jsonImportRequest } },
@@ -628,7 +752,7 @@ export const importPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       tags: ["Import"],
       summary: "Upload an Apple Health export.zip for background import",
       description:
-        "Takes the `export.zip` the Health app produces and hands it to a background worker. The response is **202 with a `jobId`** — nothing has been imported yet. Poll `GET /api/import/apple-health-export/{jobId}/status` for the outcome.\n\nBody is `multipart/form-data` with the file under the field name `file`, capped at 1.5 GB. The upload is streamed straight to disk rather than buffered, computing a SHA-256 in the same pass; the declared `Content-Length` is checked first as a cheap pre-flight, but the streaming sink enforces the cap independently, so a missing or lying header does not get past it.\n\n**Idempotency is by CONTENT, not by an `Idempotency-Key`.** A 1 GB upload has no stable client-side key, so re-uploading the exact same bytes resolves to the previous job and returns `idempotent: true` without re-queueing. The match only covers a job that is still viable — queued, in flight, or done. A previously FAILED job is deliberately not matched, so the same export can always be retried with the same bytes rather than being tombstoned by its own failure.\n\nRate-limited to 3 uploads per minute per user, checked before the body is touched. Cookie or wildcard Bearer.",
+        "Takes the `export.zip` the Health app produces and hands it to a background worker. The response is **202 with a `jobId`** — nothing has been imported yet. Poll `GET /api/import/apple-health-export/{jobId}/status` for the outcome.\n\nBody is `multipart/form-data` with the file under the field name `file`, capped at 1.5 GB. The upload is streamed straight to disk rather than buffered, computing a SHA-256 in the same pass; the declared `Content-Length` is checked first as a cheap pre-flight, but the streaming sink enforces the cap independently, so a missing or lying header does not get past it. Either way a file past the cap is a 413 with `meta.errorCode` = `import.file.too_large`.\n\n**Idempotency is by CONTENT, not by an `Idempotency-Key`.** A 1 GB upload has no stable client-side key, so re-uploading the exact same bytes resolves to the previous job and returns `idempotent: true` without re-queueing. The match only covers a job that is still viable — queued, in flight, or done. A previously FAILED job is deliberately not matched, so the same export can always be retried with the same bytes rather than being tombstoned by its own failure.\n\nRate-limited to 5 uploads per minute per user, checked before the body is touched. Cookie or wildcard Bearer.",
       requestBody: {
         required: true,
         content: {
@@ -675,35 +799,7 @@ export const importPaths: NonNullable<ZodOpenApiObject["paths"]> = {
             },
           },
         },
-        "400": {
-          description: "The request carried no body at all.",
-          content: { "application/json": { schema: errorEnvelope } },
-        },
-        "413": {
-          description:
-            "The declared `Content-Length` exceeds 1.5 GB. A body that exceeds the cap without declaring it is refused by the streaming sink instead, which surfaces as the 422 below.",
-          content: { "application/json": { schema: errorEnvelope } },
-        },
-        ...stdResponses,
-        "409": {
-          description:
-            "An import for this account is already queued or running, and these bytes are not the ones it carries (the same bytes resolve to that job as a 202). `meta.errorCode` is `import.apple_health.busy` and `meta.jobId` names the running job; poll it, then upload again. The upload was discarded.",
-          content: { "application/json": { schema: errorEnvelope } },
-        },
-        "422": {
-          description:
-            "The multipart body could not be streamed to disk — no `file` part, a malformed boundary, or the size cap tripped mid-stream. The message names the failure.",
-          content: { "application/json": { schema: errorEnvelope } },
-        },
-        "429": {
-          description: "More than 3 uploads in a minute for this user.",
-          content: { "application/json": { schema: errorEnvelope } },
-        },
-        "503": {
-          description:
-            "No background worker is bound to this process, or the queue did not accept the job, so nothing will run it. The staged upload is discarded (and a created job is marked failed); retry once a worker is running.",
-          content: { "application/json": { schema: errorEnvelope } },
-        },
+        ...stagedUploadErrorResponses("1.5 GB"),
       },
     },
   },
@@ -748,7 +844,7 @@ export const importPaths: NonNullable<ZodOpenApiObject["paths"]> = {
                     .record(z.string(), z.unknown())
                     .nullable()
                     .describe(
-                      "The worker's outcome summary, null until it finishes. Free-form except for `ecg`, whose five counters (`discovered` / `imported` / `updated` / `skipped` / `failed`) are normalised to bounded non-negative integers before serving.",
+                      "The worker's outcome summary, null until it finishes. Free-form except for `ecg` and `labs`, whose counters (`ecg`: `discovered` / `imported` / `updated` / `skipped` / `failed`; `labs`, the lab results from Health Records: `discovered` / `imported` / `duplicate` / `skipped` / `failed`, plus `markersCreated`, the markers the import added to Labs) are normalised to bounded non-negative integers before serving. `labs.reasons` breaks the skipped and failed lab results down by closed reason (for example `not_lab`, `missing_unit`, `unit_mismatch`), one positive count per reason that occurred; any other key is dropped.",
                     ),
                   failureReason: z
                     .string()

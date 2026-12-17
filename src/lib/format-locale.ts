@@ -8,7 +8,7 @@
  * Call via the `useFormatters()` client hook. For server-only code paths
  * (jobs, API routes, PDF generation) pass the locale explicitly through
  * `makeFormatters(locale)`. The optional second argument carries the
- * per-user timezone (v1.4.25 W7) — when omitted the formatter falls back
+ * per-user timezone — when omitted the formatter falls back
  * to `DEFAULT_TIMEZONE` so legacy callers keep rendering in the default zone.
  *
  * UTC is always preserved in the database.
@@ -34,6 +34,7 @@ const INTL_LOCALE_MAP: Record<Locale, string> = {
   nl: "nl-NL",
   "pt-BR": "pt-BR",
   ru: "ru-RU",
+  "zh-CN": "zh-CN",
 };
 
 export function resolveIntlLocale(locale: Locale): string {
@@ -110,6 +111,34 @@ function dateOrderLocale(
   }
 }
 
+/**
+ * Format `date` in the field order of `dateLocale` with the weekday name in
+ * the UI language. A DMY / MDY / YMD preference pins a canonical locale
+ * (de-DE, en-US, en-CA) only to get its numeric order; letting that locale
+ * spell the weekday too printed "Mi., 02.12." on an English page and
+ * "Wed, 12/02" on a German one. The pinned formatter's parts are kept and
+ * only the weekday part is swapped for the UI-language name.
+ */
+export function formatWithUiWeekday(
+  date: Date,
+  dateLocale: string,
+  uiLocale: string,
+  { timeZone, ...fields }: Intl.DateTimeFormatOptions & { timeZone: string },
+): string {
+  const pinned = getDateTimeFormat(dateLocale, { ...fields, timeZone });
+  if (!fields.weekday || dateLocale === uiLocale) return pinned.format(date);
+  // The UI language's in-date form ("Mi." beside a date, not the
+  // standalone "Mi").
+  const weekday =
+    getDateTimeFormat(uiLocale, { ...fields, timeZone })
+      .formatToParts(date)
+      .find((part) => part.type === "weekday")?.value ?? "";
+  return pinned
+    .formatToParts(date)
+    .map((part) => (part.type === "weekday" ? weekday : part.value))
+    .join("");
+}
+
 type DateInput = Date | string | number;
 
 function asDate(value: DateInput): Date {
@@ -165,11 +194,31 @@ export interface Formatters {
    * added when the date falls outside the reader's current year.
    */
   dateShortSmartCalendar: (value: DateInput) => string;
+  /**
+   * Two `dateShortSmart` dates as one range, joined the way the locale joins
+   * a range (`Intl.DateTimeFormat#formatRange`), never by a dash of our own:
+   * "19.–25.02." in German, "2/19 ~ 2/25" in Korean. The year is added to
+   * both ends when either falls outside the current year.
+   */
+  dateRangeShortSmart: (from: DateInput, to: DateInput) => string;
+  /** `dateRangeShortSmart` for two STATED calendar dates, read as `dateShortSmartCalendar` reads them. */
+  dateRangeShortSmartCalendar: (from: DateInput, to: DateInput) => string;
   /** Full date + time; hour cycle follows the `timeFormat` preference. */
   dateTime: (value: DateInput) => string;
   /** Time only, e.g. "14:30" or "2:30 PM" per the `timeFormat` preference. */
   time: (value: DateInput) => string;
-  /** Short weekday + date, e.g. "Do., 19.02." / "Thu, Feb 19". */
+  /**
+   * A stored wall-clock time ("08:00", the `HH:mm` of a schedule, a dose
+   * window or a slot) in the same hour cycle as `time`, so a schedule time
+   * and an instant never sit side by side as "08:00" and "08:30 AM". A value
+   * that is not `HH:mm` comes back unchanged.
+   */
+  wallTime: (hhmm: string) => string;
+  /**
+   * Short weekday + date, e.g. "Do., 19.02." / "Thu, 02/19". The weekday
+   * is in the UI language even when a date-order preference pins the
+   * numeric order to another locale ("Thu, 19.02." for English + DMY).
+   */
   dateWithWeekday: (value: DateInput) => string;
   /**
    * Short weekday + date that adds the year whenever `value` falls
@@ -179,6 +228,11 @@ export interface Formatters {
   dateWithWeekdaySmart: (value: DateInput) => string;
   /** For axis labels: 3-letter month abbreviation. */
   monthShort: (value: DateInput) => string;
+  /**
+   * A month with its two-digit year, for a column per month that can cross a
+   * year boundary ("Aug 26", "Aug. 26"). Never "26/08", which reads as a day.
+   */
+  monthYearShort: (value: DateInput) => string;
 }
 
 /**
@@ -196,6 +250,38 @@ export function formatDecimal(
     maximumFractionDigits: maxFractionDigits,
     useGrouping: false,
   }).format(value);
+}
+
+/**
+ * Two short dates as one range in the locale's own range form
+ * (`formatRange`), rendered in `renderTz`. The year is added when either end
+ * falls outside the reader's current year, read in `readerTz`.
+ */
+function shortDateRange(
+  localeTag: string,
+  renderTz: string,
+  readerTz: string,
+  from: Date,
+  to: Date,
+): string {
+  const yearIn = (d: Date, zone: string) =>
+    getDateTimeFormat(localeTag, { timeZone: zone, year: "numeric" }).format(d);
+  const current = yearIn(new Date(), readerTz);
+  const thisYear =
+    yearIn(from, renderTz) === current && yearIn(to, renderTz) === current;
+  return getDateTimeFormat(localeTag, {
+    timeZone: renderTz,
+    day: "2-digit",
+    month: "2-digit",
+    ...(thisYear ? {} : { year: "numeric" as const }),
+  }).formatRange(from, to);
+}
+
+/** A stated calendar day (`YYYY-MM-DD` or a noon-UTC anchor) as a Date. */
+function calendarDay(value: DateInput): Date {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value)
+    ? new Date(`${value}T12:00:00.000Z`)
+    : asDate(value);
 }
 
 /**
@@ -308,6 +394,12 @@ export function makeFormatters(
       }).format(d);
     },
 
+    dateRangeShortSmart: (from, to) =>
+      shortDateRange(dateLocale, tz, tz, asDate(from), asDate(to)),
+
+    dateRangeShortSmartCalendar: (from, to) =>
+      shortDateRange(dateLocale, "UTC", tz, calendarDay(from), calendarDay(to)),
+
     dateTime: (value) =>
       getDateTimeFormat(dateLocale, {
         timeZone: tz,
@@ -327,17 +419,32 @@ export function makeFormatters(
         ...hourOpts,
       }).format(asDate(value)),
 
+    wallTime: (hhmm) => {
+      const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim());
+      if (!m) return hhmm;
+      const hour = Number(m[1]);
+      const minute = Number(m[2]);
+      if (hour > 23 || minute > 59) return hhmm;
+      // A fixed UTC day: only the wall-clock parts are read.
+      return getDateTimeFormat(intlLocale, {
+        timeZone: "UTC",
+        hour: "2-digit",
+        minute: "2-digit",
+        ...hourOpts,
+      }).format(new Date(Date.UTC(2000, 0, 1, hour, minute)));
+    },
+
     dateWithWeekday: (value) =>
-      getDateTimeFormat(dateLocale, {
+      formatWithUiWeekday(asDate(value), dateLocale, intlLocale, {
         timeZone: tz,
         weekday: "short",
         day: "2-digit",
         month: "2-digit",
-      }).format(asDate(value)),
+      }),
 
     dateWithWeekdaySmart: (value) => {
       const d = asDate(value);
-      return getDateTimeFormat(dateLocale, {
+      return formatWithUiWeekday(d, dateLocale, intlLocale, {
         timeZone: tz,
         weekday: "short",
         day: "2-digit",
@@ -345,13 +452,20 @@ export function makeFormatters(
         ...(isCurrentYearInTz(d, tz, dateLocale)
           ? {}
           : { year: "numeric" as const }),
-      }).format(d);
+      });
     },
 
     monthShort: (value) =>
       getDateTimeFormat(intlLocale, {
         timeZone: tz,
         month: "short",
+      }).format(asDate(value)),
+
+    monthYearShort: (value) =>
+      getDateTimeFormat(intlLocale, {
+        timeZone: tz,
+        month: "short",
+        year: "2-digit",
       }).format(asDate(value)),
   };
 }

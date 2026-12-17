@@ -6,6 +6,9 @@
  *   - `/api/medications/intake?scope=today` (web + iOS Erfassen sheet)
  *   - `/api/dashboard/summary`              (iOS Dashboard tile)
  *
+ * and for the server's own consumers ahead of any read
+ * ({@link projectUpcomingIntakes}, the Live Activity pass).
+ *
  * Pre-v1.4.41 both routes carried their own copy of the projection +
  * idempotent `createMany` + per-`(med, day)` compliance recompute. The
  * two implementations grew apart twice; this helper folds them into
@@ -26,32 +29,74 @@
  * Returns the counts so the caller can surface them on `annotate(...)`.
  */
 import { prisma } from "@/lib/db";
+import { pendingDeletionOf } from "@/lib/account-deletion/pending";
+import { isModuleEnabled } from "@/lib/modules/gate";
 import { MEDICATION_WINDOW_SELECT } from "@/lib/medications/course-window";
 import {
   buildCanonicalSchedule,
   buildRecurrenceContext,
   scheduleEmitsInWindow,
 } from "@/lib/medications/scheduling/worker-helpers";
-import { localHmAsUtc } from "@/lib/tz/local-day";
+import { getUserTodayBounds, localHmAsUtc } from "@/lib/tz/local-day";
 import { TRACKED_INTAKE_WHERE } from "@/lib/medications/intake-tracking";
 import {
   isBeforeLiveEra,
   LIVE_ERA_REVISION_ARGS,
   liveEraStart,
+  predatesMedication,
 } from "@/lib/medications/scheduling/live-era";
 
 export interface ProjectTodayIntakesResult {
   projected: number;
   backfilled: number;
+  /**
+   * Today's scheduled slots as `medicationId|ISO instant`, so a counting
+   * reader can tell a slot row from an ad-hoc one.
+   */
+  slotKeys: Set<string>;
 }
 
-export async function projectTodayIntakesAndRecompute(input: {
+interface ProjectTodayInput {
   userId: string;
   userTz: string;
+  /** Start of one local day. */
   todayStart: Date;
+  /** End of the same local day, exclusive. */
   todayEnd: Date;
-}): Promise<ProjectTodayIntakesResult> {
-  const { userId, userTz, todayStart, todayEnd } = input;
+  /** Project only the slots up to this instant. Absent: the whole day. */
+  until?: Date;
+}
+
+/**
+ * Projections in flight, by user and day. An app start reads the dashboard
+ * summary and the today list in the same instant, and both project the same
+ * day: the second caller joins the first one's projection instead of running
+ * the same reads and the same idempotent insert again. Only while it runs;
+ * nothing is kept once it settles, so the next read projects afresh.
+ */
+const inFlight = new Map<string, Promise<ProjectTodayIntakesResult>>();
+
+export function projectTodayIntakesAndRecompute(
+  input: ProjectTodayInput,
+): Promise<ProjectTodayIntakesResult> {
+  const key = [
+    input.userId,
+    input.userTz,
+    input.todayStart.toISOString(),
+    input.todayEnd.toISOString(),
+    input.until?.toISOString() ?? "",
+  ].join("|");
+  const running = inFlight.get(key);
+  if (running) return running;
+  const run = projectToday(input).finally(() => inFlight.delete(key));
+  inFlight.set(key, run);
+  return run;
+}
+
+async function projectToday(
+  input: ProjectTodayInput,
+): Promise<ProjectTodayIntakesResult> {
+  const { userId, userTz, todayStart, todayEnd, until } = input;
 
   // v1.39.1 (#1033) — a medication with intake tracking off keeps its
   // schedule rows as a record; nothing is projected from them.
@@ -100,34 +145,42 @@ export async function projectTodayIntakesAndRecompute(input: {
   // `scheduledFor` instant stays anchored to `windowStart` so it remains
   // byte-identical to the worker's RED-phase row and dedupes against the
   // `@@unique([userId, medicationId, scheduledFor, source])` index.
-  const now = new Date();
+  // Slot times on the window's own local day (its middle, on a 23- or 25-hour
+  // day too), so a window ahead of today projects its own slots.
+  const day = new Date((todayStart.getTime() + todayEnd.getTime()) / 2);
   const projected: Array<{ medicationId: string; scheduledFor: Date }> = [];
+
+  // Rolling cadence anchors off the last logged intake, scoped to
+  // `takenAt IS NOT NULL`: byte-identical to the reminder worker's baseline
+  // (`reminder-worker.ts`), so projector and worker resolve the same next-due
+  // instant and never mint divergent `(med, scheduledFor)` rows. One grouped
+  // read for every rolling medication, not one per medication.
+  const rollingIds = activeMedications
+    .filter((med) => med.schedules.some((s) => s.rollingIntervalDays !== null))
+    .map((med) => med.id);
+  const lastIntakes =
+    rollingIds.length === 0
+      ? []
+      : await prisma.medicationIntakeEvent.groupBy({
+          by: ["medicationId"],
+          // v1.7.0 sync — a tombstoned intake is no longer a taken dose, so
+          // it must not anchor the rolling-interval next-due computation.
+          where: {
+            userId,
+            medicationId: { in: rollingIds },
+            deletedAt: null,
+            takenAt: { not: null },
+          },
+          _max: { takenAt: true },
+        });
+  const lastIntakeByMedication = new Map(
+    lastIntakes.map((row) => [row.medicationId, row._max.takenAt]),
+  );
 
   for (const med of activeMedications) {
     if (med.schedules.length === 0) continue;
     const eraStart = liveEraStart(med.scheduleRevisions);
-
-    // Rolling cadence anchors off the last logged intake. One findFirst
-    // per medication, scoped to `takenAt IS NOT NULL` — byte-identical to
-    // the reminder worker's baseline (`reminder-worker.ts`), so projector
-    // and worker resolve the same next-due instant and never mint
-    // divergent `(med, scheduledFor)` rows.
-    let lastIntakeAt: Date | null = null;
-    if (med.schedules.some((s) => s.rollingIntervalDays !== null)) {
-      const lastIntake = await prisma.medicationIntakeEvent.findFirst({
-        // v1.7.0 sync — a tombstoned intake is no longer a taken dose, so
-        // it must not anchor the rolling-interval next-due computation.
-        where: {
-          userId,
-          medicationId: med.id,
-          deletedAt: null,
-          takenAt: { not: null },
-        },
-        orderBy: [{ takenAt: "desc" }, { id: "desc" }],
-        select: { takenAt: true },
-      });
-      lastIntakeAt = lastIntake?.takenAt ?? null;
-    }
+    const lastIntakeAt = lastIntakeByMedication.get(med.id) ?? null;
 
     const ctx = buildRecurrenceContext({
       medication: med,
@@ -158,8 +211,18 @@ export async function projectTodayIntakesAndRecompute(input: {
       for (const slotTime of slotTimes) {
         const [h, m] = slotTime.split(":").map(Number);
         if (!Number.isFinite(h) || !Number.isFinite(m)) continue;
-        const scheduledFor = localHmAsUtc(now, userTz, h, m);
+        const scheduledFor = localHmAsUtc(day, userTz, h, m);
+        if (until && scheduledFor > until) continue;
         if (isBeforeLiveEra(scheduledFor, eraStart)) continue;
+        if (
+          predatesMedication(
+            scheduledFor,
+            med,
+            schedule.rollingIntervalDays !== null,
+          )
+        ) {
+          continue;
+        }
         // #1280 — a course ended with "End course" expects nothing from
         // that instant on; the schedule still emits its earlier slots today.
         if (med.endedAt && scheduledFor >= med.endedAt) continue;
@@ -171,19 +234,25 @@ export async function projectTodayIntakesAndRecompute(input: {
     }
   }
 
+  const slotKeys = new Set(
+    projected.map((p) => `${p.medicationId}|${p.scheduledFor.toISOString()}`),
+  );
   if (projected.length === 0) {
-    return { projected: 0, backfilled: 0 };
+    return { projected: 0, backfilled: 0, slotKeys };
   }
 
   const existing = await prisma.medicationIntakeEvent.findMany({
     where: {
       userId,
       scheduledFor: { gte: todayStart, lt: todayEnd },
+      // Only a live row occupies a slot. An undone dose leaves a tombstone,
+      // and the slot it held is open again: it must come back as pending,
+      // or the today list and the dashboard count drop a dose that is still
+      // due. The unique index covers live rows only since migration 0121
+      // (since 0515 `medication_intake_events_user_med_slot_live_key`), so a
+      // fresh REMINDER row beside a tombstone cannot collide.
+      deletedAt: null,
     },
-    // v1.7.0 sync — intentionally NO `deletedAt: null` filter here. A
-    // tombstoned row still occupies its `(userId, medicationId,
-    // scheduledFor, source)` unique slot, so the backfill must treat it
-    // as present to avoid a P2002 collision when minting REMINDER rows.
     select: { medicationId: true, scheduledFor: true },
   });
   const existingKey = new Set(
@@ -195,7 +264,7 @@ export async function projectTodayIntakesAndRecompute(input: {
   );
 
   if (missing.length === 0) {
-    return { projected: projected.length, backfilled: 0 };
+    return { projected: projected.length, backfilled: 0, slotKeys };
   }
 
   await prisma.medicationIntakeEvent.createMany({
@@ -222,5 +291,48 @@ export async function projectTodayIntakesAndRecompute(input: {
     skipDuplicates: true,
   });
 
-  return { projected: projected.length, backfilled: missing.length };
+  return { projected: projected.length, backfilled: missing.length, slotKeys };
+}
+
+/**
+ * Put in place the rows of every dose a server-side consumer may act on
+ * before anyone reads the day: today's slots, and the next day's up to
+ * `now + aheadMs` once that reaches past local midnight. A consumer that
+ * starts something for a dose ahead of its time (the Live Activity pass, two
+ * hours ahead) needs the row to exist whether or not the person opened the
+ * list that day, and a dose just after midnight must not wait for midnight.
+ *
+ * The same projection as the today read, so both mint the same rows and
+ * neither duplicates the other. Idempotent; bounded to two local days.
+ * Nothing for an account pending deletion (its record is frozen) or with the
+ * Medications module off (no dose is expected from it, as the reminder
+ * worker reads it).
+ */
+export async function projectUpcomingIntakes(input: {
+  userId: string;
+  userTz: string;
+  now: Date;
+  aheadMs: number;
+}): Promise<void> {
+  const { userId, userTz, now } = input;
+  if (await pendingDeletionOf(userId)) return;
+  if (!(await isModuleEnabled(userId, "medications"))) return;
+  const until = new Date(now.getTime() + input.aheadMs);
+  const today = getUserTodayBounds(now, userTz);
+  const todayEnd = new Date(today.end.getTime() + 1);
+  await projectTodayIntakesAndRecompute({
+    userId,
+    userTz,
+    todayStart: today.start,
+    todayEnd,
+  });
+  if (until < todayEnd) return;
+  const next = getUserTodayBounds(todayEnd, userTz);
+  await projectTodayIntakesAndRecompute({
+    userId,
+    userTz,
+    todayStart: next.start,
+    todayEnd: new Date(next.end.getTime() + 1),
+    until,
+  });
 }

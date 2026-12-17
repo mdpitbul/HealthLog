@@ -6,8 +6,8 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { toastWrittenOutcome } from "@/components/outcome/outcome-toast";
 import { showErrorToast } from "@/lib/errors/error-toast";
 
-import { Label } from "@/components/ui/label";
-import { NativeSelect } from "@/components/ui/native-select";
+import { RowValueSelect } from "@/components/ui/row-value";
+import { SettingRow } from "@/components/ui/setting-row";
 import { useAuth } from "@/hooks/use-auth";
 import type { DateFormatPreference } from "@/lib/format-locale";
 import { DATE_FORMAT_OPTIONS, storeDateFormat } from "@/lib/date-format";
@@ -80,24 +80,24 @@ export function DateFormatSelect({
   }
 
   return (
-    <div className="space-y-2">
-      <Label htmlFor={id}>{t("settings.dateFormat.title")}</Label>
-      <NativeSelect
-        id={id}
-        data-testid="settings-date-format-select"
-        value={value}
-        disabled={!isAuthenticated || mutation.isPending}
-        onChange={(e) => handleSelect(e.target.value as DateFormatPreference)}
-      >
-        {DATE_FORMAT_OPTIONS.map((opt) => (
-          <option key={opt.value} value={opt.value}>
-            {t(opt.labelKey)}
-          </option>
-        ))}
-      </NativeSelect>
-      <p className="text-muted-foreground text-xs">
-        {t("settings.dateFormat.description")}
-      </p>
-    </div>
+    <SettingRow
+      label={t("settings.dateFormat.title")}
+      labelFor={id}
+      trailing={
+        <RowValueSelect
+          id={id}
+          data-testid="settings-date-format-select"
+          value={value}
+          disabled={!isAuthenticated || mutation.isPending}
+          onChange={(e) => handleSelect(e.target.value as DateFormatPreference)}
+        >
+          {DATE_FORMAT_OPTIONS.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              {t(opt.labelKey)}
+            </option>
+          ))}
+        </RowValueSelect>
+      }
+    />
   );
 }

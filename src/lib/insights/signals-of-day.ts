@@ -19,7 +19,13 @@ import {
   SAME_HOURS_TYPES,
 } from "@/lib/insights/derived/coincident-deviation";
 import { dayKeyAgeInDays } from "@/lib/insights/measurement-freshness";
-import type { MeasurementType } from "@/generated/prisma/client";
+import type {
+  MeasurementSource,
+  MeasurementType,
+} from "@/generated/prisma/client";
+import { pickCanonicalSourceRows } from "@/lib/analytics/source-priority";
+import { isSourceRankedType } from "@/lib/analytics/source-rank-sql";
+import { metricKeyForType } from "@/lib/measurements/cumulative-day-sum";
 import { dayValue } from "@/lib/measurements/day-mean";
 import { isPlausibleMetricValue } from "@/lib/measurements/value-domain";
 import {
@@ -28,6 +34,7 @@ import {
 } from "@/lib/measurements/vital-precision";
 import { userDayKey } from "@/lib/tz/format";
 import { wallClockInTz } from "@/lib/tz/wall-clock";
+import { mean } from "@/lib/stats/central";
 
 /**
  * v1.18.7 — one present-focused signal feeding the daily briefing. Every
@@ -252,12 +259,6 @@ function localSecondOfDay(at: Date, tz: string): number {
   return c.hour * 3600 + c.minute * 60 + c.second;
 }
 
-function mean(values: readonly number[]): number | null {
-  return values.length === 0
-    ? null
-    : values.reduce((s, v) => s + v, 0) / values.length;
-}
-
 /**
  * The signal for a type whose day mean depends on how much of the day has
  * passed (`SAME_HOURS_TYPES`). A fasting glucose reading at seven held against
@@ -374,6 +375,38 @@ function buildSameHoursSignal(
     emergingTrend,
     recentAnomaly,
     basis: "sameHours",
+  };
+}
+
+/**
+ * `byType` narrowed, for a type with a source ladder, to each day's
+ * ladder-winning source: the reading the metric page shows. Two devices
+ * reporting the same date (a ring through the night, a watch in the day)
+ * otherwise both counted, and whichever row sorted last became today's
+ * resting heart rate. Days are cut in the reader's zone.
+ */
+export function canonicalSignalRows<
+  T extends {
+    value: number;
+    measuredAt: Date;
+    source: MeasurementSource;
+    deviceType?: string | null;
+    type?: MeasurementType | null;
+  },
+>(
+  byType: (type: string) => T[],
+  sourcePriority: unknown,
+  tz: string,
+): (type: string) => T[] {
+  return (type) => {
+    const rows = byType(type);
+    const metricKey = metricKeyForType(type as MeasurementType);
+    if (!metricKey || !isSourceRankedType(type as MeasurementType)) {
+      return rows;
+    }
+    return pickCanonicalSourceRows(rows, metricKey, sourcePriority, (d) =>
+      userDayKey(d, tz),
+    ).canonicalRows;
   };
 }
 

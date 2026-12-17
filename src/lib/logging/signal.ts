@@ -1,6 +1,7 @@
 import { WideEventBuilder } from "./event-builder";
 import { getEvent } from "./context";
 import { emitIfSampled } from "./transports";
+import type { WideEvent } from "./types";
 
 /**
  * A failure that deserves its own log line, under its own action name.
@@ -23,8 +24,9 @@ import { emitIfSampled } from "./transports";
  * Levels: `error` for a real failure nobody downstream recovered from, `warn`
  * for one the code recovered from (a fallback answered, a degraded result was
  * served) or a refusal by design that an operator should still be able to
- * count. Nothing here is for `info`: an expected outcome belongs on the
- * request's own line.
+ * count. `emitSignal` is never `info`: an expected outcome belongs on the
+ * request's own line, or, when it has to be findable on its own, on an
+ * `emitOutcome` line.
  *
  * Never throws. A log line must not break the work it describes.
  */
@@ -36,12 +38,37 @@ export interface SignalInput {
   meta?: Record<string, unknown>;
   /** The caught value, when there is one. Only its type and message leave. */
   error?: unknown;
+  /**
+   * How long the work the line reports took, when the caller measured it.
+   * The line's own builder lives for no time at all, so its `duration_ms`
+   * read 0 on every signal, a ten-minute job included (#1404). Given, it is
+   * the line's `duration_ms`; not given, the line carries none.
+   */
+  durationMs?: number;
 }
 
 /** Longest error message a signal carries. */
 const MAX_MESSAGE_CHARS = 240;
 
 export function emitSignal(input: SignalInput): void {
+  emitLine(input);
+}
+
+/**
+ * One `info` line for an outcome an operator has to be able to find on its
+ * own, under its own action name: which provider and chain served an AI call
+ * (#1404). On the request's own line it sits beside whatever the request did
+ * last, under that action, and a sampled request line may not be written at
+ * all; a background-kind line always is (`sampler.ts`). Same shape and
+ * redaction as `emitSignal`, and it never throws either.
+ */
+export function emitOutcome(input: Omit<SignalInput, "level" | "error">): void {
+  emitLine({ ...input, level: "info" });
+}
+
+function emitLine(
+  input: Omit<SignalInput, "level"> & { level: SignalInput["level"] | "info" },
+): void {
   try {
     const event = new WideEventBuilder("background");
     const parent = getEvent();
@@ -63,9 +90,15 @@ export function emitSignal(input: SignalInput): void {
       const message = err instanceof Error ? err.message : String(err);
       event.addMeta("error_message", message.slice(0, MAX_MESSAGE_CHARS));
     }
-    event.elevateLevel(input.level);
+    if (input.level !== "info") event.elevateLevel(input.level);
     event.finish();
-    emitIfSampled(event.toJSON());
+    const line: Partial<WideEvent> = event.toJSON();
+    if (input.durationMs !== undefined && Number.isFinite(input.durationMs)) {
+      line.duration_ms = Math.round(input.durationMs);
+    } else {
+      delete line.duration_ms;
+    }
+    emitIfSampled(line as WideEvent);
   } catch {
     // A log line must never break the work it describes.
   }

@@ -82,6 +82,11 @@ export const AI_ROUTES: Readonly<Record<string, AiRouteEntry>> = {
     capabilities: ["documentAi"],
     why: "The preference is stored whatever AI says; the catch-up it queues follows the capability.",
   },
+  "src/app/api/record-settings/[family]/route.ts": {
+    kind: "mixed",
+    capabilities: ["documentAi"],
+    why: "A guardian's record settings are stored whatever AI says; only the document catch-up queued when automatic reading turns on follows the profile's capability.",
+  },
   "src/app/api/insights/chat/fenced/route.ts": {
     kind: "action",
     capabilities: ["coach", "documentAi"],
@@ -218,6 +223,8 @@ export const DATA_ROUTES: Readonly<Record<string, string>> = {
   "src/app/api/insights/ecg/route.ts":
     "Device recordings, list and live ingest: an upload is never refused because AI is off.",
   "src/app/api/insights/ecg/[id]/route.ts": "One device recording's waveform.",
+  "src/app/api/insights/ecg/by-external-ids/route.ts":
+    "Removes device recordings the phone reports deleted in Apple Health.",
   "src/app/api/insights/rhythm-events/route.ts":
     "The device's own flagged events, verbatim.",
   "src/app/api/insights/score-history/route.ts":
@@ -247,6 +254,8 @@ export const DATA_ROUTES: Readonly<Record<string, string>> = {
     "Baseline drift, computed over core vitals.",
   "src/app/api/insights/presence/route.ts":
     "Which Insights pages have data: counts and flags, no model text.",
+  "src/app/api/insights/context/route.ts":
+    "Medication changes, illness episodes and cycle phases for chart marks, read from the timeline lanes; no model text.",
   "src/app/api/insights/pulse/intraday/route.ts":
     "The day's pulse shape, a core vital.",
   "src/app/api/insights/patterns/route.ts": "Stored correlation statistics.",
@@ -255,6 +264,8 @@ export const DATA_ROUTES: Readonly<Record<string, string>> = {
   "src/app/api/daily/digest/route.ts":
     "The Today digest is data; its AI parts are masked by the loader through the capability resolver, never refused.",
   "src/app/api/daily/digest/dismiss/route.ts": "Dismissing a Today rail item.",
+  "src/app/api/daily/morning/route.ts":
+    "The morning read: one sentence by fixed rules and two cards, from the day's own readings; no model text.",
   "src/app/api/dashboard/snapshot/route.ts":
     "The dashboard is data; the briefing inside it is masked per read by the snapshot loader, never refused.",
   // Configuration and other non-AI routes in the insights tree.
@@ -266,6 +277,8 @@ export const DATA_ROUTES: Readonly<Record<string, string>> = {
     "A merge of medication events.",
   "src/app/api/insights/layout/route.ts": "The person's tile layout.",
   "src/app/api/insights/provider-chain/route.ts":
+    "AI configuration: editable while AI is unavailable, so it can be set up.",
+  "src/app/api/insights/provider-chains/route.ts":
     "AI configuration: editable while AI is unavailable, so it can be set up.",
   "src/app/api/insights/settings/route.ts":
     "AI configuration: editable while AI is unavailable, so it can be set up.",

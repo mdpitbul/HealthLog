@@ -48,6 +48,7 @@ vi.mock("@/hooks/use-auth", () => ({
 import { MentalWellbeing } from "@/components/mental-health/mental-wellbeing";
 import { MicronutrientsCard } from "@/components/insights/nutrients/micronutrients-card";
 import InsightsNutrientsPage from "@/app/insights/nutrients/page";
+import { MEAL_LIST_DAYS } from "@/components/insights/nutrients/meals-section";
 
 function makeClient() {
   return new QueryClient({
@@ -106,7 +107,7 @@ describe("mental wellbeing — screening history", () => {
     expect(html).toContain(en.common.retry);
     // The load-bearing assertion: the instrument cards' "not taken yet" copy
     // must NOT appear. That sentence is a claim about the user's record.
-    expect(html).not.toContain(mh.noResultYet);
+    expect(html).not.toContain(mh.card.neverTaken);
   });
 
   it("still renders the instrument cards when the record is genuinely empty", () => {
@@ -118,13 +119,13 @@ describe("mental wellbeing — screening history", () => {
 
     expect(html).not.toContain('data-slot="query-error-card"');
     // An honest empty record: the cards render and invite a first check-in.
-    expect(html).toContain(mh.noResultYet);
+    expect(html).toContain(mh.card.neverTaken);
   });
 
   it("shows neither the empty copy nor an error while the read is in flight", () => {
     const html = render(<MentalWellbeing />, makeClient());
     expect(html).not.toContain('data-slot="query-error-card"');
-    expect(html).not.toContain(mh.noResultYet);
+    expect(html).not.toContain(mh.card.neverTaken);
   });
 });
 
@@ -136,19 +137,20 @@ describe("micronutrients card", () => {
     await seedFailure(client, queryKeys.nutrientIntake(30));
     const html = render(<MicronutrientsCard />, client);
 
-    expect(html).toContain('data-slot="query-error-card"');
+    // Inside its own card the failure is an inset row, never a card in a card.
+    expect(html).toContain('data-slot="nutrients-micronutrients-error"');
+    expect(html).not.toContain('data-slot="query-error-card"');
     expect(html).toContain(mn.loadError);
     expect(html).toContain(en.common.retry);
-    expect(html).not.toContain(mn.emptyTitle);
+    expect(html).toContain('data-slot="nutrients-micronutrients-card"');
   });
 
-  it("still renders the empty state when the record is genuinely empty", () => {
+  it("renders nothing when the record genuinely has no micronutrients", () => {
     const client = makeClient();
     client.setQueryData(queryKeys.nutrientIntake(30), { nutrients: [] });
     const html = render(<MicronutrientsCard />, client);
 
-    expect(html).not.toContain('data-slot="query-error-card"');
-    expect(html).toContain(mn.emptyTitle);
+    expect(html).toBe("");
   });
 });
 
@@ -178,6 +180,8 @@ describe("/insights/nutrients page — overview read shares the micronutrients q
 
   it("still renders the honest empty state when the window genuinely has no rows", () => {
     const client = makeClient();
+    // Meals count as data on this page; an empty week keeps it empty.
+    client.setQueryData(queryKeys.meals(MEAL_LIST_DAYS), { meals: [] });
     client.setQueryData(queryKeys.nutrientIntake(30), {
       nutrients: [],
       lastAttempt: null,
@@ -189,6 +193,41 @@ describe("/insights/nutrients page — overview read shares the micronutrients q
     expect(html).not.toContain(np.lastAttemptTitle);
   });
 
+  // The token route is for a food tracker posting day totals. An account
+  // whose Android phone already syncs through HealthLog Sync is not sent to
+  // mint a token.
+  it("does not offer a token to a paired Android phone", () => {
+    const client = makeClient();
+    client.setQueryData(queryKeys.meals(MEAL_LIST_DAYS), { meals: [] });
+    client.setQueryData(queryKeys.nutrientIntake(30), {
+      nutrients: [],
+      lastAttempt: null,
+    });
+    client.setQueryData(queryKeys.authDevices(), {
+      devices: [{ platform: "web" }, { platform: "android" }],
+    });
+    const html = render(<InsightsNutrientsPage />, client);
+
+    expect(html).toContain(np.emptyTitle);
+    expect(html).not.toContain('data-slot="nutrients-empty-token-link"');
+  });
+
+  it("offers the token route when no Android phone is paired", () => {
+    const client = makeClient();
+    client.setQueryData(queryKeys.meals(MEAL_LIST_DAYS), { meals: [] });
+    client.setQueryData(queryKeys.nutrientIntake(30), {
+      nutrients: [],
+      lastAttempt: null,
+    });
+    client.setQueryData(queryKeys.authDevices(), {
+      devices: [{ platform: "web" }],
+    });
+    const html = render(<InsightsNutrientsPage />, client);
+
+    expect(html).toContain('data-slot="nutrients-empty-token-link"');
+    expect(html).not.toContain('data-slot="nutrients-empty-android"');
+  });
+
   // `GET /api/nutrients` returns `lastAttempt` non-null only when the window
   // is empty AND the most recent `nutrient.batch.ingest` audit row shows a
   // call that landed nothing — a batch CAN arrive and have every entry
@@ -197,6 +236,8 @@ describe("/insights/nutrients page — overview read shares the micronutrients q
   // raw wire code.
   it("names the sync attempt and its reason instead of the generic empty state", () => {
     const client = makeClient();
+    // Meals count as data on this page; an empty week keeps it empty.
+    client.setQueryData(queryKeys.meals(MEAL_LIST_DAYS), { meals: [] });
     client.setQueryData(queryKeys.nutrientIntake(30), {
       nutrients: [],
       lastAttempt: {
@@ -217,6 +258,8 @@ describe("/insights/nutrients page — overview read shares the micronutrients q
 
   it("falls back to the generic reason sentence for an unmapped code", () => {
     const client = makeClient();
+    // Meals count as data on this page; an empty week keeps it empty.
+    client.setQueryData(queryKeys.meals(MEAL_LIST_DAYS), { meals: [] });
     client.setQueryData(queryKeys.nutrientIntake(30), {
       nutrients: [],
       lastAttempt: {

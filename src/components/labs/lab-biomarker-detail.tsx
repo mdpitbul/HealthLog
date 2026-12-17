@@ -2,27 +2,15 @@
 
 import { useRecordCapabilities } from "@/hooks/use-record-capabilities";
 import { useEffect, useMemo, useState } from "react";
-import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   useInfiniteQuery,
-  useMutation,
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import {
-  ArrowRight,
-  FlaskConical,
-  FolderOpen,
-  ListOrdered,
-  Pencil,
-  Plus,
-} from "lucide-react";
-import { toast } from "sonner";
-import { showErrorToast } from "@/lib/errors/error-toast";
+import { FlaskConical, Plus } from "lucide-react";
 
-import { useAuth } from "@/hooks/use-auth";
-import { DeleteButton } from "@/components/data-list";
+import { LabDocumentsFoot } from "@/components/labs/lab-documents-foot";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { EmptyState } from "@/components/ui/empty-state";
@@ -34,10 +22,11 @@ import { InsightStatusCard } from "@/components/insights/insight-status-card";
 import { MetricStatStrip } from "@/components/insights/metric-stat-strip";
 import { useInsightBiomarkerAssessment } from "@/hooks/use-insight-status";
 import { useMounted } from "@/hooks/use-mounted";
-import { ApiError, apiDelete, apiGet } from "@/lib/api/api-fetch";
+import { ApiError, apiGet } from "@/lib/api/api-fetch";
 import { summarize, type DataSummary } from "@/lib/analytics/trends";
-import { BIOMARKER_CATALOG } from "@/lib/labs/biomarker-catalog";
+import { DESCRIBED_SEEDS } from "@/lib/labs/biomarker-catalog";
 import { useTranslations } from "@/lib/i18n/context";
+import { LabSourceLine } from "./lab-source-line";
 import {
   getFallbackMessages,
   loadMessages,
@@ -53,6 +42,8 @@ import { ChartSkeleton } from "@/components/charts/chart-skeleton";
 import { importWithRetry } from "@/lib/retry-import";
 
 import { BiomarkerAliases } from "./biomarker-aliases";
+import { BiomarkerHeaderActions } from "./biomarker-header-actions";
+import { LabLatestValues } from "./lab-latest-values";
 import { BiomarkerForm } from "./biomarker-form";
 import { LabForm } from "./lab-form";
 import { LabTrendCard } from "./lab-trend-card";
@@ -98,7 +89,6 @@ const READINGS_PAGE_SIZE = 200;
  * it. Mirrors the measurement-detail layout.
  */
 export function LabBiomarkerDetail({ biomarkerId }: { biomarkerId: string }) {
-  const { user } = useAuth();
   const { canWriteDomain, canManageDomain } = useRecordCapabilities();
   const canAddLab = canWriteDomain("labs");
   const canManageLabs = canManageDomain("labs");
@@ -140,7 +130,7 @@ export function LabBiomarkerDetail({ biomarkerId }: { biomarkerId: string }) {
   }, [enBundle]);
   const slugByName = useMemo(() => {
     const map = new Map<string, string>();
-    for (const seed of BIOMARKER_CATALOG) {
+    for (const seed of DESCRIBED_SEEDS) {
       const localized = t(`labs.catalog.${seed.slug}`).trim().toLowerCase();
       if (localized) map.set(localized, seed.slug);
       const canonical = enBundle
@@ -286,24 +276,6 @@ export function LabBiomarkerDetail({ biomarkerId }: { biomarkerId: string }) {
     ]);
   }
 
-  // v1.18.9 (#41/#3) — delete the biomarker directly from its detail page so
-  // a stray marker is removable without a Settings detour. This removes every
-  // reading under the marker along with it; the line here used to claim
-  // `onDelete: SetNull` kept them, which stopped being true when delete became
-  // a "drop this and its history" action. The confirmation dialog states it in
-  // all six locales, and Hide is the reversible alternative. On success,
-  // invalidate the catalog + result list and return to the labs surface.
-  const deleteMarker = useMutation({
-    mutationFn: () => apiDelete(`/api/biomarkers/${biomarkerId}`),
-    onSuccess: () => {
-      toast.success(t("labs.biomarker.deletedToast"));
-      void invalidateKeys(queryClient, labDependentKeys);
-      router.push("/labs");
-    },
-    onError: (failure) =>
-      showErrorToast(t("labs.biomarker.deleteError"), { cause: failure }),
-  });
-
   // v1.25.1 — the per-marker description leads the page, mirroring the metric
   // sub-pages' explainer caption. Resolve the catalog slug from the marker name
   // and fall back to the user's own `context`, then to a generic explainer so a
@@ -318,7 +290,7 @@ export function LabBiomarkerDetail({ biomarkerId }: { biomarkerId: string }) {
       ? marker.context.trim()
       : t("labs.detail.genericDescription");
 
-  // v1.25.1 — the error state keeps the heading + description and adds a
+  // v1.25.1 — the error state keeps the heading and its (i) and adds a
   // retry, mirroring the insights `SubPageShell` recovery affordance rather than
   // collapsing to a bare line with no context and no way back.
   // A merged marker is on its way to its target (see above), not failed.
@@ -327,7 +299,7 @@ export function LabBiomarkerDetail({ biomarkerId }: { biomarkerId: string }) {
       <div className="space-y-6">
         <PageHeader
           title={marker?.name ?? t("labs.detail.title")}
-          description={description}
+          info={description}
         />
         <QueryErrorCard
           error={markerError ? markerFailure : listFailure}
@@ -345,58 +317,32 @@ export function LabBiomarkerDetail({ biomarkerId }: { biomarkerId: string }) {
     <div className="space-y-6">
       <PageHeader
         title={marker?.name ?? <Skeleton className="h-7 w-32" />}
-        description={description}
+        // What the marker is, and its unit and panel, one tap away: a title
+        // and one line on the page (ui-standards §17).
+        info={
+          marker ? (
+            <>
+              <span className="block">{description}</span>
+              {marker.unit ? (
+                <span className="text-muted-foreground mt-1 block">
+                  {labUnitLabel(marker.unit, t)}
+                  {marker.panel ? `, ${marker.panel}` : ""}
+                </span>
+              ) : null}
+            </>
+          ) : undefined
+        }
         actions={
           <>
-            {/* v1.25.3 — header control cluster, left → right:
-              Delete · Edit · Show-all-values · Add. The icon controls share one
-              ghost-icon treatment (the target-range editing lives inside the
-              full marker editor behind the pencil, so the separate range
-              control was dropped). */}
-            <DeleteButton
-              domain="labs"
-              onConfirm={() => deleteMarker.mutate()}
-              title={t("labs.biomarker.deleteConfirmTitle")}
-              description={t("labs.biomarker.deleteConfirmDescription")}
-              confirmLabel={t("labs.biomarker.delete")}
-              triggerTitle={t("labs.biomarker.delete")}
-              className="min-h-11 min-w-11 sm:min-h-9 sm:min-w-9"
-              iconClassName="h-4 w-4"
-            />
+            {/* Edit, then Delete inside the overflow menu, away from the
+              thumb (`BiomarkerHeaderActions`). */}
             {canManageLabs && (
-              <Button
-                variant="ghost"
-                size="icon"
-                className="min-h-11 min-w-11 sm:min-h-9 sm:min-w-9"
-                onClick={() => setEditOpen(true)}
-                disabled={!marker}
-                aria-label={t("labs.biomarker.edit")}
-                title={t("labs.biomarker.edit")}
-              >
-                <Pencil className="h-4 w-4" />
-              </Button>
+              <BiomarkerHeaderActions
+                biomarkerId={biomarkerId}
+                canEdit={!!marker}
+                onEdit={() => setEditOpen(true)}
+              />
             )}
-            {/* "Show all readings" mirrors the metric sub-pages' `<SubPageShell>`
-              control. The full reading feed lives on
-              `/labs/[biomarkerId]/values`; the detail page keeps the
-              numbers-first spine. */}
-            {readings.length > 0 ? (
-              <Button
-                asChild
-                variant="ghost"
-                size="icon"
-                data-slot="lab-show-all-values"
-                className="min-h-11 min-w-11 sm:min-h-9 sm:min-w-9"
-              >
-                <Link
-                  href={`/labs/${biomarkerId}/values`}
-                  aria-label={t("insights.subPage.showAllValues")}
-                  title={t("insights.subPage.showAllValues")}
-                >
-                  <ListOrdered className="h-4 w-4" aria-hidden="true" />
-                </Link>
-              </Button>
-            ) : null}
             {/* v1.36.x — entering a result is an admitted delegated write;
               renaming or removing the marker is not. */}
             {canAddLab && (
@@ -417,35 +363,10 @@ export function LabBiomarkerDetail({ biomarkerId }: { biomarkerId: string }) {
         }
       />
 
-      {/* Unit + panel are meta about the marker, not its explainer, so they
-          read below the header block rather than competing with it for the
-          one description line every page header carries. */}
-      {marker?.unit ? (
-        <p className="text-muted-foreground text-sm">
-          {labUnitLabel(marker.unit, t)}
-          {marker.panel ? ` · ${marker.panel}` : ""}
-        </p>
-      ) : null}
-
-      {/* v1.43 — the other spellings this marker answers to. */}
-      {marker ? (
-        <BiomarkerAliases marker={marker} canEdit={canManageLabs} />
-      ) : null}
-
-      {/* Bridge to the source report PDFs. There is no per-value document
-          relation in the data model yet, so this links to the vault filtered
-          to lab-result documents rather than the exact scan behind one value.
-          Only when the documents module is enabled. */}
-      {user?.modules?.inboundDocuments ? (
-        <Link
-          href="/documents?kind=LAB_RESULT"
-          data-slot="lab-biomarker-documents-link"
-          className="text-muted-foreground hover:text-foreground focus-visible:ring-ring/50 inline-flex items-center gap-1.5 rounded-md text-sm transition-colors focus-visible:ring-[3px] focus-visible:outline-none"
-        >
-          <FolderOpen className="size-4" aria-hidden="true" />
-          {t("labs.documentsLink")}
-          <ArrowRight className="size-3.5" aria-hidden="true" />
-        </Link>
+      {/* v1.43 — the other spellings this marker answers to. Editing them
+          lives in the edit sheet; a reader who may not edit sees them here. */}
+      {marker && !canManageLabs ? (
+        <BiomarkerAliases marker={marker} canEdit={false} />
       ) : null}
 
       {isLoading ? (
@@ -458,9 +379,8 @@ export function LabBiomarkerDetail({ biomarkerId }: { biomarkerId: string }) {
         <Card>
           <CardContent>
             <EmptyState
-              icon={<FlaskConical className="size-6" />}
+              variant="plain"
               title={t("labs.detail.emptyTitle")}
-              description={t("labs.detail.emptyDescription")}
               action={
                 canAddLab ? (
                   <Button onClick={() => setAddOpen(true)}>
@@ -474,34 +394,45 @@ export function LabBiomarkerDetail({ biomarkerId }: { biomarkerId: string }) {
       ) : isQualitative ? (
         // Qualitative marker — no numeric strip / chart. Show the latest
         // result text on its own simple line, no unit, no range badge.
-        <Card>
-          <CardContent className="space-y-1">
-            <p className="text-muted-foreground text-xs">
-              {t("labs.detail.latestResult")}
-            </p>
-            <p className="text-2xl font-bold">{latest?.valueText ?? ""}</p>
-          </CardContent>
-        </Card>
-      ) : (
         <>
-          {/* Numbers-first stat strip — Min / Max / Median / Mean over the
-              numeric readings, mirroring the metric sub-pages. */}
-          <MetricStatStrip
-            summary={summary}
-            unit={labUnitText(marker?.unit ?? latest?.unit)}
-            seriesLabel={marker?.name}
-            icon={FlaskConical}
-          />
           <Card>
-            <CardContent>
-              <LabBiomarkerChart
-                readings={readings}
-                unit={labUnitText(marker?.unit ?? latest?.unit)}
-                lowerBound={marker?.lowerBound ?? null}
-                upperBound={marker?.upperBound ?? null}
-              />
+            <CardContent className="space-y-1">
+              <p className="text-muted-foreground text-xs">
+                {t("labs.detail.latestResult")}
+              </p>
+              <p className="text-2xl font-bold">{latest?.valueText ?? ""}</p>
+              {latest ? <LabSourceLine source={latest.source} /> : null}
             </CardContent>
           </Card>
+          <LabLatestValues readings={readings} biomarkerId={biomarkerId} />
+        </>
+      ) : (
+        <>
+          {/* Numbers-first stat strip and the chart, from the second
+              reading on: over one reading the strip said the same value
+              four times and the chart drew one dot in 340 px. The single
+              value stands in the latest-values card below. */}
+          {numericReadings.length > 1 ? (
+            <>
+              <MetricStatStrip
+                summary={summary}
+                unit={labUnitText(marker?.unit ?? latest?.unit)}
+                seriesLabel={marker?.name}
+                icon={FlaskConical}
+              />
+              <Card>
+                <CardContent>
+                  <LabBiomarkerChart
+                    readings={readings}
+                    unit={labUnitText(marker?.unit ?? latest?.unit)}
+                    lowerBound={marker?.lowerBound ?? null}
+                    upperBound={marker?.upperBound ?? null}
+                  />
+                </CardContent>
+              </Card>
+            </>
+          ) : null}
+          <LabLatestValues readings={readings} biomarkerId={biomarkerId} />
           <LabTrendCard
             trend={marker?.trend}
             unit={labUnitText(marker?.unit ?? latest?.unit)}
@@ -530,6 +461,8 @@ export function LabBiomarkerDetail({ biomarkerId }: { biomarkerId: string }) {
           preparing={assessment?.preparing ?? false}
         />
       ) : null}
+
+      <LabDocumentsFoot slot="lab-biomarker-documents-link" />
 
       <ResponsiveSheet
         open={addOpen}
@@ -562,12 +495,16 @@ export function LabBiomarkerDetail({ biomarkerId }: { biomarkerId: string }) {
         }
       >
         {marker ? (
-          <BiomarkerForm
-            existing={marker}
-            footerSlot={editFooterEl}
-            onSuccess={afterEditMarker}
-            onCancel={() => setEditOpen(false)}
-          />
+          <div className="space-y-6">
+            <BiomarkerForm
+              existing={marker}
+              footerSlot={editFooterEl}
+              onSuccess={afterEditMarker}
+              onCancel={() => setEditOpen(false)}
+            />
+            {/* Saves on its own, like it did on the page. */}
+            <BiomarkerAliases marker={marker} canEdit />
+          </div>
         ) : null}
       </ResponsiveSheet>
     </div>

@@ -1,6 +1,18 @@
 #!/bin/sh
 set -e
 
+# ── Secrets from files ───────────────────────────────────────
+# Every secret can come from a file named by `<NAME>_FILE` (Docker secrets, a
+# Vault agent; docs/self-hosting/secrets.md). Resolved first, so the
+# checks below and every process after them see plain variables. The script
+# hands `export NAME='…'` lines over on descriptor 3 only, never on stdout or
+# stderr, and unsets each `_FILE` variable it read. A file that cannot be
+# read, an empty one, or a value that disagrees with `<NAME>` stops the boot
+# with the variable named.
+secret_exports="$(node scripts/secret-files.mjs export 3>&1 1>&2)" || exit 1
+eval "$secret_exports"
+unset secret_exports
+
 # ── Validate required env vars ───────────────────────────────
 # We do this in the entrypoint instead of in docker-compose.yml's
 # environment block (which used to use the ${VAR:?error} syntax)
@@ -94,7 +106,44 @@ node scripts/pending-migrations.mjs || true
 # without the backups volume): a warning, and the boot goes on. A kept
 # directory and a failed dump: the boot stops here, before anything is
 # migrated.
-if ! node scripts/db-dump.mjs pre-migration; then
+#
+# Exit 3 is the dump that cannot be taken at all: the database server's major
+# is newer than this image's pg_dump (#1431). A restart does not change that,
+# and with `restart: unless-stopped` an immediate exit came straight back into
+# the same error every few seconds. So the reason is said once, and the
+# entrypoint waits ten minutes (inside the healthcheck's start period) before
+# it exits; `docker stop` ends the wait at once.
+# Before the dump: a migration that failed on an earlier start and is still on
+# record makes `migrate deploy` refuse (P3009), so a dump taken now is written
+# for nothing, on every restart. A failed migration written to be re-run, whose
+# log shows a lock timeout, a deadlock or a lost connection, is marked rolled
+# back here, once. Any other is named with the command that clears it (exit 4),
+# and the boot waits as below instead of restarting into the same refusal.
+precheck_status=0
+NODE_PATH=/opt/prisma-cli/node_modules \
+  node scripts/migrate-deploy.mjs --precheck || precheck_status=$?
+if [ "$precheck_status" -eq 4 ]; then
+  echo "HealthLog: waiting 10 minutes before exiting, so a restart policy does not restart into the same refusal. docker stop ends the wait." >&2
+  trap 'kill "$wait_pid" 2>/dev/null; exit 4' TERM INT
+  sleep 600 &
+  wait_pid=$!
+  wait "$wait_pid" || true
+  exit 4
+elif [ "$precheck_status" -ne 0 ]; then
+  exit "$precheck_status"
+fi
+dump_status=0
+node scripts/db-dump.mjs pre-migration || dump_status=$?
+if [ "$dump_status" -eq 3 ]; then
+  echo "HealthLog: ERROR — not migrating: this image's PostgreSQL client cannot dump this database server (see above). Nothing was changed." >&2
+  echo "HealthLog: to migrate without a dump this once, set DB_BACKUP_BEFORE_MIGRATE=false; the nightly dumps fail until the client and the server match." >&2
+  echo "HealthLog: waiting 10 minutes before exiting, so a restart policy does not restart into the same error. docker stop ends the wait." >&2
+  trap 'kill "$wait_pid" 2>/dev/null; exit 1' TERM INT
+  sleep 600 &
+  wait_pid=$!
+  wait "$wait_pid" || true
+  exit 1
+elif [ "$dump_status" -ne 0 ]; then
   echo "HealthLog: ERROR — not migrating without the dump. Free disk space or fix the error above and start again." >&2
   echo "HealthLog: to migrate without a dump this once, set DB_BACKUP_BEFORE_MIGRATE=false." >&2
   exit 1

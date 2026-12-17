@@ -21,6 +21,17 @@ vi.mock("@/lib/auth/audit", () => ({
   auditLog: vi.fn(async () => undefined),
 }));
 
+// The read-merge-write runs under the account's row lock; here the
+// transaction client is the mocked one.
+vi.mock("@/lib/user-row-lock", async () => {
+  const { prisma } = await import("@/lib/db");
+  return {
+    withUserRowLock: (_userId: string, fn: (tx: unknown) => unknown) =>
+      fn(prisma),
+    lockUserRow: async () => {},
+  };
+});
+
 vi.mock("@/lib/db", () => ({
   prisma: {
     user: {
@@ -90,7 +101,7 @@ import {
   type DashboardLayout,
   type DashboardLayoutWithToken,
 } from "@/lib/dashboard-layout";
-import { PRIORITY_ITEM_KINDS } from "@/lib/daily/priority-item";
+import { HERO_ITEM_KINDS } from "@/lib/daily/priority-item";
 import { auditLog } from "@/lib/auth/audit";
 
 const SESSION_OK = {
@@ -155,7 +166,14 @@ describe("PUT /api/dashboard/widgets — 422 multi-issue envelope (v1.4.42 W2)",
     // Every issue carries exactly path / code / message — issue.params
     // never leaks (it may echo the offending user input for some codes).
     for (const issue of body.details.issues) {
-      expect(Object.keys(issue).sort()).toEqual(["code", "message", "path"]);
+      expect(
+        // The declared bounds of a size issue come from the schema.
+        Object.keys(issue)
+          .filter(
+            (k) => !["minimum", "maximum", "inclusive", "origin"].includes(k),
+          )
+          .sort(),
+      ).toEqual(["code", "message", "path"]);
     }
   });
 
@@ -234,7 +252,14 @@ describe("PUT /api/dashboard/widgets — 422 multi-issue envelope (v1.4.42 W2)",
     expect(Array.isArray(issues)).toBe(true);
     expect(issues.length).toBeGreaterThanOrEqual(2);
     for (const issue of issues) {
-      expect(Object.keys(issue).sort()).toEqual(["code", "message", "path"]);
+      expect(
+        // The declared bounds of a size issue come from the schema.
+        Object.keys(issue)
+          .filter(
+            (k) => !["minimum", "maximum", "inclusive", "origin"].includes(k),
+          )
+          .sort(),
+      ).toEqual(["code", "message", "path"]);
     }
   });
 
@@ -710,7 +735,7 @@ describe("dashboard widgets — hero-content visibility persistence", () => {
       makeReq({
         version: 1,
         widgets: DEFAULT_DASHBOARD_LAYOUT.widgets,
-        enabledHeroItemKinds: [...PRIORITY_ITEM_KINDS].reverse(),
+        enabledHeroItemKinds: [...HERO_ITEM_KINDS].reverse(),
       }),
     );
     expect(res.status).toBe(200);
@@ -764,7 +789,7 @@ describe("dashboard widgets — optimistic concurrency (issue #581)", () => {
       chartOverlayPrefs: {},
       selectedScoreRings: ["MED_COMPLIANCE"],
       heroRingOrder: ["HEALTH_SCORE", "MED_COMPLIANCE"],
-      enabledHeroItemKinds: [...PRIORITY_ITEM_KINDS],
+      enabledHeroItemKinds: [...HERO_ITEM_KINDS],
       ...(baseUpdatedAt !== undefined ? { baseUpdatedAt } : {}),
     };
   }
@@ -775,7 +800,7 @@ describe("dashboard widgets — optimistic concurrency (issue #581)", () => {
     vi.mocked(prisma.user.updateMany).mockResolvedValue({ count: 1 } as never);
     // The post-write token read.
     vi.mocked(prisma.user.findUnique).mockResolvedValue({
-      updatedAt: advanced,
+      dashboardWidgetsRevisedAt: advanced,
     } as never);
 
     const res = await callPut(makeReq(fullLayoutBody(base.toISOString())));
@@ -784,9 +809,11 @@ describe("dashboard widgets — optimistic concurrency (issue #581)", () => {
     // Wrote conditionally on the exact base token — never unconditionally.
     expect(prisma.user.updateMany).toHaveBeenCalledTimes(1);
     const whereArg = vi.mocked(prisma.user.updateMany).mock.calls[0]?.[0]
-      ?.where as { id: string; updatedAt: Date };
+      ?.where as { id: string; dashboardWidgetsRevisedAt: Date };
     expect(whereArg.id).toBe("user-1");
-    expect((whereArg.updatedAt as Date).toISOString()).toBe(base.toISOString());
+    expect((whereArg.dashboardWidgetsRevisedAt as Date).toISOString()).toBe(
+      base.toISOString(),
+    );
     expect(prisma.user.update).not.toHaveBeenCalled();
 
     // The response echoes the advanced token so the client can rebase.
@@ -832,7 +859,7 @@ describe("dashboard widgets — optimistic concurrency (issue #581)", () => {
       dashboardWidgetsJson: null,
     } as never);
     vi.mocked(prisma.user.update).mockResolvedValue({
-      updatedAt: new Date("2026-07-24T11:00:00.000Z"),
+      dashboardWidgetsRevisedAt: new Date("2026-07-24T11:00:00.000Z"),
     } as never);
 
     const res = await callPut(makeReq(fullLayoutBody()));
@@ -874,7 +901,9 @@ describe("DELETE /api/dashboard/widgets — web-owned reset scope", () => {
     transactionUser.findUnique.mockResolvedValue({
       dashboardWidgetsJson: stored,
     });
-    transactionUser.update.mockResolvedValue({ updatedAt: advanced });
+    transactionUser.update.mockResolvedValue({
+      dashboardWidgetsRevisedAt: advanced,
+    });
 
     const res = await callDelete();
     expect(res.status).toBe(200);
@@ -894,9 +923,9 @@ describe("DELETE /api/dashboard/widgets — web-owned reset scope", () => {
 
     const updateArg = transactionUser.update.mock.calls[0]?.[0] as {
       data: { dashboardWidgetsJson: DashboardLayout };
-      select: { updatedAt: true };
+      select: { dashboardWidgetsRevisedAt: true };
     };
-    expect(updateArg.select).toEqual({ updatedAt: true });
+    expect(updateArg.select).toEqual({ dashboardWidgetsRevisedAt: true });
     const persisted = updateArg.data.dashboardWidgetsJson;
     expect(persisted.widgets).toEqual(DEFAULT_DASHBOARD_LAYOUT.widgets);
     expect(
@@ -925,7 +954,7 @@ describe("DELETE /api/dashboard/widgets — web-owned reset scope", () => {
 
     const body = (await res.json()) as { data: DashboardLayoutWithToken };
     expect(body.data.widgets).toEqual(DEFAULT_DASHBOARD_LAYOUT.widgets);
-    expect(body.data.enabledHeroItemKinds).toEqual([...PRIORITY_ITEM_KINDS]);
+    expect(body.data.enabledHeroItemKinds).toEqual([...HERO_ITEM_KINDS]);
     expect(body.data.comparisonBaseline).toBe("lastYear");
     expect(body.data.chartOverlayPrefs).toEqual(persisted.chartOverlayPrefs);
     expect(body.data.selectedScoreRings).toEqual(persisted.selectedScoreRings);
@@ -1165,5 +1194,73 @@ describe("a toggle that cannot do anything is not offered", () => {
 
     expect((await getBody()).data.unavailableWidgetIds).toBeUndefined();
     expect(prisma.measurement.findFirst).not.toHaveBeenCalled();
+  });
+});
+
+describe("dashboard widgets — a pin survives a client that does not know it", () => {
+  const stored = (): DashboardLayout =>
+    serializeDashboardLayout({
+      version: 1,
+      widgets: [
+        { id: "weight", visible: true, tileVisible: true, order: 0 },
+        {
+          id: "sleep",
+          visible: false,
+          tileVisible: true,
+          order: 1,
+          pinned: true,
+        },
+      ],
+    });
+  type FoundUser = Awaited<ReturnType<typeof prisma.user.findUnique>>;
+  type UpdatedUser = Awaited<ReturnType<typeof prisma.user.update>>;
+  const mockStoredLayout = () => {
+    vi.mocked(prisma.user.findUnique).mockResolvedValue({
+      dashboardWidgetsJson: stored(),
+    } as unknown as FoundUser);
+    vi.mocked(prisma.user.update).mockResolvedValue({} as UpdatedUser);
+  };
+  const putWidgets = (sleep: Record<string, unknown>) =>
+    callPut(
+      makeReq({
+        version: 1,
+        // A layout save from an app build that predates the pin: the same
+        // widgets, reordered, without the field.
+        widgets: [
+          {
+            id: "sleep",
+            visible: false,
+            tileVisible: true,
+            order: 0,
+            ...sleep,
+          },
+          { id: "weight", visible: true, tileVisible: true, order: 1 },
+        ],
+      }),
+    );
+  const persistedSleep = () => {
+    const updateArg = vi.mocked(prisma.user.update).mock
+      .calls[0]?.[0] as unknown as {
+      data: { dashboardWidgetsJson: DashboardLayout };
+    };
+    return updateArg.data.dashboardWidgetsJson.widgets.find(
+      (w) => w.id === "sleep",
+    );
+  };
+
+  it("keeps the stored pin when a widget arrives without `pinned`", async () => {
+    mockStoredLayout();
+
+    const res = await putWidgets({});
+    expect(res.status).toBe(200);
+    expect(persistedSleep()?.pinned).toBe(true);
+  });
+
+  it("unpins when the client says so", async () => {
+    mockStoredLayout();
+
+    const res = await putWidgets({ pinned: false });
+    expect(res.status).toBe(200);
+    expect(persistedSleep()?.pinned).toBeUndefined();
   });
 });

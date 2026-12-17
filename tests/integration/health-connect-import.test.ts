@@ -25,11 +25,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { countStatements } from "./query-counter";
 import { getPrismaClient, truncateAllTables } from "./setup";
 import {
   buildHealthConnectFixture,
   zipHealthConnectDb,
 } from "../fixtures/health-connect/build-fixture";
+import {
+  expectPrototypesUntouched,
+  snapshotPrototypes,
+} from "../property/prototype-keys";
 import { importHealthConnectExport } from "@/lib/import/health-connect/import";
 import { runDenseIntradayRetention } from "@/lib/measurements/dense-intraday-retention";
 import {
@@ -129,6 +134,8 @@ describe("Health Connect import, mapping", () => {
     expect(await countBy(user.id)).toEqual({
       WEIGHT: 8,
       BODY_FAT: 4,
+      TOTAL_BODY_WATER: 4,
+      BONE_MASS: 4,
       LEAN_BODY_MASS: 4,
       BLOOD_PRESSURE_SYS: 4,
       BLOOD_PRESSURE_DIA: 4,
@@ -198,7 +205,10 @@ describe("Health Connect import, mapping", () => {
         ["other", "HEALTH_CONNECT", 1800],
       ],
     );
-    expect(workouts[1].metadata).toEqual({ healthConnectExerciseType: 999 });
+    expect(workouts[1].metadata).toEqual({
+      healthConnectExerciseType: 999,
+      healthConnectExerciseTypeScheme: "platform",
+    });
 
     const logs = await prisma.cycleDayLog.findMany({
       where: { userId: user.id },
@@ -215,7 +225,10 @@ describe("Health Connect import, mapping", () => {
       where: { userId: user.id },
       select: { nutrient: true, amount: true, unit: true, source: true },
     });
-    expect(nutrients).toHaveLength(4 * 5);
+    // Water from the hydration records; the rest derived from the meals,
+    // energy and protein included (#1116): seven codes over four days.
+    expect(nutrients).toHaveLength(4 * 7);
+    expect(nutrients.some((n) => n.nutrient === "energy")).toBe(true);
     expect(nutrients.find((n) => n.nutrient === "water")).toMatchObject({
       amount: 750,
       unit: "ml",
@@ -313,6 +326,41 @@ describe("Health Connect import, mapping", () => {
   });
 });
 
+describe("Health Connect import, day totals", () => {
+  /** The single-reading reconciler's own savepoint, once per reading it settles. */
+  const perReading = (statements: string[]) =>
+    statements.filter((sql) =>
+      sql.startsWith("SAVEPOINT measurement_identity_reconcile"),
+    ).length;
+
+  it("writes and re-writes a day's total in sets, not one reading at a time", async () => {
+    const prisma = getPrismaClient();
+    const user = await createUser("hc-day-totals");
+    const { path } = fixtureDb("day-totals", { days: 60, endUtc: today });
+    const args = {
+      prisma,
+      dbPath: path,
+      userId: user.id,
+      userTimezone: "Europe/Berlin",
+      connectedIntegrations: [],
+    } as const;
+
+    // Each day total used to be its own transaction through the reconciler.
+    const first = await countStatements(() => importHealthConnectExport(args));
+    expect(first.result.perType.ACTIVITY_STEPS.inserted).toBeGreaterThan(50);
+    expect(perReading(first.statements)).toBe(0);
+
+    // Every stored total now differs from the export: each is overwritten.
+    const steps = await prisma.measurement.updateMany({
+      where: { userId: user.id, type: "ACTIVITY_STEPS" },
+      data: { value: { increment: 1 } },
+    });
+    const again = await countStatements(() => importHealthConnectExport(args));
+    expect(again.result.perType.ACTIVITY_STEPS.updated).toBe(steps.count);
+    expect(perReading(again.statements)).toBe(0);
+  });
+});
+
 describe("Health Connect import, duplicates from other paths", () => {
   it("leaves out the apps of connected integrations", async () => {
     const prisma = getPrismaClient();
@@ -323,7 +371,7 @@ describe("Health Connect import, duplicates from other paths", () => {
       dbPath: path,
       userId: user.id,
       userTimezone: "Europe/Berlin",
-      connectedIntegrations: ["withings", "fitbit"],
+      connectedIntegrations: ["withings", "googleHealth"],
     });
     const counts = await countBy(user.id);
     // Only the Health Connect app's own weighings; the scale's are skipped.
@@ -336,6 +384,36 @@ describe("Health Connect import, duplicates from other paths", () => {
     expect(counts.ACTIVITY_STEPS).toBe(2);
     expect(result.perApp["com.withings.wiscale2"].leftOut).toBe(true);
     expect(result.skipped.connected_integration).toBeGreaterThan(0);
+  });
+
+  it("counts an app named like a prototype key as an app and writes nothing onto shared prototypes", async () => {
+    const prisma = getPrismaClient();
+    const user = await createUser("hc-proto-pkg");
+    const { path } = fixtureDb("proto-pkg", { days: 2, endUtc: today });
+    const db = new DatabaseSync(path);
+    db.prepare(
+      "UPDATE application_info_table SET package_name = ? WHERE row_id = ?",
+    ).run("__proto__", 2);
+    db.prepare(
+      "UPDATE application_info_table SET package_name = ? WHERE row_id = ?",
+    ).run("constructor", 3);
+    db.close();
+    const before = snapshotPrototypes();
+
+    const result = await importHealthConnectExport({
+      prisma,
+      dbPath: path,
+      userId: user.id,
+      userTimezone: "Europe/Berlin",
+      connectedIntegrations: [],
+    });
+
+    expectPrototypesUntouched(before);
+    expect(Object.hasOwn(result.perApp, "__proto__")).toBe(true);
+    expect(Object.hasOwn(result.perApp, "constructor")).toBe(true);
+    expect(result.perApp["__proto__"]!.records).toBeGreaterThan(0);
+    expect(result.perApp["constructor"]!.records).toBeGreaterThan(0);
+    expect(Object.keys(await countBy(user.id)).length).toBeGreaterThan(0);
   });
 
   it("finds the connected integrations of the account", async () => {

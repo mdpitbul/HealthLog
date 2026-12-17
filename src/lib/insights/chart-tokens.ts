@@ -110,6 +110,7 @@ export const ALLOWED_CHART_TOKENS = [
   "metric:SLEEP_EFFICIENCY",
   "metric:SLEEP_CONSISTENCY",
   "metric:SLEEP_NEED",
+  "metric:SLEEP_DEBT",
   "metric:ENERGY_EXPENDITURE_KJ",
   // v1.12.8 — WHOOP cycle + sleep coverage completion. Continuous daily
   // series, so each carries a `metric:<TYPE>` token and renders through the
@@ -160,6 +161,30 @@ export const ALLOWED_CHART_TOKENS = [
   "metric:PAIN_NRS",
   "metric:WAIST_CIRCUMFERENCE",
   "metric:WAIST_TO_HEIGHT",
+  // Apple Health ingest v2. Charted through the generic series
+  // renderer; the low-cardio-fitness notification is an EVENT class, and
+  // the two menopause category states (`STATE_MEASUREMENT_TYPES`) are
+  // codepoints rather than magnitudes, so neither carries a token.
+  "metric:INSULIN_DELIVERY",
+  "metric:INHALER_USAGE",
+  "metric:FEV1",
+  "metric:FVC",
+  "metric:PEAK_EXPIRATORY_FLOW",
+  // Apple effort: the logged 0–10 score, the watch's estimate, and a
+  // MET-like intensity rate. Separate series, so a chart of one does not
+  // average in the other.
+  "metric:WORKOUT_EFFORT_SCORE",
+  "metric:ESTIMATED_WORKOUT_EFFORT_SCORE",
+  "metric:PHYSICAL_EFFORT",
+  // Apple sport quantities (#1415). One series per type.
+  "metric:CYCLING_DISTANCE",
+  "metric:ROWING_DISTANCE",
+  "metric:ROWING_SPEED",
+  "metric:RUNNING_SPEED",
+  "metric:RUNNING_POWER",
+  "metric:RUNNING_GROUND_CONTACT_TIME",
+  "metric:RUNNING_VERTICAL_OSCILLATION",
+  "metric:RUNNING_STRIDE_LENGTH",
 ] as const;
 
 export type ChartToken = (typeof ALLOWED_CHART_TOKENS)[number];

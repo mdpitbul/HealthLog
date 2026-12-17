@@ -51,6 +51,7 @@ import {
   restoreLabResults,
 } from "@/lib/export/labs-backup";
 import { restoreLifeEventsData } from "@/lib/export/life-events-backup";
+import { restoreFhirImportLedger } from "@/lib/export/fhir-import-ledger-backup";
 import {
   clearMeasurementRollups,
   clearMeasurements,
@@ -69,7 +70,9 @@ import {
 } from "@/lib/export/mood-restore";
 import { clearNotificationChannels } from "@/lib/export/notification-channels-backup";
 import {
+  clearMealEntries,
   clearNutrientDays,
+  restoreMealEntries,
   restoreNutrientDays,
 } from "@/lib/export/nutrients-backup";
 import { restoreOnboardingData } from "@/lib/export/onboarding-backup";
@@ -79,8 +82,13 @@ import { restoreRemindersData } from "@/lib/export/reminders-backup";
 import type { RestoreContext } from "@/lib/export/restore-context";
 import { restoreSensitiveData } from "@/lib/export/sensitive-backup";
 import { restoreSymptomsData } from "@/lib/export/symptoms-backup";
+import { restoreSeizuresData } from "@/lib/export/seizures-backup";
 import { restoreVaccinationsData } from "@/lib/export/vaccinations-backup";
-import { restoreVisitsData } from "@/lib/export/visits-backup";
+import { restoreImagingData } from "@/lib/export/imaging-backup";
+import {
+  restoreVisitsData,
+  withRestoredLabIds,
+} from "@/lib/export/visits-backup";
 import { clearWorkouts, restoreWorkouts } from "@/lib/export/workouts-backup";
 
 /** One step of the restore transaction. */
@@ -112,6 +120,7 @@ export const RESTORE_CLEAR_STEPS: readonly RestoreStep[] = [
   { name: "lab results", run: clearLabResults },
   { name: "biomarkers", run: clearBiomarkers },
   { name: "nutrient days", run: clearNutrientDays },
+  { name: "meal entries", run: clearMealEntries },
 ];
 
 /** The ids of the documents the file carries, every one of which is written. */
@@ -190,7 +199,11 @@ export const RESTORE_STEPS: readonly RestoreStep[] = [
         ctx.tx,
         ctx.ownerId,
         ctx.payload,
-        { retargeted: ctx.retargeted },
+        {
+          retargeted: ctx.retargeted,
+          medicationCategoryKeyBySourceKey:
+            ctx.links.medicationCategoryKeyBySourceKey,
+        },
       );
       for (const column of result.refused) {
         ctx.skips.push({ catalogue: "accountSetting", key: column, links: 1 });
@@ -202,6 +215,9 @@ export const RESTORE_STEPS: readonly RestoreStep[] = [
   // After the markers: a drug's target names one by a real foreign key.
   { name: "efficacy targets", run: restoreEfficacyTargets },
   { name: "lab results", run: restoreLabResults },
+  // The FHIR Bundle import ledger; after the medications, whose new ids its
+  // MedicationStatement rows are mapped through.
+  { name: "fhir import ledger", run: restoreFhirImportLedger },
   { name: "illness", run: restoreIllness },
   {
     // The person's own symptoms and their occurrences. After the episodes,
@@ -221,6 +237,25 @@ export const RESTORE_STEPS: readonly RestoreStep[] = [
     },
   },
   {
+    // The seizure diary. After the medications and their intakes, because a
+    // type's rescue plan and a dose point at a medication and a dose at the
+    // intake it wrote.
+    name: "seizures",
+    run: async (ctx) => {
+      Object.assign(
+        ctx.cleared,
+        await restoreSeizuresData(
+          ctx.tx,
+          ctx.ownerId,
+          ctx.payload,
+          ctx.links.medicationIdBySourceId,
+          ctx.skips,
+          ctx.links.intakeSlotBySourceId,
+        ),
+      );
+    },
+  },
+  {
     // The person's life events. They reference nothing but the account.
     name: "life events",
     run: async (ctx) => {
@@ -234,6 +269,7 @@ export const RESTORE_STEPS: readonly RestoreStep[] = [
   { name: "family history", run: restoreFamilyHistory },
   { name: "workouts", run: restoreWorkouts },
   { name: "nutrient days", run: restoreNutrientDays },
+  { name: "meal entries", run: restoreMealEntries },
   { name: "documents", run: restoreDocuments },
   {
     // What the vault was filed against, and what was read out of it. After
@@ -290,7 +326,12 @@ export const RESTORE_STEPS: readonly RestoreStep[] = [
       ctx.reportSection("visits");
       Object.assign(
         ctx.cleared,
-        await restoreVisitsData(ctx.tx, ctx.ownerId, ctx.payload, ctx.skips),
+        await restoreVisitsData(
+          ctx.tx,
+          ctx.ownerId,
+          withRestoredLabIds(ctx.payload, ctx.links.labResultIdBySourceId),
+          ctx.skips,
+        ),
       );
     },
   },
@@ -309,6 +350,17 @@ export const RESTORE_STEPS: readonly RestoreStep[] = [
           ctx.payload,
           ctx.skips,
         ),
+      );
+    },
+  },
+  {
+    // Imaging exams, after the documents: a link is written only when its
+    // document came back.
+    name: "imaging",
+    run: async (ctx) => {
+      Object.assign(
+        ctx.cleared,
+        await restoreImagingData(ctx.tx, ctx.ownerId, ctx.payload, ctx.skips),
       );
     },
   },
@@ -403,6 +455,7 @@ export const RESTORE_STEPS: readonly RestoreStep[] = [
           ctx.payload,
           ctx.links.writtenReferencedMeasurementIds,
           ctx.skips,
+          ctx.links.workoutKeyByLegacyKey,
         ),
       );
     },

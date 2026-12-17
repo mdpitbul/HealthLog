@@ -1,5 +1,5 @@
 /**
- * GLP-1 snapshot block builder for the Coach prompt (v1.4.25 W4d).
+ * GLP-1 snapshot block builder for the Coach prompt.
  *
  * Reads every active medication classified as GLP-1 receptor agonist
  * (Mounjaro, Ozempic, Wegovy, Zepbound, Trulicity, Saxenda, compounded
@@ -10,7 +10,7 @@
  * answering generically.
  *
  * Guardrail context: this block is read-only data — the Coach's system
- * prompt (GROUND RULE 9 from v1.4.25 W4d) explicitly forbids dose
+ * prompt (GROUND RULE 9 from v1.4.25) explicitly forbids dose
  * prescriptions. The drug name + current dose + titration history land
  * in the prompt so the Coach can say "Mounjaro 7.5 mg, week 3" instead
  * of "your medication" — never to make a dose recommendation.
@@ -18,6 +18,7 @@
  * Block omitted entirely when the user has no GLP-1 medications, so
  * 99% of users never pay the read cost.
  */
+import { isMedicationActiveAt } from "@/lib/medications/medication-active";
 import {
   UNBOUNDED_REACH,
   laterOfFloor,
@@ -240,7 +241,7 @@ export async function buildGlp1SnapshotBlock(
   // production behaviour for accounts without an active GLP-1 row.
   if (typeof prisma?.medication?.findMany !== "function") return null;
   if (typeof prisma?.moodEntry?.findMany !== "function") return null;
-  const meds = await prisma.medication.findMany({
+  const rows = await prisma.medication.findMany({
     where: {
       userId,
       treatmentClass: "GLP1",
@@ -267,7 +268,7 @@ export async function buildGlp1SnapshotBlock(
       },
     },
   });
-
+  const meds = rows.filter((m) => isMedicationActiveAt(m, now, tz));
   if (meds.length === 0) return null;
 
   // Recent side-effect tags — last 14 days of mood entries, filtered to

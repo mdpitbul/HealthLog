@@ -9,7 +9,7 @@
  *
  * This is the single fetch the Settings → Integrations cards read off
  * — it carries every field the cards render (Withings activity scope,
- * WHOOP/Fitbit backfill state) so the per-card /api/<provider>/status
+ * WHOOP/Google Health backfill state) so the per-card /api/<provider>/status
  * round-trips are gone
  * from the web. The legacy per-provider routes stay for the iOS/test
  * callers; the web cards no longer hit them.
@@ -68,12 +68,41 @@ import {
   type GoogleHealthBackfillEndedEntry,
 } from "@/lib/google-health/backfill-progress";
 import type { ConnectionHealth } from "@/lib/integrations/connection-health";
-import {
-  fitbitRetirement,
-  type PublishedFitbitRetirement,
-} from "@/lib/fitbit/retirement";
 
 export const dynamic = "force-dynamic";
+
+/** What the envelope reads off the account row: connect markers and extras. */
+const ENVELOPE_USER_SELECT = {
+  withingsClientIdEncrypted: true,
+  withingsClientSecretEncrypted: true,
+  whoopClientIdEncrypted: true,
+  whoopClientSecretEncrypted: true,
+  googleHealthClientIdEncrypted: true,
+  googleHealthClientSecretEncrypted: true,
+  polarAccessTokenEncrypted: true,
+  polarClientIdEncrypted: true,
+  polarClientSecretEncrypted: true,
+  ouraAccessTokenEncrypted: true,
+  ouraClientIdEncrypted: true,
+  ouraClientSecretEncrypted: true,
+  ouraScopeDenied: true,
+  stravaAccessTokenEncrypted: true,
+  stravaClientIdEncrypted: true,
+  stravaClientSecretEncrypted: true,
+  // Nightscout folds onto the envelope; the card reads these three off
+  // it instead of its own /api/nightscout/status round-trip.
+  nightscoutUrlEncrypted: true,
+  nightscoutTokenEncrypted: true,
+  nightscoutAllowPrivateHost: true,
+  dawarichUrlEncrypted: true,
+  // Garmin: the connect marker and the facts its card warns from.
+  garminApiKeyEncrypted: true,
+  garminRegion: true,
+  garminKeyExpiresAt: true,
+  garminBackfillProgress: true,
+  garminBackfillCompletedAt: true,
+  fitbitRemovalNoticeAt: true,
+} as const;
 
 export const GET = apiHandler(async () => {
   const { user } = await requireAuth();
@@ -87,7 +116,6 @@ export const GET = apiHandler(async () => {
     [
       withingsStatus,
       whoopStatus,
-      fitbitStatus,
       googleHealthStatus,
       polarStatus,
       ouraStatus,
@@ -95,10 +123,10 @@ export const GET = apiHandler(async () => {
       nightscoutStatus,
       dawarichStatus,
       garminStatus,
+      healthConnectRemoteStatus,
       dbUser,
       withingsConn,
       whoopConn,
-      fitbitConn,
       googleHealthConn,
       // v1.17.1 — `available` reports whether usable OAuth credentials resolve
       // (per-user BYO first, then the shared env app), mirroring the per-card
@@ -106,6 +134,7 @@ export const GET = apiHandler(async () => {
       polarAvailable,
       ouraAvailable,
       stravaAvailable,
+      folderSource,
     ],
     health,
     metricFreshness,
@@ -113,7 +142,6 @@ export const GET = apiHandler(async () => {
     Promise.all([
       getIntegrationStatus(user.id, "withings"),
       getIntegrationStatus(user.id, "whoop"),
-      getIntegrationStatus(user.id, "fitbit"),
       getIntegrationStatus(user.id, "google-health"),
       getIntegrationStatus(user.id, "polar"),
       getIntegrationStatus(user.id, "oura"),
@@ -121,40 +149,10 @@ export const GET = apiHandler(async () => {
       getIntegrationStatus(user.id, "nightscout"),
       getIntegrationStatus(user.id, "dawarich"),
       getIntegrationStatus(user.id, "garmin"),
+      getIntegrationStatus(user.id, "health-connect-remote"),
       prisma.user.findUnique({
         where: { id: user.id },
-        select: {
-          withingsClientIdEncrypted: true,
-          withingsClientSecretEncrypted: true,
-          whoopClientIdEncrypted: true,
-          whoopClientSecretEncrypted: true,
-          fitbitClientIdEncrypted: true,
-          fitbitClientSecretEncrypted: true,
-          googleHealthClientIdEncrypted: true,
-          googleHealthClientSecretEncrypted: true,
-          polarAccessTokenEncrypted: true,
-          polarClientIdEncrypted: true,
-          polarClientSecretEncrypted: true,
-          ouraAccessTokenEncrypted: true,
-          ouraClientIdEncrypted: true,
-          ouraClientSecretEncrypted: true,
-          ouraScopeDenied: true,
-          stravaAccessTokenEncrypted: true,
-          stravaClientIdEncrypted: true,
-          stravaClientSecretEncrypted: true,
-          // Nightscout folds onto the envelope; the card reads these three off
-          // it instead of its own /api/nightscout/status round-trip.
-          nightscoutUrlEncrypted: true,
-          nightscoutTokenEncrypted: true,
-          nightscoutAllowPrivateHost: true,
-          dawarichUrlEncrypted: true,
-          // Garmin: the connect marker and the facts its card warns from.
-          garminApiKeyEncrypted: true,
-          garminRegion: true,
-          garminKeyExpiresAt: true,
-          garminBackfillProgress: true,
-          garminBackfillCompletedAt: true,
-        },
+        select: ENVELOPE_USER_SELECT,
       }),
       prisma.withingsConnection.findUnique({
         where: { userId: user.id },
@@ -176,15 +174,6 @@ export const GET = apiHandler(async () => {
           backfillCompletedAt: true,
         },
       }),
-      prisma.fitbitConnection.findUnique({
-        where: { userId: user.id },
-        select: {
-          tokenExpiresAt: true,
-          lastSyncedAt: true,
-          createdAt: true,
-          backfillCompletedAt: true,
-        },
-      }),
       prisma.googleHealthConnection.findUnique({
         where: { userId: user.id },
         select: {
@@ -199,6 +188,11 @@ export const GET = apiHandler(async () => {
       getPolarClientCredentials(user.id).then((c) => !!c),
       getOuraClientCredentials(user.id).then((c) => !!c),
       getStravaClientCredentials(user.id).then((c) => !!c),
+      // The Health Connect export folder: set up, and switched on or paused.
+      prisma.healthConnectRemoteSource.findUnique({
+        where: { userId: user.id },
+        select: { enabled: true },
+      }),
     ]),
     // The unified per-connection state. Resolved by the same loader the
     // per-provider routes and the integration watchdog use, so the envelope
@@ -206,7 +200,6 @@ export const GET = apiHandler(async () => {
     loadConnectionHealth(user.id, [
       "withings",
       "whoop",
-      "fitbit",
       "google-health",
       "polar",
       "oura",
@@ -214,6 +207,7 @@ export const GET = apiHandler(async () => {
       "nightscout",
       "dawarich",
       "garmin",
+      "health-connect-remote",
     ]),
     // See `metricFreshnessDegraded` below.
     getSourceMetricFreshness(user.id).catch(() => {
@@ -233,7 +227,7 @@ export const GET = apiHandler(async () => {
   // "we could not tell whether a metric has gone quiet" were the same answer on
   // the wire, and the honesty signal quietly became the thing it was built to
   // prevent. `metricFreshnessDegraded` separates them. One flag rather than a
-  // nullable array per entry, because this is ONE query for all eight providers
+  // nullable array per entry, because this is ONE query for every provider
   // — it fails for all of them or for none. (Read in the round above.)
 
   const now = Date.now();
@@ -310,24 +304,6 @@ export const GET = apiHandler(async () => {
   const whoopLegacyLastSyncedAt = whoopConnected
     ? (whoopConn?.lastSyncedAt?.toISOString() ?? null)
     : null;
-  const fitbitConnected = !!fitbitConn;
-  const fitbitConfigured =
-    !!dbUser?.fitbitClientIdEncrypted && !!dbUser?.fitbitClientSecretEncrypted;
-  const fitbitLegacyLastSyncedAt =
-    fitbitConn?.lastSyncedAt?.toISOString() ?? null;
-  // Once the Web API is gone the Fitbit card only explains the move to an
-  // account that had something to move: a connection, its own Fitbit app, or
-  // imported Fitbit data. Anyone else is shown no dead card. The data probe
-  // runs only after the turndown, for an account with neither of the others.
-  const retirementNow = fitbitRetirement();
-  const fitbitOffered =
-    !retirementNow.ended ||
-    fitbitConnected ||
-    fitbitConfigured ||
-    (await prisma.measurement.findFirst({
-      where: { userId: user.id, source: "FITBIT", deletedAt: null },
-      select: { id: true },
-    })) !== null;
   const googleHealthConnected = !!googleHealthConn;
   const googleHealthConfigured =
     !!dbUser?.googleHealthClientIdEncrypted &&
@@ -340,6 +316,8 @@ export const GET = apiHandler(async () => {
   const nightscoutConfigured = !!dbUser?.nightscoutUrlEncrypted;
   const dawarichConfigured = !!dbUser?.dawarichUrlEncrypted;
   const garmin = garminExtras(dbUser);
+  const folderConfigured = folderSource !== null;
+  const folderConnected = folderSource?.enabled === true;
 
   if (metricFreshnessDegraded) {
     annotate({ meta: { integrations_metric_freshness_degraded: true } });
@@ -348,6 +326,7 @@ export const GET = apiHandler(async () => {
   return apiSuccess({
     threshold: getPersistentFailureThreshold(),
     metricFreshnessDegraded,
+    fitbitRemovalNotice: !!dbUser?.fitbitRemovalNoticeAt,
     integrations: [
       {
         ...publish(withingsStatus),
@@ -405,25 +384,6 @@ export const GET = apiHandler(async () => {
           legacyLastSyncedAt: whoopLegacyLastSyncedAt,
         }),
       } satisfies IntegrationViewModel & WhoopExtras,
-      {
-        ...publish(fitbitStatus),
-        configured: fitbitConfigured,
-        connected: fitbitConnected,
-        connectedAt: fitbitConn?.createdAt?.toISOString() ?? null,
-        legacyLastSyncedAt: fitbitLegacyLastSyncedAt,
-        tokenExpiresAt: fitbitConn?.tokenExpiresAt?.toISOString() ?? null,
-        tokenExpired: fitbitConn
-          ? fitbitConn.tokenExpiresAt.getTime() <= now
-          : null,
-        backfillCompleted: fitbitConn ? !!fitbitConn.backfillCompletedAt : null,
-        retirement: { ...retirementNow, offered: fitbitOffered },
-        health: health["fitbit"],
-        ...resolve("fitbit", fitbitStatus, {
-          connected: fitbitConnected,
-          configured: fitbitConfigured,
-          legacyLastSyncedAt: fitbitLegacyLastSyncedAt,
-        }),
-      } satisfies IntegrationViewModel & FitbitExtras,
       {
         ...publish(googleHealthStatus),
         configured: googleHealthConfigured,
@@ -548,6 +508,19 @@ export const GET = apiHandler(async () => {
           configured: garmin.configured,
         }),
       } satisfies IntegrationViewModel & GarminExtras,
+      {
+        ...publish(healthConnectRemoteStatus),
+        // The Health Connect export fetched from a WebDAV or Nextcloud
+        // folder. Managed on the import card; `connected` is a folder that
+        // is set up and switched on, `configured` one that is set up at all.
+        connected: folderConnected,
+        configured: folderConfigured,
+        health: health["health-connect-remote"],
+        ...resolve("health-connect-remote", healthConnectRemoteStatus, {
+          connected: folderConnected,
+          configured: folderConfigured,
+        }),
+      } satisfies IntegrationViewModel & FolderExtras,
     ],
   });
 });
@@ -605,19 +578,7 @@ interface WhoopExtras {
   backfillCompleted: boolean | null;
 }
 
-interface FitbitExtras {
-  configured: boolean;
-  connected: boolean;
-  connectedAt: string | null;
-  legacyLastSyncedAt: string | null;
-  tokenExpiresAt: string | null;
-  tokenExpired: boolean | null;
-  backfillCompleted: boolean | null;
-  /** The end of the legacy Fitbit Web API (`@/lib/fitbit/retirement`). */
-  retirement: PublishedFitbitRetirement;
-}
-
-// v1.27.0 — Google Health mirrors the Fitbit shape plus `needsReauth`: Google
+// v1.27.0 — Google Health carries the WHOOP shape plus `needsReauth`: Google
 // expires the refresh token after 7 days in "Testing" publishing mode, so a
 // connected user is periodically pushed back through OAuth. The card reads the
 // flag to raise a distinct reconnect banner.
@@ -709,6 +670,12 @@ function garminExtras(
 // v1.43 — Dawarich: the connect marker only; the card reads `health` and its
 // own status route.
 interface DawarichExtras {
+  connected: boolean;
+  configured: boolean;
+}
+
+/** The Health Connect export folder: set up, and switched on. */
+interface FolderExtras {
   connected: boolean;
   configured: boolean;
 }

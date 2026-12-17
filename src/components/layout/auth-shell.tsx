@@ -28,13 +28,14 @@ import { clearOfflineCachesForSessionEnd } from "@/lib/pwa/query-persister";
 // eager client bundle of all of them. `classification` carries a type import
 // and nothing else.
 import { isManageDelegateSettingsDestination } from "@/lib/record-settings/classification";
-import { isDestinationInSharedRecord } from "./nav-model";
+import { isSharedRecordPathOpen } from "@/lib/navigation/shared-record";
 import { BottomNav } from "./bottom-nav";
 import { GlobalShortcuts } from "./global-shortcuts";
 import { CommandPaletteMount } from "@/components/command-palette/command-palette.lazy";
 import { DemoBanner } from "./demo-banner";
 import { OfflineBanner } from "./offline-banner";
 import { SharedRecordBanner } from "./shared-record-banner";
+import { MfaEnrollmentBanner } from "./mfa-enrollment-banner";
 import { ShellStripOutlet } from "./shell-dock";
 import { ShellSidePanelOutlet } from "./shell-side-panel";
 import { SharedRecordUnavailable } from "./shared-record-unavailable";
@@ -43,9 +44,13 @@ import {
   switchedOffModule,
 } from "@/components/layout/module-page-gate";
 import { cn } from "@/lib/utils";
-import { isFullBleedPage } from "./full-bleed";
+import { isFullBleedPage, pageWidth } from "./full-bleed";
 import { useDocumentScrollMode } from "./document-scroll-mode";
-import { MAIN_SCROLL_CLASS, SHELL_ROOT_CLASS } from "./shell-metrics";
+import {
+  MAIN_CONTENT_WRAPPER_CLASS,
+  MAIN_SCROLL_CLASS,
+  SHELL_ROOT_CLASS,
+} from "./shell-metrics";
 import { isOnboardingPathname } from "@/lib/onboarding/wizard-steps";
 import { RecordScopeHydrationGate } from "./record-scope-hydration-gate";
 import { SidebarNav } from "./sidebar-nav";
@@ -201,10 +206,10 @@ export function AuthShell({
   // squash a 3000-word policy into a "login card" layout, so we let it
   // render edge-to-edge while still resolving as a public page for the
   // auth gate above.
-  // v1.4.27 — `/about` follows the same shape (own header, own
-  // footer, full-width body), so it joins the standalone list.
+  // v1.4.27 — `/about` has the same shape, so it joins the standalone list.
   // v1.11.0 — the clinician view (`/c/*`) renders edge-to-edge with its own
-  // standalone chrome and no app shell, like the legal pages.
+  // chrome, like the legal pages. The emergency card's view (`/e/*`) is a
+  // route that answers its own document and never mounts this shell.
   const isStandalonePublicPage =
     pathname.startsWith("/privacy") ||
     pathname.startsWith("/about") ||
@@ -247,14 +252,14 @@ export function AuthShell({
     (recordKind === "managed" ||
       (level === "manage" &&
         isManageDelegateSettingsDestination(settingsSlug)));
-  // v1.36.0 — a page reached while acting on somebody else's record that
-  // sharing does not cover. The nav already drops these entries, so arriving
-  // here means a bookmark or a browser back button; the panel below explains
-  // it instead of letting the page paint a row of 403 error cards. Paint only
-  // — every route behind these pages refuses on its own.
+  // v1.36.0 — a page sharing does not cover, reached by bookmark or back
+  // button: the panel below explains it instead of a row of 403 cards. Paint
+  // only. A page of parts (emergency card, Health record) opens when one part's
+  // route rule admits the record on screen (`RECORD_PAGE_SURFACES`).
+  const viewer = { inSharedRecord, recordKind, level, sections };
   const outsideSharedRecord =
     inSharedRecord &&
-    !isDestinationInSharedRecord(pathname, sections) &&
+    !isSharedRecordPathOpen(pathname, viewer) &&
     !isRecordSettingsPath;
   const fullBleed = isFullBleedPage({
     pathname,
@@ -262,7 +267,7 @@ export function AuthShell({
     moduleOff: switchedOffModule(pathname, user?.modules) !== undefined,
   });
   // The whole setup flow, not only its front door: every screen lives under
-  // `/onboarding/<step>` (v1.39 C2), and an exact match here put the
+  // `/onboarding/<step>`, and an exact match here put the
   // questions inside the full app chrome, sidebar and all.
   const isOnboardingPage = isOnboardingPathname(pathname);
   const showUnlockNotifier = isAuthenticated && !isPublicPage && !!user?.id;
@@ -347,7 +352,7 @@ export function AuthShell({
     // box grow and the document scroll. The safe-area band (painted behind
     // the status bar, see globals.css) and padding keep the form clear.
     return (
-      <div className="shell-safe-area flex min-h-dvh flex-col pb-[env(safe-area-inset-bottom,0px)]">
+      <div className="shell-safe-area flex min-h-dvh flex-col pb-(--safe-area-bottom)">
         {demoMode ? <DemoBanner /> : null}
         <main
           id="main-content"
@@ -421,9 +426,9 @@ export function AuthShell({
         ) : null}
         <div className="shell-safe-area flex min-h-dvh flex-col">
           <MaintainershipBanner />
-          <div className="flex flex-1 items-center justify-center px-4 py-8">
-            {children}
-          </div>
+          {/* The setup frame is the whole page: one column with its own
+              gutters, its action row held at the bottom on a phone. */}
+          <div className="flex flex-1 flex-col">{children}</div>
         </div>
       </>
     );
@@ -503,7 +508,7 @@ export function AuthShell({
         document under it neither scrolls nor bounces: `SHELL_ROOT_CLASS` in
         `shell-metrics.ts` says why.
       */}
-      <div className={SHELL_ROOT_CLASS}>
+      <div data-slot="app-shell" className={SHELL_ROOT_CLASS}>
         {/*
           v1.4.43 — `<OfflineBanner>` paints only when
           `navigator.onLine === false`. Sits above the maintainership
@@ -518,11 +523,11 @@ export function AuthShell({
             seeing first. Renders nothing when the session is in its own
             account, which is every session that has never used sharing. */}
         <SharedRecordBanner />
-        {/* Demo instances surface a persistent "changes are not
-            saved" strip — the proxy blocks every mutation, and
-            without the banner that block only surfaced as a raw API
-            error after the user already filled in a form. */}
+        {/* Demo instances surface a persistent "changes are not saved"
+            strip: the proxy blocks every mutation, and without the banner
+            that only surfaced as a raw API error after a form was filled. */}
         {demoMode ? <DemoBanner /> : null}
+        <MfaEnrollmentBanner />
         <MaintainershipBanner />
         <div className="shell-desktop:flex-row flex min-h-0 flex-1 flex-col">
           <SidebarNav />
@@ -567,36 +572,13 @@ export function AuthShell({
                 fullBleed ? "flex flex-col" : "[scrollbar-gutter:stable]",
               )}
             >
-              {/*
-              v1.4.33 — container normalised on `max-w-screen-xl`
-              (1280 px) so dashboard / settings / admin all hit the
-              same content frame. Pre-v1.4.33 the dashboard
-              shell capped at `max-w-[76.8rem]` (1228 px) while the
-              settings/admin shells used `max-w-screen-xl`, producing a
-              52 px lateral wobble on every route switch. Same audit
-              note in `.planning/round-v1433-audit-polish.md` §4.2.
-
-              v1.16.8 — the bottom padding clears the always-on Coach
-              FAB (48 px button + its offset above the bottom-nav band /
-              the desktop bottom-6 anchor), so the last line of content
-              can always scroll out from under the floating button; the
-              desktop shell's sits 5.5rem up, so `pb-24` there.
-            */}
-              <div
-                data-slot="main-content-wrapper"
-                data-full-bleed={fullBleed ? "true" : undefined}
-                className={
-                  fullBleed
-                    ? "flex min-h-0 flex-1 flex-col"
-                    : "shell-desktop:pb-24 mx-auto max-w-screen-xl px-4 pt-6 pb-20 md:px-6"
-                }
-              >
+              <MainContentFrame fullBleed={fullBleed} pathname={pathname}>
                 {outsideSharedRecord ? (
                   <SharedRecordUnavailable />
                 ) : (
                   <ModulePageGate>{children}</ModulePageGate>
                 )}
-              </div>
+              </MainContentFrame>
             </main>
           </div>
           {/* A page's side panel (the Coach's docked conversations) is a
@@ -657,5 +639,40 @@ export function AuthShell({
           code loads on first use. */}
       <CommandPaletteMount />
     </CoachLaunchProvider>
+  );
+}
+
+/**
+ * The content frame inside `<main>`.
+ *
+ * Every page shares one `max-w-screen-xl` (1280 px) frame, so dashboard,
+ * settings and admin hold the same content width and a route switch does not
+ * shift the content sideways. A wide page (`pageWidth`) grows past it on large
+ * windows.
+ *
+ * The bottom padding clears the floating Coach button in either shell
+ * (`MAIN_CONTENT_WRAPPER_CLASS`, `--floating-action-clearance` in
+ * globals.css). A full-bleed page drops the frame and its padding.
+ */
+function MainContentFrame({
+  fullBleed,
+  pathname,
+  children,
+}: {
+  fullBleed: boolean;
+  pathname: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div
+      data-slot="main-content-wrapper"
+      data-full-bleed={fullBleed ? "true" : undefined}
+      data-page-width={fullBleed ? undefined : pageWidth(pathname)}
+      className={
+        fullBleed ? "flex min-h-0 flex-1 flex-col" : MAIN_CONTENT_WRAPPER_CLASS
+      }
+    >
+      {children}
+    </div>
   );
 }

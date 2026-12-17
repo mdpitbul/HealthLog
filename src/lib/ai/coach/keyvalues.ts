@@ -20,7 +20,7 @@
  *   - Hard cap 8 lines kept (per the prompt contract).
  *   - Each line is validated against `coachKeyValueSchema`; malformed
  *     lines surface in `parsed.malformed[]` with a typed reason
- *     (v1.4.23 H1 — replaced the silent-drop path).
+ *     (v1.4.23 — replaced the silent-drop path).
  *   - When the sentinel pair is malformed (e.g. no closing `---END---`,
  *     unbalanced sentinels), the parser still returns whatever rows it
  *     could parse plus a malformed flag; the caller logs
@@ -46,7 +46,7 @@ const CLOSE_SENTINEL = "---END---";
  * Why a candidate row failed to parse. Surfaces to the caller via
  * `SentinelParseResult.malformed[]` so ops dashboards can attribute
  * partial failures (mixed valid + invalid rows) without the silent
- * drops the v1.4.22 W3 implementation paid.
+ * drops the v1.4.22 implementation paid.
  *
  * - `missing_colon`         — line had no `:` separator.
  * - `value_overflow`        — value exceeded `VALUE_BYTE_CAP`.
@@ -85,7 +85,7 @@ export type LineParseOutcome =
  * input missing either or both still parses cleanly. Returns
  * `{ ok: false, reason }` when the line does not match the expected
  * shape — the caller now records the malformed row rather than
- * silently dropping it (v1.4.23 H1).
+ * silently dropping it.
  */
 export function tryParseKeyValueLine(line: string): LineParseOutcome {
   const trimmed = line.trim();
@@ -141,16 +141,6 @@ export function tryParseKeyValueLine(line: string): LineParseOutcome {
   return { ok: true, value: parsed.data };
 }
 
-/**
- * Backwards-compatible wrapper around `tryParseKeyValueLine`. Returns
- * the parsed value on success, `null` on any failure — kept so existing
- * callers and the public test surface keep working unchanged.
- */
-export function parseKeyValueLine(line: string): CoachKeyValue | null {
-  const outcome = tryParseKeyValueLine(line);
-  return outcome.ok ? outcome.value : null;
-}
-
 export interface SentinelParseResult {
   /** Prose with the sentinel block (if any) stripped out. */
   prose: string;
@@ -165,7 +155,7 @@ export interface SentinelParseResult {
   /**
    * Per-line diagnostics for rows the parser skipped — populated even
    * when `keyValues.length > 0` so ops can spot mixed-format drift
-   * (v1.4.23 H1). Empty when every body line parsed cleanly.
+   * (v1.4.23). Empty when every body line parsed cleanly.
    *
    * Block-level failures (missing `---END---`, payload truncated to
    * fit the byte cap) land here as a synthetic entry with `rawLine`
@@ -274,4 +264,70 @@ export function parseKeyValuesSentinel(raw: string): SentinelParseResult {
     malformed,
     malformedEntries,
   };
+}
+
+/**
+ * The text with every evidence block taken out, for surfaces that render
+ * model prose but never asked for the block (#1761: the Insights briefing
+ * once received the Coach's sentinel rule and wrote the block into its
+ * paragraph). Each block is cut by the same rule the Coach parser applies,
+ * so the two can never disagree on where the block starts: everything from
+ * the opening marker goes, up to and including the closing one. Text after
+ * a closed block is kept; an unterminated block runs to the end and goes
+ * whole. Text without the opening marker comes back unchanged (same
+ * reference).
+ */
+export function stripKeyValuesBlocks(raw: string): string {
+  if (!raw.includes(OPEN_SENTINEL)) return raw;
+  let rest = raw;
+  const kept: string[] = [];
+  while (rest.includes(OPEN_SENTINEL)) {
+    const openIdx = rest.indexOf(OPEN_SENTINEL);
+    kept.push(parseKeyValuesSentinel(rest).prose);
+    const closeIdx = rest.indexOf(
+      CLOSE_SENTINEL,
+      openIdx + OPEN_SENTINEL.length,
+    );
+    rest =
+      closeIdx === -1
+        ? ""
+        : rest.slice(closeIdx + CLOSE_SENTINEL.length).replace(/^\s+/u, "");
+  }
+  kept.push(rest);
+  return kept
+    .filter((part) => part.length > 0)
+    .join("\n\n")
+    .replace(/\s+$/u, "");
+}
+
+/**
+ * `stripKeyValuesBlocks` over every string in a parsed model reply or a
+ * stored payload, at any depth. Values without a block keep their identity,
+ * so an untouched payload comes back as the same object.
+ */
+export function stripKeyValuesBlocksDeep<T>(value: T): T {
+  if (typeof value === "string") {
+    return stripKeyValuesBlocks(value) as T;
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const next = value.map((item) => {
+      const stripped = stripKeyValuesBlocksDeep(item);
+      if (stripped !== item) changed = true;
+      return stripped;
+    });
+    return (changed ? next : value) as T;
+  }
+  if (value !== null && typeof value === "object") {
+    if (Object.getPrototypeOf(value) !== Object.prototype) return value;
+    let changed = false;
+    const next: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value)) {
+      const stripped = stripKeyValuesBlocksDeep(item);
+      if (stripped !== item) changed = true;
+      next[key] = stripped;
+    }
+    return (changed ? next : value) as T;
+  }
+  return value;
 }

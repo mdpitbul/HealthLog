@@ -7,6 +7,7 @@ import { toast } from "sonner";
 import { showErrorToast } from "@/lib/errors/error-toast";
 
 import { DeleteButton, SortableHead } from "@/components/data-list";
+import { ActionPair } from "@/components/ui/action-pair";
 import { Button } from "@/components/ui/button";
 import { DateTimeField } from "@/components/ui/date-time-field";
 import { Input } from "@/components/ui/input";
@@ -24,7 +25,6 @@ import { Textarea } from "@/components/ui/textarea";
 import { useTableSort } from "@/hooks/use-table-sort";
 import { apiDelete, apiPatch, apiPost } from "@/lib/api/api-fetch";
 import { localizedApiError } from "@/lib/api/localized-error";
-import { formatDateShort } from "@/lib/format";
 import { useFormatters, useTranslations } from "@/lib/i18n/context";
 import { queryKeys } from "@/lib/query-keys";
 
@@ -51,7 +51,7 @@ function parseDecimal(raw: string): number | null {
 /**
  * v1.25.5 — reverse-chronological value history for one custom metric, with
  * full edit + delete. An edit overwrites in place; delete tombstones with an
- * Undo toast (v1.37.20, A3-11 — parity with every other entry surface).
+ * Undo toast (v1.37.20 — parity with every other entry surface).
  */
 export function CustomMetricHistoryList({
   customMetricId,
@@ -244,7 +244,7 @@ export function CustomMetricHistoryList({
                 {unit ? ` ${unit}` : ""}
               </TableCell>
               <TableCell className="text-muted-foreground text-sm whitespace-nowrap">
-                {formatDateShort(r.measuredAt, true)}
+                {fmt.date(r.measuredAt)}
               </TableCell>
               <TableCell className="text-muted-foreground max-w-[12rem] truncate text-sm">
                 {r.note ?? ""}
@@ -287,7 +287,7 @@ export function CustomMetricHistoryList({
         description={t("customMetrics.entry.editDescription")}
       >
         <form onSubmit={submitEdit} className="space-y-4">
-          <div className="grid gap-4 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-4">
             <div className="space-y-1.5">
               <Label htmlFor="custom-metric-edit-value">
                 {t("customMetrics.entry.value")}
@@ -330,10 +330,10 @@ export function CustomMetricHistoryList({
               {editError}
             </p>
           ) : null}
-          <div className="flex justify-end gap-2">
+          <ActionPair>
             <Button
               type="button"
-              variant="ghost"
+              variant="outline"
               onClick={closeEdit}
               disabled={updateMutation.isPending}
             >
@@ -345,7 +345,7 @@ export function CustomMetricHistoryList({
               ) : null}
               {t("common.save")}
             </Button>
-          </div>
+          </ActionPair>
         </form>
       </ResponsiveSheet>
     </>

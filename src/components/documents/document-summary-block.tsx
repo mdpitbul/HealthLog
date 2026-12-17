@@ -21,77 +21,61 @@
  *   WITHHELD    → says the summary was blocked, offers another attempt. The
  *                 blocked prose is never shown or stored
  *   UNAVAILABLE → says none could be produced, offers another attempt
- *   NONE        → says none exists yet, offers to generate one
+ *   NONE        → nothing: a document without a summary needs no line saying so
  *
- * The action is a click, never an effect: opening a document must not spend a
- * provider call. With no AI provider configured the block renders the state
- * without an action rather than an button that would 422.
+ * #1404 — when the server recorded why the last attempt stopped (`failure`), the
+ * absent state says that reason instead of the generic line.
+ *
+ * Writing one is the sheet's "⋯" entry "Summarise", a click, never an effect:
+ * opening a document must not spend a provider call. While that runs, the
+ * block shows where it stands.
  */
-import { FileText } from "lucide-react";
-
-import { Button } from "@/components/ui/button";
+import { AiJobFailureLine } from "@/components/ai/ai-job-failure-line";
+import type { AiJobFailureDto } from "@/lib/ai/job-failure/types";
 import type { AiRunPhase } from "@/hooks/use-ai-run";
 import { useTranslations } from "@/lib/i18n/context";
 import type { DocumentSummaryStateValue } from "@/lib/validations/inbound-documents";
 
 import { AiRunPhaseNote } from "./document-ai-panels";
 
-/** Copy key for a state with no summary to show. */
+/** Copy key for a state that says why there is no summary. */
 function absentCopyKey(state: DocumentSummaryStateValue): string {
-  if (state === "WITHHELD") return "documents.detail.summary.withheld";
-  if (state === "UNAVAILABLE") return "documents.detail.summary.unavailable";
-  return "documents.detail.summary.none";
+  return state === "WITHHELD"
+    ? "documents.detail.summary.withheld"
+    : "documents.detail.summary.unavailable";
 }
 
 export function DocumentSummaryBlock({
   summary,
   summaryState,
   generatedAtLabel,
-  aiEnabled,
-  isGenerating,
   runPhase = "idle",
-  actionsDisabled,
-  canGenerate = true,
-  onGenerate,
+  failures,
 }: {
   /** The stored, decrypted summary, or null when there is none to show. */
   summary: string | null;
   summaryState: DocumentSummaryStateValue;
-  /** Pre-formatted generation date — the sheet owns locale formatting. */
+  /** Pre-formatted generation date; the sheet owns locale formatting. */
   generatedAtLabel: string | null;
-  /** Whether an AI provider is configured; false hides the action, not the state. */
-  aiEnabled: boolean;
-  isGenerating: boolean;
   /**
-   * v1.40 — where the background read stands while one runs. The summary is
+   * v1.40: where the background read stands while one runs. The summary is
    * stored on the document, so the line tells the person they may leave.
    */
   runPhase?: AiRunPhase;
-  /** Capability still resolving — the transport mode isn't known yet. */
-  actionsDisabled: boolean;
-  /**
-   * v1.36.x — false inside somebody else's record: a stored summary is
-   * readable, generating one writes to the owner's record and no grant level
-   * admits it. The state line stays; the button goes.
-   */
-  canGenerate?: boolean;
-  onGenerate: () => void;
+  /** #1404: the document's recorded AI failures; the summary's is shown. */
+  failures?: readonly AiJobFailureDto[];
 }) {
   const { t } = useTranslations();
+  const failure =
+    failures?.find((entry) => entry.job === "documentSummary") ?? null;
 
   // A stored summary wins over every state and is shown read-only from storage.
-  // Generation remains available only for absent terminal states below.
   if (summary) {
     return (
       <section className="space-y-2" data-slot="document-detail-summary">
-        <div
-          data-slot="document-detail-summary-header"
-          className="flex flex-col items-start gap-2 sm:flex-row sm:items-center sm:justify-between"
-        >
-          <p className="text-sm leading-none font-medium">
-            {t("documents.detail.summary.title")}
-          </p>
-        </div>
+        <p className="text-sm leading-none font-medium">
+          {t("documents.detail.summary.title")}
+        </p>
         <p className="text-foreground text-sm">{summary}</p>
         {generatedAtLabel ? (
           <p className="text-muted-foreground text-xs">{generatedAtLabel}</p>
@@ -111,34 +95,33 @@ export function DocumentSummaryBlock({
     );
   }
 
+  const phase = (
+    <AiRunPhaseNote
+      phase={runPhase}
+      outcome="savedWithDocument"
+      slot="document-detail-summary-run-phase"
+    />
+  );
+  if (summaryState === "NONE" && !failure) {
+    return runPhase === "idle" ? null : phase;
+  }
+
   return (
     <section className="space-y-2" data-slot="document-detail-summary-absent">
       <p className="text-sm leading-none font-medium">
         {t("documents.detail.summary.title")}
       </p>
-      <p className="text-muted-foreground text-xs">
-        {t(absentCopyKey(summaryState))}
-      </p>
-      {aiEnabled && canGenerate ? (
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          data-slot="document-detail-summary-generate"
-          onClick={onGenerate}
-          disabled={isGenerating || actionsDisabled}
-        >
-          <FileText className="size-4" aria-hidden />
-          {isGenerating
-            ? t("documents.detail.summary.generating")
-            : t("documents.detail.summary.generate")}
-        </Button>
-      ) : null}
-      <AiRunPhaseNote
-        phase={runPhase}
-        outcome="savedWithDocument"
-        slot="document-detail-summary-run-phase"
-      />
+      {failure && summaryState !== "WITHHELD" ? (
+        <AiJobFailureLine
+          failure={failure}
+          slot="document-detail-summary-failure"
+        />
+      ) : (
+        <p className="text-muted-foreground text-xs">
+          {t(absentCopyKey(summaryState))}
+        </p>
+      )}
+      {phase}
     </section>
   );
 }

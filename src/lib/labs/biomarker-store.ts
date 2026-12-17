@@ -9,6 +9,7 @@
  * Mirrors the `LabResult.noteEncrypted` codec in `./store.ts` so the two
  * encrypted columns on the Labs feature share one byte layout.
  */
+import { textEquals } from "@/lib/db-like";
 import { Buffer } from "node:buffer";
 
 import { decrypt, encrypt } from "@/lib/crypto";
@@ -22,6 +23,7 @@ import {
   type MarkerIndex,
 } from "@/lib/labs/biomarker-resolve";
 import { mintedBounds } from "@/lib/labs/minted-bounds";
+import { analyteAcceptsUnit } from "@/lib/labs/unit-conversion/convert";
 import { getEvent } from "@/lib/logging/context";
 
 /** Encrypt a UTF-8 context note into the `Bytes` payload the schema stores. */
@@ -80,7 +82,7 @@ export interface MintedBiomarker {
  * v1.18.1 — resolve (or mint) the user-scoped Biomarker for a free-text lab
  * write so NO `LabResult` row ever persists unlinked.
  *
- * Since v1.43 (D1223) the name resolves through `resolveInIndex`: the
+ * Since v1.43 the name resolves through `resolveInIndex`: the
  * marker's own name (case aside), then an alias of the account, then a
  * catalog name for the same analyte as one of the account's markers ("GPT"
  * for "ALT") when the reading's unit fits that marker. An existing marker is
@@ -110,11 +112,12 @@ export async function resolveOrMintBiomarker(
     referenceHigh: number | null;
     panel: string | null;
   },
-  options: { index?: MarkerIndex } = {},
+  options: { index?: MarkerIndex; catalogKey?: string | null } = {},
 ): Promise<MintedBiomarker> {
   const name = input.analyte.trim();
   const index = options.index ?? (await loadMarkerIndex(prisma, userId));
-  const hit = resolveInIndex(index, name, input.unit || null);
+  const catalogKey = options.catalogKey ?? null;
+  const hit = resolveInIndex(index, name, input.unit || null, { catalogKey });
   if (hit) return toMinted(hit.marker);
 
   const { lowerBound, upperBound } = mintedBounds(
@@ -130,7 +133,13 @@ export async function resolveOrMintBiomarker(
         lowerBound,
         upperBound,
         panel: input.panel,
-        analyteKey: matchAnalyteKey({ name, unit: input.unit }),
+        // A name the catalog does not know still links when the source named
+        // the analyte (a LOINC code), provided the unit is one it reaches.
+        analyteKey:
+          matchAnalyteKey({ name, unit: input.unit }) ??
+          (catalogKey && analyteAcceptsUnit(catalogKey, input.unit)
+            ? catalogKey
+            : null),
       },
       select: INDEXED_SELECT,
     });
@@ -139,7 +148,10 @@ export async function resolveOrMintBiomarker(
   } catch {
     // A concurrent write minted the same `(userId, name)` first — adopt it.
     const raced = await prisma.biomarker.findFirst({
-      where: { userId, name: { equals: name, mode: "insensitive" } },
+      where: {
+        userId,
+        name: textEquals(name),
+      },
       select: INDEXED_SELECT,
     });
     if (raced) {

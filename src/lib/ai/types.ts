@@ -118,6 +118,20 @@ export type ProviderType =
 export interface AIProvider {
   type: ProviderType;
   /**
+   * The model every call on this client sends, when it is fixed at
+   * construction. Capability checks (image input) read it here, so they
+   * decide on the model the request uses, never on a saved column that
+   * may be empty or belong to someone else. Absent on Codex, which picks its
+   * slug per request from the sign-in.
+   */
+  readonly model?: string;
+  /**
+   * The base URL an OpenAI-wire client sends to, when fixed at construction.
+   * Image-input checks read it: on a host other than OpenAI's own the model
+   * name is the host's vocabulary, not OpenAI's (`operatorKeyVisionType`).
+   */
+  readonly baseUrl?: string;
+  /**
    * v1.20.0 — per-provider tool-calling capability flag. Defaults to true
    * (Anthropic / OpenAI / Codex / mock support tools natively). The local
    * OpenAI-compatible client sets it `false` because most local servers reject
@@ -247,8 +261,8 @@ export interface AiToolCall {
 /**
  * v1.20.0 — one conversation turn. The common case is a plain-string
  * `content`; vision turns and tool-result turns use `parts[]`. `toolCalls` are
- * set on assistant turns that requested tools (F1); `toolCallId` ties a
- * `role:"tool"` turn back to the call it answers (F1).
+ * set on assistant turns that requested tools; `toolCallId` ties a
+ * `role:"tool"` turn back to the call it answers.
  */
 export interface AiMessage {
   role: "user" | "assistant" | "tool";

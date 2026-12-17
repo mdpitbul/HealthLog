@@ -21,7 +21,6 @@ const findUnique = vi.fn();
 const userUpdate = vi.fn();
 const auditDeleteMany = vi.fn();
 const resolveProviderChain = vi.fn();
-const resolveProvider = vi.fn();
 const runRawCompletionWithFallback = vi.fn();
 const extractFeatures = vi.fn();
 const aiCapabilityForRecord = vi.fn();
@@ -62,7 +61,6 @@ vi.mock("@/lib/ai/capabilities/gate", () => ({
 }));
 vi.mock("@/lib/ai/provider", () => ({
   resolveProviderChain: (...a: unknown[]) => resolveProviderChain(...a),
-  resolveProvider: (...a: unknown[]) => resolveProvider(...a),
 }));
 vi.mock("@/lib/ai/provider-runner", () => ({
   AllProvidersFailedError: class extends Error {},
@@ -93,6 +91,7 @@ vi.mock("@/lib/ai/coach/about-me", () => ({
 
 import { generateComprehensiveInsight } from "../comprehensive-generate";
 import { hashInsightSnapshot } from "../snapshot-hash";
+import { buildRerollDateKey } from "../comprehensive-support";
 import { compactSections } from "@/lib/ai/prompts/compact-sections";
 import { featuresInReaderUnits } from "../features-units";
 import { DEFAULT_UNIT_PREFERENCES } from "@/lib/measurements/display-transform";
@@ -132,7 +131,6 @@ beforeEach(() => {
   // No provider configured → the function returns `skipped` once it gets
   // past the cache short-circuit, which is enough to prove the branch.
   resolveProviderChain.mockResolvedValue([]);
-  resolveProvider.mockResolvedValue({ type: "none" });
   extractFeatures.mockResolvedValue(FEATURES);
   userUpdate.mockResolvedValue({});
   aiCapabilityForRecord.mockResolvedValue({
@@ -174,7 +172,6 @@ describe("generateComprehensiveInsight — the briefing capability at the wire",
       expect(outcome).toEqual({ status: "skipped", reason: skipped });
       expect(aiCapabilityForRecord).toHaveBeenCalledWith("u1", "briefing");
       expect(resolveProviderChain).not.toHaveBeenCalled();
-      expect(resolveProvider).not.toHaveBeenCalled();
       expect(runRawCompletionWithFallback).not.toHaveBeenCalled();
       expect(extractFeatures).not.toHaveBeenCalled();
     },
@@ -255,10 +252,12 @@ describe("generateComprehensiveInsight — content-hash gate (v1.16.8)", () => {
       insightsPrivacyMode: "aggregated",
       insightsCachedAt: new Date(Date.now() - 26 * 60 * 60 * 1000),
       insightsCachedTextEncrypted: sealInsightsCachedText(
-        JSON.stringify({ dailyBriefing: { p: "old" } }),
+        JSON.stringify({ dailyBriefing: { paragraph: "old" } }),
       ),
       insightsExcludeMetrics: [],
       insightsSnapshotHash: FEATURES_HASH,
+      // Today's phrasing re-roll already ran, so nothing reaches a provider.
+      insightsBriefingRerollDate: buildRerollDateKey(),
     });
 
     const outcome = await generateComprehensiveInsight("u1", {
@@ -286,7 +285,7 @@ describe("generateComprehensiveInsight — content-hash gate (v1.16.8)", () => {
       insightsPrivacyMode: "aggregated",
       insightsCachedAt: new Date(Date.now() - 26 * 60 * 60 * 1000),
       insightsCachedTextEncrypted: sealInsightsCachedText(
-        JSON.stringify({ dailyBriefing: { p: "old" } }),
+        JSON.stringify({ dailyBriefing: { paragraph: "old" } }),
       ),
       insightsExcludeMetrics: [],
       // Stored fingerprint from an older data state.
@@ -294,7 +293,7 @@ describe("generateComprehensiveInsight — content-hash gate (v1.16.8)", () => {
     });
     runRawCompletionWithFallback.mockResolvedValue({
       result: {
-        content: JSON.stringify({ dailyBriefing: { p: "new" } }),
+        content: JSON.stringify({ dailyBriefing: { paragraph: "new" } }),
         tokensUsed: 10,
         providerType: "openai",
         model: "m",
@@ -338,7 +337,7 @@ describe("generateComprehensiveInsight — content-hash gate (v1.16.8)", () => {
       insightsPrivacyMode: "aggregated",
       insightsCachedAt: new Date(Date.now() - 26 * 60 * 60 * 1000),
       insightsCachedTextEncrypted: sealInsightsCachedText(
-        JSON.stringify({ dailyBriefing: { p: "old" } }),
+        JSON.stringify({ dailyBriefing: { paragraph: "old" } }),
       ),
       insightsExcludeMetrics: [],
       insightsSnapshotHash: FEATURES_HASH,
@@ -347,7 +346,7 @@ describe("generateComprehensiveInsight — content-hash gate (v1.16.8)", () => {
     });
     runRawCompletionWithFallback.mockResolvedValue({
       result: {
-        content: JSON.stringify({ dailyBriefing: { p: "new" } }),
+        content: JSON.stringify({ dailyBriefing: { paragraph: "new" } }),
         tokensUsed: 10,
         providerType: "openai",
         model: "m",
@@ -395,7 +394,7 @@ describe("generateComprehensiveInsight — content-hash gate (v1.16.8)", () => {
       insightsPrivacyMode: "aggregated",
       insightsCachedAt: new Date(Date.now() - 1 * 60 * 60 * 1000),
       insightsCachedTextEncrypted: sealInsightsCachedText(
-        JSON.stringify({ dailyBriefing: { p: "english" } }),
+        JSON.stringify({ dailyBriefing: { paragraph: "english" } }),
       ),
       insightsCachedLocale: "en",
       insightsExcludeMetrics: [],
@@ -417,14 +416,14 @@ describe("generateComprehensiveInsight — content-hash gate (v1.16.8)", () => {
       insightsPrivacyMode: "aggregated",
       insightsCachedAt: new Date(Date.now() - 26 * 60 * 60 * 1000),
       insightsCachedTextEncrypted: sealInsightsCachedText(
-        JSON.stringify({ dailyBriefing: { p: "old" } }),
+        JSON.stringify({ dailyBriefing: { paragraph: "old" } }),
       ),
       insightsExcludeMetrics: [],
       insightsSnapshotHash: null,
     });
     runRawCompletionWithFallback.mockResolvedValue({
       result: {
-        content: JSON.stringify({ dailyBriefing: { p: "new" } }),
+        content: JSON.stringify({ dailyBriefing: { paragraph: "new" } }),
         tokensUsed: 10,
         providerType: "openai",
         model: "m",
@@ -463,7 +462,7 @@ describe("generateComprehensiveInsight — content-hash gate (v1.16.8)", () => {
     });
     runRawCompletionWithFallback.mockResolvedValue({
       result: {
-        content: JSON.stringify({ dailyBriefing: { p: "recovered" } }),
+        content: JSON.stringify({ dailyBriefing: { paragraph: "recovered" } }),
         tokensUsed: 10,
         providerType: "openai",
         model: "m",
@@ -500,7 +499,7 @@ describe("generateComprehensiveInsight — content-hash gate (v1.16.8)", () => {
     });
     runRawCompletionWithFallback.mockResolvedValue({
       result: {
-        content: JSON.stringify({ dailyBriefing: { p: "new" } }),
+        content: JSON.stringify({ dailyBriefing: { paragraph: "new" } }),
         tokensUsed: 10,
         providerType: "openai",
         model: "m",
@@ -543,7 +542,7 @@ describe("generateComprehensiveInsight — usage level", () => {
       insightsPrivacyMode: "aggregated",
       insightsCachedAt: new Date(Date.now() - 26 * 60 * 60 * 1000),
       insightsCachedTextEncrypted: sealInsightsCachedText(
-        JSON.stringify({ dailyBriefing: { p: "old" } }),
+        JSON.stringify({ dailyBriefing: { paragraph: "old" } }),
       ),
       insightsExcludeMetrics: [],
       insightsSnapshotHash: FEATURES_HASH,

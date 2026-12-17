@@ -69,8 +69,15 @@ const SHARED_SYMBOLS: ReadonlySet<string> = new Set([
   "dBA",
   "ppm",
   "mL/(kg·min)",
+  // Apple physical effort, a MET-like rate. The symbol is the unit.
+  "kcal/(hr·kg)",
   "kg/m²",
   "mL",
+  // Litres and litres per minute (spirometry), SI symbols every locale reads.
+  "L",
+  "L/min",
+  // Watts (Apple running power), the SI symbol.
+  "W",
   "h",
   "min",
   "/ 5",
@@ -130,7 +137,7 @@ describe("measurementUnitLabel", () => {
   });
 
   it("leads a meta line only when there is a unit to show", () => {
-    expect(measurementUnitMetaLead("WEIGHT", "kg", t)).toBe("kg · ");
+    expect(measurementUnitMetaLead("WEIGHT", "kg", t)).toBe("kg, ");
     expect(measurementUnitMetaLead("PHQ9_SCORE", "score", t)).toBeNull();
   });
 });

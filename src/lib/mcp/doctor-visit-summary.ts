@@ -20,6 +20,8 @@ import type { DoctorReportData } from "@/lib/doctor-report-data";
 import { getMetricStatusMeta } from "@/lib/insights/metric-status-registry";
 import { fenceUserText } from "@/lib/ai/coach/data-fence";
 import { labUnitText } from "@/lib/labs/dimensionless";
+import { ownValue } from "@/lib/own-key";
+import { recoverySourceLabelEn } from "@/lib/scores/registry";
 
 /**
  * Fallback units for the headline specialised metric types the generic
@@ -48,7 +50,7 @@ function unitAndBandFor(type: string): {
         : null,
     };
   }
-  return { unit: FALLBACK_UNITS[type] ?? "", referenceBand: null };
+  return { unit: ownValue(FALLBACK_UNITS, type) ?? "", referenceBand: null };
 }
 
 const round = (n: number): number => Math.round(n * 100) / 100;
@@ -101,6 +103,10 @@ export function summariseForVisit(
 
   const wellness = (data.wellnessScores ?? []).map((w) => ({
     score: w.type,
+    // A recovery row carries one source and is named by it.
+    ...(w.type === "RECOVERY_SCORE" && w.source
+      ? { label: recoverySourceLabelEn(w.source), scaleMax: w.scaleMax ?? 100 }
+      : {}),
     latest: round(w.latest),
     avg: round(w.avg),
     note: "descriptive composite, not a clinical assessment",

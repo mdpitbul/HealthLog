@@ -1,5 +1,5 @@
 /**
- * v1.8.1 B15 follow-on — per-slot timing classification for the History
+ * v1.8.1 follow-on — per-slot timing classification for the History
  * compliance heatmap.
  *
  * The `dailyCompliance` builder in `GET /api/medications/[id]/compliance`
@@ -503,6 +503,7 @@ describe("GET /api/medications/[id]/compliance — caching and limits", () => {
     // Column-bounded: only the five fields the math consumes
     // (v1.15.20 adds the slot-binding provenance for pinned takes).
     expect(call.select).toEqual({
+      medicationId: true,
       takenAt: true,
       skipped: true,
       scheduledFor: true,

@@ -26,7 +26,7 @@ export const measurementTypeEnum = z.enum([
   "WALKING_RUNNING_DISTANCE",
   "VO2_MAX",
   "BODY_TEMPERATURE",
-  // ── v1.4.25 W5d Withings full coverage ──
+  // ── v1.4.25 Withings full coverage ──
   "FAT_FREE_MASS",
   "FAT_MASS",
   "MUSCLE_MASS",
@@ -34,7 +34,7 @@ export const measurementTypeEnum = z.enum([
   "PULSE_WAVE_VELOCITY",
   "VASCULAR_AGE",
   "VISCERAL_FAT",
-  // ── v1.4.25 W8d Apple Health server-prep ──
+  // ── v1.4.25 Apple Health server-prep ──
   "AUDIO_EXPOSURE_ENV",
   "AUDIO_EXPOSURE_HEADPHONE",
   "TIME_IN_DAYLIGHT",
@@ -72,6 +72,7 @@ export const measurementTypeEnum = z.enum([
   "LOW_HEART_RATE_EVENT",
   "WALKING_STEADINESS_EVENT",
   "BREATHING_DISTURBANCE_EVENT",
+  "HYPERTENSION_EVENT",
   // ── v1.10.0 — computed scores (WX-C) ──
   // Server-derived wellness scores (0–100, unit `score`). Minted by a
   // nightly engine from the user's already-stored signals and persisted as a
@@ -86,8 +87,7 @@ export const measurementTypeEnum = z.enum([
   // Native WHOOP scores ingest server-side as `source = WHOOP`. DAY_STRAIN /
   // HRV_RMSSD are deliberately distinct from STRAIN_SCORE / SDNN
   // HEART_RATE_VARIABILITY so a device-native value never shares a bucket
-  // with a derived proxy. See `apple-health-mapping.ts` convention block and
-  // `.planning/v1.11-build/epic-A-whoop-buildspec.md` §3.2.
+  // with a derived proxy. See `apple-health-mapping.ts` convention block.
   "HRV_RMSSD",
   "DAY_STRAIN",
   "WORKOUT_STRAIN",
@@ -173,6 +173,32 @@ export const measurementTypeEnum = z.enum([
   "BASAL_ENERGY_BURNED",
   // ── blood ketones (#1367), beta-hydroxybutyrate in mmol/L ──
   "BLOOD_KETONES",
+  // ── Apple Health ingest v2 (v1.48.2) ──
+  "LOW_CARDIO_FITNESS_EVENT",
+  "MENOPAUSAL_STATE",
+  "BLEEDING_AFTER_MENOPAUSE",
+  "INSULIN_DELIVERY",
+  "INHALER_USAGE",
+  "FEV1",
+  "FVC",
+  "PEAK_EXPIRATORY_FLOW",
+  // Apple effort. The logged score and the watch's estimate are separate
+  // types so a day mean of one cannot blend them.
+  "WORKOUT_EFFORT_SCORE",
+  "ESTIMATED_WORKOUT_EFFORT_SCORE",
+  "PHYSICAL_EFFORT",
+  // Apple sport quantities (#1415): cycling and rowing distance, rowing
+  // speed and the running dynamics.
+  "CYCLING_DISTANCE",
+  "ROWING_DISTANCE",
+  "ROWING_SPEED",
+  "RUNNING_SPEED",
+  "RUNNING_POWER",
+  "RUNNING_GROUND_CONTACT_TIME",
+  "RUNNING_VERTICAL_OSCILLATION",
+  "RUNNING_STRIDE_LENGTH",
+  // The sleep debt a device reports for the night (WHOOP), in minutes.
+  "SLEEP_DEBT",
 ]);
 
 /**
@@ -188,6 +214,21 @@ export const EVENT_MEASUREMENT_TYPES: ReadonlySet<string> = new Set<string>([
   "LOW_HEART_RATE_EVENT",
   "WALKING_STEADINESS_EVENT",
   "BREATHING_DISTURBANCE_EVENT",
+  "HYPERTENSION_EVENT",
+  "LOW_CARDIO_FITNESS_EVENT",
+]);
+
+/**
+ * Category STATE MeasurementTypes: the row carries a HealthKit codepoint
+ * (`MENOPAUSAL_STATE` 1 menopause / 2 perimenopause / 3 none,
+ * `BLEEDING_AFTER_MENOPAUSE` 1 unspecified to 4 heavy, 5 none), not a
+ * magnitude. Like an event, a state is never a numeric series: no trend
+ * chart, timeline line, correlation channel, baseline or numeric Coach
+ * series; the rollup keeps the latest state of a period.
+ */
+export const STATE_MEASUREMENT_TYPES: ReadonlySet<string> = new Set<string>([
+  "MENOPAUSAL_STATE",
+  "BLEEDING_AFTER_MENOPAUSE",
 ]);
 
 export const glucoseContextEnum = z.enum([
@@ -291,7 +332,7 @@ export const createMeasurementSchema = z
     // 0274). The "required on a glucose row" half below is a rule of THIS
     // schema only — see the refine.
     glucoseContext: glucoseContextEnum.optional(),
-    // v1.4.25 (code-review M4): the single-entry POST
+    // v1.4.25 (code-review): the single-entry POST
     // dropped `deviceType` silently because the column existed on
     // `Measurement` and was accepted by the batch route, but never
     // declared in this schema. iOS clients that POST one row at a
@@ -348,6 +389,11 @@ export const updateMeasurementSchema = z.object({
     )
     .nullable()
     .optional(),
+  // #1407 — the meal context of a blood glucose reading can be corrected
+  // after it is saved. `null` clears it (sensor and MCP rows carry none).
+  // The schema cannot know the row's type; the route refuses the field on
+  // any row that is not BLOOD_GLUCOSE.
+  glucoseContext: glucoseContextEnum.nullable().optional(),
 });
 
 /**
@@ -417,7 +463,11 @@ export const listMeasurementsSchema = z
     // filter rides a distinct param. Validated against `MeasurementSource`;
     // threaded into the plain-list `where`. Backed by the `(userId, source,
     // measuredAt)` index (migration 0136).
-    sourceEq: measurementSourceEnum.optional(),
+    sourceEq: measurementSourceEnum
+      .optional()
+      .describe(
+        "Only this source's rows. Narrows the plain list and, since 1.50, the chart's daily series (`source=rollup` with `aggregate=daily`), which then shows one source alone instead of the canonical pick across sources.",
+      ),
     // Only the rows the HealthLog app writes into Apple Health
     // (`appleHealthMirror`, #1272): the app's historical backfill pages this
     // instead of one fetch per source. A plain-list filter.

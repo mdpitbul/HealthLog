@@ -1,24 +1,6 @@
-import {
-  Activity,
-  Bell,
-  Brain,
-  ClipboardList,
-  Droplets,
-  FileScan,
-  FlaskConical,
-  History,
-  Home,
-  Lightbulb,
-  MessagesSquare,
-  Pill,
-  Settings,
-  Stethoscope,
-  Syringe,
-  Thermometer,
-  Trophy,
-  Waves,
-  type LucideIcon,
-} from "lucide-react";
+import type { LucideIcon } from "lucide-react";
+
+import { RAIL_ICONS as ICON } from "@/components/layout/destination-icons/rail";
 
 import type { ModuleKey } from "@/lib/modules/registry";
 import { isSurfaceVisible, surfaceModule } from "@/lib/modules/surface";
@@ -28,7 +10,8 @@ import {
   recordSettingsLandingDestination,
   type SettingsRecordContext,
 } from "@/lib/record-settings/classification";
-import { isSharedRecordPathPresentable } from "@/lib/navigation/shared-record";
+import { isSharedRecordPathOpen } from "@/lib/navigation/shared-record";
+import type { RecordViewer } from "@/lib/sharing/record-page-surfaces";
 import type { ShareDomain } from "@/lib/sharing/scope";
 
 /**
@@ -50,6 +33,8 @@ import type { ShareDomain } from "@/lib/sharing/scope";
  */
 export interface NavDestination {
   href: string;
+  /** The rail group it is listed under (`NAV_GROUPS`). */
+  group: NavGroupId;
   /** i18n key under the `nav.*` namespace. */
   tKey: string;
   icon: LucideIcon;
@@ -81,34 +66,82 @@ export interface NavDestination {
 }
 
 /**
- * The canonical ordered destination list. Cycle sits where it always has
- * (after Medications) and is filtered out when the account gate is off;
- * the order is otherwise identical for both surfaces.
+ * The rail's groups, in order: the one map the sidebar, the phone's More
+ * sheet and the search palette read (#1113). Dashboard stands alone on top
+ * without a heading; the three headings are plain labels, never a control, so
+ * nothing can be hidden behind a closed group. Each group keeps one entry no
+ * module can switch off (Measurements, Checkups, Insights), and a group whose
+ * entries are all gone in a shared record loses its heading with them.
  */
-// v1.19.1 — the clinical/insight spine below the dashboard/measurements/
-// mood/cycle head follows one fixed sequence, each entry directly below the
-// previous: Medications → Vorsorge → Labs → Illness → Insights → Coach →
-// Achievements. A disabled module simply drops out; the rest keep this order.
+export const NAV_GROUPS = [
+  { id: "home", labelKey: null },
+  { id: "tracking", labelKey: "nav.groups.tracking" },
+  { id: "record", labelKey: "nav.groups.record" },
+  { id: "analysis", labelKey: "nav.groups.analysis" },
+] as const satisfies ReadonlyArray<{ id: string; labelKey: string | null }>;
+
+export type NavGroupId = (typeof NAV_GROUPS)[number]["id"];
+
+/** The heading key of a group, null for the unheaded top group. */
+export function navGroupLabelKey(group: NavGroupId): string | null {
+  return NAV_GROUPS.find((g) => g.id === group)?.labelKey ?? null;
+}
+
+/**
+ * Visible destinations under their groups, in group order, entries in list
+ * order. A group with no visible entry is left out, heading and all, so a
+ * switched-off module leaves neither a gap nor an empty heading.
+ */
+export function groupNavDestinations<T extends { group: NavGroupId }>(
+  items: ReadonlyArray<T>,
+): Array<{ id: NavGroupId; labelKey: string | null; items: T[] }> {
+  return NAV_GROUPS.map((g) => ({
+    id: g.id,
+    labelKey: g.labelKey,
+    items: items.filter((item) => item.group === g.id),
+  })).filter((g) => g.items.length > 0);
+}
+
+/**
+ * The canonical ordered destination list, grouped (`NAV_GROUPS`): the entries
+ * of a group sit together and the groups follow the map's order, which
+ * `nav-model.test.ts` holds. A disabled module simply drops out; the rest keep
+ * this order. Since #1113 Medications sits second, beside Measurements, and
+ * Timeline opens the Analysis group.
+ */
 export const NAV_DESTINATIONS: ReadonlyArray<NavDestination> = [
   {
     href: "/",
+    group: "home",
     sharedRecord: true,
     tKey: "nav.dashboard",
-    icon: Home,
+    icon: ICON.dashboard,
     tourId: "nav-dashboard",
   },
   {
     href: "/measurements",
+    group: "tracking",
     sharedRecord: true,
     tKey: "nav.measurements",
-    icon: Activity,
+    icon: ICON.measurements,
     tourId: "nav-measurements",
   },
   {
+    href: "/medications",
+    group: "tracking",
+    sharedRecord: true,
+    tKey: "nav.medications",
+    icon: ICON.medications,
+    tourId: "nav-medications",
+    // v1.18.1 — medications graduated from a CORE domain to a toggleable
+    // module; the nav entry now drops when the account turns the module off.
+  },
+  {
     href: "/mood",
+    group: "tracking",
     sharedRecord: true,
     tKey: "nav.mood",
-    icon: Waves,
+    icon: ICON.mood,
     tourId: "nav-mood",
   },
   // v1.25.0 — opt-in mental-health screeners (PHQ-9 / GAD-7), beside mood.
@@ -117,26 +150,19 @@ export const NAV_DESTINATIONS: ReadonlyArray<NavDestination> = [
   // no longer borrows the Insights tab strip / layout shell).
   {
     href: "/mental-wellbeing",
+    group: "tracking",
     sharedRecord: true,
     tKey: "nav.mentalWellbeing",
-    icon: Brain,
+    icon: ICON.mentalWellbeing,
     tourId: "nav-mental-wellbeing",
   },
   {
     href: "/cycle",
+    group: "tracking",
     sharedRecord: true,
     tKey: "nav.cycle",
-    icon: Droplets,
+    icon: ICON.cycle,
     tourId: "nav-cycle",
-  },
-  {
-    href: "/medications",
-    sharedRecord: true,
-    tKey: "nav.medications",
-    icon: Pill,
-    tourId: "nav-medications",
-    // v1.18.1 — medications graduated from a CORE domain to a toggleable
-    // module; the nav entry now drops when the account turns the module off.
   },
   // v1.17.1 — Vorsorge (preventive-care) gets a top-level nav home in the
   // clinical spine. It is a first-class tracking surface ("wann muss ich was
@@ -144,10 +170,11 @@ export const NAV_DESTINATIONS: ReadonlyArray<NavDestination> = [
   // render — not buried three taps deep under Settings → Reminders. The
   // Reminders hub still links to it; this is the direct front door.
   {
-    href: "/checkups",
+    href: "/care",
+    group: "record",
     sharedRecord: true,
     tKey: "nav.vorsorge",
-    icon: Stethoscope,
+    icon: ICON.care,
     tourId: "nav-vorsorge",
     // v1.18.1 — deliberately owned by no module (absent from the surface
     // map). Unlike
@@ -160,27 +187,51 @@ export const NAV_DESTINATIONS: ReadonlyArray<NavDestination> = [
   },
   {
     href: "/labs",
+    group: "record",
     sharedRecord: true,
     tKey: "nav.labs",
-    icon: FlaskConical,
+    icon: ICON.labs,
     tourId: "nav-labs",
+  },
+  // imaging exams, beside lab results. Owned by `imaging` in
+  // the surface map (default-on); SURFACE-gated like `/vaccinations`.
+  {
+    href: "/imaging",
+    group: "record",
+    sharedRecord: true,
+    tKey: "nav.imaging",
+    icon: ICON.imaging,
+    tourId: "nav-imaging",
   },
   {
     href: "/profile",
+    group: "record",
     sharedRecord: true,
     sharedRecordOnly: true,
     tKey: "nav.profile",
-    icon: ClipboardList,
+    icon: ICON.medicalHistory,
     tourId: "nav-profile",
   },
   // v1.18.1 — the illness/condition journal sits in the clinical spine
   // next to Labs. Owned by `illness` in the surface map.
   {
     href: "/illness",
+    group: "record",
     sharedRecord: true,
     tKey: "nav.illness",
-    icon: Thermometer,
+    icon: ICON.illness,
     tourId: "nav-illness",
+  },
+  // The seizure diary, beside the illness journal. Owned by
+  // the opt-in `seizures` module in the surface map, so it appears only once
+  // the record switches the diary on.
+  {
+    href: "/seizures",
+    group: "record",
+    sharedRecord: true,
+    tKey: "nav.seizures",
+    icon: ICON.seizures,
+    tourId: "nav-seizures",
   },
   // v1.37.3: the immunization log sits in the clinical spine beside Illness.
   // Owned by `vaccinations` in the surface map (default-on; it drops only when
@@ -189,9 +240,10 @@ export const NAV_DESTINATIONS: ReadonlyArray<NavDestination> = [
   // re-enabling finds every dose intact.
   {
     href: "/vaccinations",
+    group: "record",
     sharedRecord: true,
     tKey: "nav.vaccinations",
-    icon: Syringe,
+    icon: ICON.vaccinations,
     tourId: "nav-vaccinations",
   },
   // v1.18.0 — Workouts and Recovery both left the left-nav: each already
@@ -202,21 +254,26 @@ export const NAV_DESTINATIONS: ReadonlyArray<NavDestination> = [
   // spine after Illness. Owned by `inboundDocuments` in the surface map.
   {
     href: "/documents",
+    group: "record",
     sharedRecord: true,
     tKey: "nav.documents",
-    icon: FileScan,
+    icon: ICON.documents,
     tourId: "nav-documents",
   },
-  // v1.42 (#613) — the life timeline, after Documents and before Insights.
+  // The emergency card is not a destination here: it is set up once and then
+  // waits in the background, so it opens from the account menu
+  // (`NAV_ACCOUNT_MENU_DESTINATIONS` below) rather than taking a rail slot.
+  // v1.42 (#613) — the life timeline, first under Analysis.
   // Owned by the opt-in `timeline` module in the surface map, so it appears
   // only once the person switches it on; on a phone it lands in the More hub
   // and takes no primary slot. A record read across sections: a delegate
   // holding the whole record sees it, a scoped grant never does.
   {
     href: "/timeline",
+    group: "analysis",
     sharedRecord: true,
     tKey: "nav.timeline",
-    icon: History,
+    icon: ICON.timeline,
     tourId: "nav-timeline",
   },
   // Insights belongs to no module: the `insights` key means AI analysis, and
@@ -246,8 +303,9 @@ export const NAV_DESTINATIONS: ReadonlyArray<NavDestination> = [
   // generation surface rather than a read of one.
   {
     href: "/insights",
+    group: "analysis",
     tKey: "nav.insights",
-    icon: Lightbulb,
+    icon: ICON.insights,
     tourId: "nav-insights",
   },
   // v1.17.1 — the Coach finally gets a single labeled nav home. It
@@ -256,15 +314,17 @@ export const NAV_DESTINATIONS: ReadonlyArray<NavDestination> = [
   // could miss the differentiator entirely. The other entry points stay.
   {
     href: "/coach",
+    group: "analysis",
     tKey: "nav.coach",
-    icon: MessagesSquare,
+    icon: ICON.coach,
     tourId: "nav-coach",
   },
   {
     href: "/achievements",
+    group: "analysis",
     sharedRecord: true,
     tKey: "nav.achievements",
-    icon: Trophy,
+    icon: ICON.achievements,
     tourId: "nav-achievements",
   },
 ];
@@ -282,10 +342,15 @@ export const NAV_DESTINATIONS: ReadonlyArray<NavDestination> = [
  *
  * Order is the footer/menu order: Settings → Notifications.
  *
+ * Notifications is one place: Settings > Notifications, under the same name
+ * and bell as its Settings row. The per-channel matrix is that page's last
+ * group (`#per-channel`); `/notifications` forwards there.
+ *
  * Admin is intentionally NOT here: it is a role-gated surface that never
  * appears under a switch, so it stays local to each bar.
  */
 export interface NavUtilityDestination {
+  id: "settings" | "notifications";
   href: string;
   /** i18n key under the `nav.*` namespace. */
   tKey: string;
@@ -293,15 +358,25 @@ export interface NavUtilityDestination {
 }
 
 export const NAV_UTILITY_DESTINATIONS: ReadonlyArray<NavUtilityDestination> = [
-  { href: "/settings/account", tKey: "nav.settings", icon: Settings },
-  { href: "/notifications", tKey: "nav.notifications", icon: Bell },
+  {
+    id: "settings",
+    href: "/settings/account",
+    tKey: "nav.settings",
+    icon: ICON.settings,
+  },
+  {
+    id: "notifications",
+    href: "/settings/notifications",
+    tKey: "nav.notifications",
+    icon: ICON.notifications,
+  },
 ];
 
 /** Is this utility entry the Settings door, wherever it lands. */
 export function isSettingsUtilityDestination(
-  d: Pick<NavUtilityDestination, "href">,
+  d: Pick<NavUtilityDestination, "id">,
 ): boolean {
-  return d.href.startsWith("/settings/");
+  return d.id === "settings";
 }
 
 /**
@@ -331,6 +406,57 @@ export function visibleUtilityDestinations(
   if (landing === null) return [];
   return NAV_UTILITY_DESTINATIONS.filter(isSettingsUtilityDestination).map(
     (d) => ({ ...d, href: `/settings/${landing}` }),
+  );
+}
+
+/**
+ * Record pages that open from the account menu rather than the rail.
+ *
+ * The emergency card (blood group, allergies, medications and contacts to show
+ * a stranger, with its offline copy, wallet card and QR link) is set up once
+ * and then lives in the background, so it takes no slot in the sidebar or the
+ * phone's More sheet. It sits in both account menus beside the account
+ * utilities, and stays reachable from Medical history, Settings > Health
+ * record and the search palette.
+ *
+ * Unlike the utility tail these are pages OF THE RECORD, so inside a shared
+ * record they follow their routes' rule (`RECORD_PAGE_SURFACES`) exactly as a
+ * rail destination flagged `sharedRecord` does: the guardian of a managed
+ * profile holds the profile's card, an adult's delegate never does. Core: no
+ * module owns any of them.
+ */
+export interface NavAccountMenuDestination {
+  href: string;
+  /** i18n key under the `nav.*` namespace. */
+  tKey: string;
+  icon: LucideIcon;
+}
+
+export const NAV_ACCOUNT_MENU_DESTINATIONS: ReadonlyArray<NavAccountMenuDestination> =
+  [
+    {
+      href: "/emergency-card",
+      tKey: "nav.emergencyCard",
+      icon: ICON.emergencyCard,
+    },
+  ];
+
+/**
+ * The account-menu record pages visible to this session. Both account menus
+ * and the search palette read it, so the three cannot disagree about when the
+ * emergency card is offered.
+ */
+export function visibleAccountMenuDestinations(
+  opts: {
+    sharedRecord?: boolean;
+    sections?: readonly ShareDomain[] | null;
+    record?: NavRecordContext | null;
+  } = {},
+): NavAccountMenuDestination[] {
+  if (!opts.sharedRecord) return [...NAV_ACCOUNT_MENU_DESTINATIONS];
+  const viewer = sharedViewer(opts.sections ?? null, opts.record ?? null);
+  return NAV_ACCOUNT_MENU_DESTINATIONS.filter((d) =>
+    isSharedRecordPathOpen(d.href, viewer),
   );
 }
 
@@ -371,19 +497,48 @@ export function navDestinationModule(
  * mounted the real map applies. The default keeps the pure helper fail-open
  * for non-component callers that pass a settled map.
  */
+/**
+ * The kind of record on screen and the grant's level, as the server resolved
+ * them (`useRecordCapabilities`). Absent reads as an adult's record with no
+ * level, which opens no page whose routes admit only a guardian.
+ */
+export type NavRecordContext = Pick<RecordViewer, "recordKind" | "level">;
+
+function sharedViewer(
+  sections: readonly ShareDomain[] | null,
+  record: NavRecordContext | null,
+): RecordViewer {
+  return {
+    inSharedRecord: true,
+    recordKind: record?.recordKind ?? "shared",
+    level: record?.level ?? null,
+    sections,
+  };
+}
+
 function isNavDestinationVisible(
   d: NavDestination,
   modules: ModuleVisibilityMap | undefined,
   mounted = true,
   sharedRecord = false,
   sections: readonly ShareDomain[] | null = null,
+  record: NavRecordContext | null = null,
 ): boolean {
-  if (
-    sharedRecord &&
-    (d.sharedRecord !== true ||
-      !isSharedRecordPathPresentable(d.href, sections))
-  ) {
-    return false;
+  if (sharedRecord) {
+    const viewer = sharedViewer(sections, record);
+    // #1615 — a managed profile's guardian holds the owner's rights, so the
+    // destinations open to them whether or not sharing marks them; the path
+    // gate alone decides (it keeps Settings and Admin to their own rules).
+    const ownerRights =
+      viewer.recordKind === "managed" &&
+      viewer.level === "manage" &&
+      sections === null;
+    if (
+      (!ownerRights && d.sharedRecord !== true) ||
+      !isSharedRecordPathOpen(d.href, viewer)
+    ) {
+      return false;
+    }
   }
   // The inverse marker: a destination that exists ONLY inside somebody else's
   // record (the read-only profile summary). Guarded on `!sharedRecord` rather
@@ -421,7 +576,7 @@ export function isDestinationInSharedRecord(
   pathname: string,
   sections: readonly ShareDomain[] | null = null,
 ): boolean {
-  return isSharedRecordPathPresentable(pathname, sections);
+  return isSharedRecordPathOpen(pathname, sharedViewer(sections, null));
 }
 
 /**
@@ -440,9 +595,17 @@ export function visibleNavDestinations(
   mounted = true,
   sharedRecord = false,
   sections: readonly ShareDomain[] | null = null,
+  record: NavRecordContext | null = null,
 ): NavDestination[] {
   return NAV_DESTINATIONS.filter((d) =>
-    isNavDestinationVisible(d, modules, mounted, sharedRecord, sections),
+    isNavDestinationVisible(
+      d,
+      modules,
+      mounted,
+      sharedRecord,
+      sections,
+      record,
+    ),
   );
 }
 
@@ -463,6 +626,7 @@ export interface MobileMoreHubEntry {
   href: string;
   tKey: string;
   icon: LucideIcon;
+  group: NavGroupId;
 }
 
 /**
@@ -483,15 +647,18 @@ export function mobileMoreHubDestinations(opts: {
   sharedRecord?: boolean;
   /** Server-resolved scope for the active shared record. */
   sections?: readonly ShareDomain[] | null;
+  /** Server-resolved kind and level of the active shared record. */
+  record?: NavRecordContext | null;
 }): MobileMoreHubEntry[] {
   return visibleNavDestinations(
     opts.modules,
     opts.mounted ?? true,
     opts.sharedRecord ?? false,
     opts.sections ?? null,
+    opts.record ?? null,
   )
     .filter((d) => !BOTTOM_NAV_PRIMARY_SLOT_HREFS.includes(d.href))
-    .map((d) => ({ href: d.href, tKey: d.tKey, icon: d.icon }));
+    .map((d) => ({ href: d.href, tKey: d.tKey, icon: d.icon, group: d.group }));
 }
 
 /**

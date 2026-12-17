@@ -28,7 +28,7 @@ import { clientAbortMs } from "@/lib/ai/effective-timeout";
 import type { BriefingFailureClass } from "@/lib/insights/briefing-failure-marker";
 
 /**
- * v1.4.16 (CRITICAL C1 + C2) — shared TanStack Query
+ * v1.4.16 — shared TanStack Query
  * helper that reads the rich advisor payload from `/api/insights/generate`.
  *
  * Why a POST under a `useQuery` rather than a dedicated GET endpoint:
@@ -54,8 +54,9 @@ export interface InsightAdvisorPayload {
    * strip + briefing card. Lives on the cached payload alongside the
    * legacy `insights` shape (see `aiInsightResponseSchema` — the
    * `.passthrough()` lets the field round-trip through any provider).
-   * Validated client-side via the schema's `safeParse` to keep a
-   * malformed payload from poisoning the briefing card.
+   * Read client-side through `readDailyBriefing`, the reader the server
+   * gates every generation with, to keep a malformed payload from
+   * poisoning the briefing card.
    */
   dailyBriefing?: DailyBriefingPayload | null;
   /**
@@ -116,8 +117,7 @@ export interface InsightAdvisorPayload {
  * `AbortController` so a cache-miss path (server still warming out of
  * band) does not pin the mother-page main thread. The strip stays
  * interactive in the DOM; dropping the worst case from 30 s to 8 s
- * eliminates the mobile-tap-block window per
- * `.planning/research/v15-insights-blocking-bug.md` fix 1.
+ * eliminates the mobile-tap-block window.
  */
 const ADVISOR_TIMEOUT_MS = 8_000;
 
@@ -216,6 +216,86 @@ export interface AdvisorSettleState {
   /** The query's `dataUpdateCount` when settling began; poll attempts count
    *  from here, not from mount. */
   startedAtUpdateCount: number;
+  /** How many polls this settle may make. Absent means
+   *  `ADVISOR_REVALIDATE_POLL_MAX_ATTEMPTS` (see `advisorSettleMaxAttempts`). */
+  maxAttempts?: number;
+}
+
+/**
+ * The poll ceiling for one settle (#1499).
+ *
+ * The settle used to assume the client had given up at the end of its own
+ * budget, so the server's generation was nearly done and ten polls were
+ * enough. A proxy in front of the app may cut the request much earlier (a
+ * self-hoster saw it end after 45 s while the server answered after 108 s),
+ * and then the server can still be working for as long as the browser would
+ * have waited. The settle watches for that remainder, plus one interval for
+ * the cache write, and never for fewer than the old ten polls.
+ */
+export function advisorSettleMaxAttempts(
+  responseTimeoutMs: number | null | undefined,
+  elapsedMs: number,
+): number {
+  const remainingMs = forceAdvisorTimeoutMs(responseTimeoutMs) - elapsedMs;
+  return Math.max(
+    ADVISOR_REVALIDATE_POLL_MAX_ATTEMPTS,
+    Math.ceil(remainingMs / ADVISOR_REVALIDATE_POLL_MS) + 1,
+  );
+}
+
+/**
+ * The settle a timed-out regenerate enters: the payload the page was showing
+ * is the baseline, and the poll budget covers what is left of the server's
+ * own bound. Exported so the slow-model test drives the hook's exact start.
+ */
+export function beginAdvisorSettle(
+  current: AdvisorFetchResult | undefined,
+  startedAtUpdateCount: number,
+  responseTimeoutMs: number | null | undefined,
+  elapsedMs: number,
+): AdvisorSettleState {
+  return {
+    baselineCachedAt: current?.payload?.cachedAt ?? null,
+    baselineFailed: current?.payload?.generationFailed ?? false,
+    startedAtUpdateCount,
+    maxAttempts: advisorSettleMaxAttempts(responseTimeoutMs, elapsedMs),
+  };
+}
+
+/**
+ * Until when this page's briefing reads ask the server not to warm
+ * (`GET ?warm=0`): the polls that settle a regenerate the client stopped
+ * waiting for. The server is still generating that briefing inline, and a
+ * read of a stale cache would otherwise enqueue a warm beside it, a second
+ * model run on the same briefing that the warm's singleton window (360 s)
+ * no longer folds once the settle runs longer. Set when a settle begins,
+ * cleared when it resolves, and it lapses on its own after the settle's
+ * last poll, so a settle the page never resolved cannot keep later reads
+ * from warming.
+ */
+let settleReadOnlyUntil = 0;
+
+/** Hold this page's briefing reads read-only for one settle. */
+export function holdAdvisorWarmForSettle(
+  settle: Pick<AdvisorSettleState, "maxAttempts">,
+  now: number = Date.now(),
+): void {
+  settleReadOnlyUntil =
+    now +
+    ((settle.maxAttempts ?? ADVISOR_REVALIDATE_POLL_MAX_ATTEMPTS) + 1) *
+      ADVISOR_REVALIDATE_POLL_MS;
+}
+
+/** The settle resolved: reads may ask for a warm again. */
+export function releaseAdvisorWarmHold(): void {
+  settleReadOnlyUntil = 0;
+}
+
+/** The path of the briefing read: read-only while a settle holds it. */
+export function advisorReadPath(now: number = Date.now()): string {
+  return now < settleReadOnlyUntil
+    ? "/api/insights/generate?warm=0"
+    : "/api/insights/generate";
 }
 
 /** The outcome the falling-edge toast reports for a settled regenerate. */
@@ -252,7 +332,7 @@ export function resolveAdvisorSettle(
   }
   if (
     dataUpdateCount - settling.startedAtUpdateCount >=
-    ADVISOR_REVALIDATE_POLL_MAX_ATTEMPTS
+    (settling.maxAttempts ?? ADVISOR_REVALIDATE_POLL_MAX_ATTEMPTS)
   ) {
     return "settle-failed";
   }
@@ -273,13 +353,16 @@ export function resolveAdvisorSettle(
 export function nextAdvisorPollInterval(
   revalidating: boolean | undefined,
   dataUpdateCount: number,
-  settling?: Pick<AdvisorSettleState, "startedAtUpdateCount"> | null,
+  settling?: Pick<
+    AdvisorSettleState,
+    "startedAtUpdateCount" | "maxAttempts"
+  > | null,
   maxAttempts: number = ADVISOR_REVALIDATE_POLL_MAX_ATTEMPTS,
 ): number | false {
   if (settling) {
     if (
       dataUpdateCount - settling.startedAtUpdateCount >=
-      ADVISOR_REVALIDATE_POLL_MAX_ATTEMPTS
+      (settling.maxAttempts ?? ADVISOR_REVALIDATE_POLL_MAX_ATTEMPTS)
     ) {
       return false;
     }
@@ -316,10 +399,21 @@ export type AdvisorFetchOutcome =
   | "no-provider"
   | "unavailable";
 
-interface AdvisorFetchResult {
+export interface AdvisorFetchResult {
   payload: InsightAdvisorPayload | null;
   outcome: AdvisorFetchOutcome;
 }
+
+/**
+ * Statuses a proxy in front of the app answers with when it stops waiting for
+ * a slow response: 408 and 504 are the standard ones, 502 is what several
+ * reverse proxies send when the upstream read times out, and 524 is
+ * Cloudflare's. The generate route answers its own failures with 422 / 429 /
+ * 503 and never with these.
+ */
+const PROXY_TIMEOUT_STATUSES: ReadonlySet<number> = new Set([
+  408, 502, 504, 524,
+]);
 
 /**
  * Exported as a test seam (like `nextAdvisorPollInterval`): the explicit
@@ -358,7 +452,7 @@ export async function fetchAdvisor(
           body: JSON.stringify({ force: true }),
           signal: controller.signal,
         })
-      : await apiFetchRaw("/api/insights/generate", {
+      : await apiFetchRaw(advisorReadPath(), {
           method: "GET",
           signal: controller.signal,
         });
@@ -369,11 +463,28 @@ export async function fetchAdvisor(
       // `timeout` lets the regenerate path avoid claiming success.
       return { payload: null, outcome: "timeout" };
     }
+    // #1499 — a regenerate whose connection drops (a proxy closing a long
+    // request) proves nothing about the generation, which keeps running on
+    // the server. It settles like a timeout instead of failing.
+    if (options.force && err instanceof TypeError) {
+      return { payload: null, outcome: "timeout" };
+    }
     throw err;
   } finally {
     clearTimeout(timeoutHandle);
   }
   if (!res.ok) {
+    // Read the refusal body to its end even though only the status is used.
+    // API responses are `no-store`, so the browser no longer drains an
+    // unread body into its cache: left unread, the request stays open for
+    // the life of the page and holds its connection.
+    await res.text().catch(() => "");
+    // #1499 — the route itself never answers with these: they come from a
+    // proxy that stopped waiting while the server went on generating. On a
+    // regenerate that is a timeout, not a verdict.
+    if (options.force && PROXY_TIMEOUT_STATUSES.has(res.status)) {
+      return { payload: null, outcome: "timeout" };
+    }
     // 422 (no provider configured), 429 (rate-limited), and 503
     // (provider chain unavailable) are expected surfaces — return null
     // so the consuming UI shows the empty / error state without the
@@ -396,41 +507,26 @@ export async function fetchAdvisor(
   }
   const json = await res.json();
   const payload = json.data as InsightAdvisorPayload;
-  // Lazy schema load — see the type-only import note at the top. The
-  // module is cached after the first call, so this await is free from
-  // the second fetch on.
-  const { dailyBriefingSchema, trendAnnotationsSchema } =
-    await import("@/lib/ai/schema");
+  // Lazy load — see the type-only import note at the top. The module is
+  // cached after the first call, so this await is free from the second
+  // fetch on. It is the same reader the server gates every generation with
+  // before it stores one, so a briefing stored as a success renders here.
+  const { readDailyBriefing, readTrendAnnotations } =
+    await import("@/lib/ai/briefing-blocks");
   // The cached `insights` blob may carry a `dailyBriefing` from a fresh
   // PROMPT_VERSION 4.20.x generation. Lift it onto the payload so
   // consumers don't have to know the legacy shape.
-  const briefingCandidate = (payload?.insights as Record<string, unknown>)
-    ?.dailyBriefing;
-  if (briefingCandidate != null) {
-    const parsed = dailyBriefingSchema.safeParse(briefingCandidate);
-    if (parsed.success) {
-      payload.dailyBriefing = parsed.data;
-    } else {
-      // Malformed cached briefing — keep null so the UI shows the
-      // empty-state CTA instead of a half-rendered card.
-      payload.dailyBriefing = null;
-    }
-  } else {
-    payload.dailyBriefing = null;
-  }
+  const blocks = payload?.insights as Record<string, unknown> | undefined;
+  const briefing = readDailyBriefing(blocks?.dailyBriefing);
+  // A block that still cannot be read (one stored before the server gate)
+  // stays null so the UI shows the empty-state CTA instead of a
+  // half-rendered card.
+  payload.dailyBriefing = briefing.state === "valid" ? briefing.briefing : null;
 
-  // v1.4.20 — same lift for `trendAnnotations`. Cached payloads
-  // from the 4.20.0 line predate the field, so null is the expected
-  // default. A malformed candidate also resolves to null so the UI
-  // surfaces the per-metric empty hint instead of a half-rendered card.
-  const annotationsCandidate = (payload?.insights as Record<string, unknown>)
-    ?.trendAnnotations;
-  if (annotationsCandidate != null) {
-    const parsed = trendAnnotationsSchema.safeParse(annotationsCandidate);
-    payload.trendAnnotations = parsed.success ? parsed.data : null;
-  } else {
-    payload.trendAnnotations = null;
-  }
+  // v1.4.20 — same lift for `trendAnnotations`. Cached payloads from the
+  // 4.20.0 line predate the field, so null is the expected default; an
+  // annotation that fails its rule is dropped on its own.
+  payload.trendAnnotations = readTrendAnnotations(blocks?.trendAnnotations);
   return { payload, outcome: "fresh" };
 }
 
@@ -580,17 +676,19 @@ export function useInsightsAdvisorQuery(
       readDataUpdateCount(),
     );
     if (resolution) {
+      releaseAdvisorWarmHold();
       setSettling(null);
       setSettleOutcome(resolution);
     }
   }
 
   const mutation = useMutation({
+    onMutate: () => ({ startedAt: Date.now() }),
     mutationFn: async () => {
       await ensureAdvisorBaseline(queryClient);
       return fetchAdvisor({ force: true, responseTimeoutMs });
     },
-    onSuccess: (result) => {
+    onSuccess: (result, _variables, context) => {
       if (result.payload) {
         // A genuinely fresh generation landed — write it into the shared
         // cache so the hero subtitle + briefing card repaint immediately.
@@ -610,15 +708,19 @@ export function useInsightsAdvisorQuery(
         // cache provably advances or fails — the strip stays busy and no
         // error toast fires until then.
         if (result.outcome === "timeout") {
-          const current = queryClient.getQueryData<AdvisorFetchResult>(
-            queryKeys.insightsAdvisor(),
-          );
           setSettleOutcome(null);
-          setSettling({
-            baselineCachedAt: current?.payload?.cachedAt ?? null,
-            baselineFailed: current?.payload?.generationFailed ?? false,
-            startedAtUpdateCount: readDataUpdateCount(),
-          });
+          const settle = beginAdvisorSettle(
+            queryClient.getQueryData<AdvisorFetchResult>(
+              queryKeys.insightsAdvisor(),
+            ),
+            readDataUpdateCount(),
+            responseTimeoutMs,
+            Date.now() - (context?.startedAt ?? Date.now()),
+          );
+          // The re-read below and every settle poll only read: the
+          // generation they wait for is still running on the server.
+          holdAdvisorWarmForSettle(settle);
+          setSettling(settle);
         }
         queryClient.invalidateQueries({
           queryKey: queryKeys.insightsAdvisor(),

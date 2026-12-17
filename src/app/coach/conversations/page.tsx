@@ -24,7 +24,7 @@ import {
   useDeleteCoachConversationWithUndo,
 } from "@/components/insights/coach-panel/use-coach";
 import { useCoachLaunch } from "@/lib/insights/coach-launch-context";
-import { groupConversationsByRecency } from "@/lib/insights/coach-conversation-groups";
+import { useCoachConversationGroups } from "@/hooks/use-coach-conversation-groups";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
 import { useAiCapabilityAnswer } from "@/hooks/use-ai-capability";
 import { useLoadMoreSentinel } from "@/hooks/use-load-more-sentinel";
@@ -87,7 +87,7 @@ function CoachConversationsBody({ readOnly }: { readOnly: boolean }) {
   );
   const isSearching = debouncedFilter.trim().length > 0;
 
-  const groups = useMemo(() => groupConversationsByRecency(visible), [visible]);
+  const groups = useCoachConversationGroups(visible);
 
   // Same callback-ref pattern as the rail: a `useState` setter (not a plain
   // `useRef`) so the sentinel hook's `root` re-fires its effect once the
@@ -131,9 +131,7 @@ function CoachConversationsBody({ readOnly }: { readOnly: boolean }) {
               {t("insights.coach.historyTitle")}
             </span>
           }
-          description={
-            readOnly ? t("insights.coach.historyReadOnlyNote") : undefined
-          }
+          info={readOnly ? t("insights.coach.historyReadOnlyNote") : undefined}
           actions={
             // Surface the sibling Plans ledger — otherwise it is reachable
             // only from the composer's `+` menu. Plans stay readable with the
@@ -206,7 +204,7 @@ function CoachConversationsBody({ readOnly }: { readOnly: boolean }) {
               data-group={group.id}
               className="flex flex-col gap-1.5"
             >
-              <h2 className="text-muted-foreground px-1 text-xs font-medium tracking-wide uppercase">
+              <h2 className="text-muted-foreground px-1 text-xs font-medium">
                 {t(group.labelKey)}
               </h2>
               <ul className="flex flex-col gap-1">
@@ -231,7 +229,7 @@ function CoachConversationsBody({ readOnly }: { readOnly: boolean }) {
                         aria-expanded={readOnly ? openId === c.id : undefined}
                       >
                         <span className="flex min-w-0 items-center gap-1.5 font-medium">
-                          {/* v1.29.x (S7) — badge fenced threads (they run on
+                          {/* v1.29.x — badge fenced threads (they run on
                               the hardened fenced endpoint over their attached
                               documents) with a paperclip + attachment count. */}
                           {c.fenced ? (
@@ -324,13 +322,12 @@ export default function CoachConversationsPage() {
       data-slot="coach-conversations-page"
       // Match `/coach`'s full-bleed sizing: cancel the AuthShell padding
       // and claim the viewport height below the top bar (minus the
-      // mobile-only BottomNav band). L4 fix
-      // (`.planning/audits/2026-07-18-qa-ui.md`) — this had dropped the
+      // mobile-only BottomNav band). This had dropped the
       // `safe-area-inset-top` term `/coach` subtracts, overshooting by
       // ~50px on notched devices; restored to match exactly. v1.42 — the
       // shell now takes that inset above the top bar at every width, so
       // the desktop height subtracts it too, and `/coach/plans` matches.
-      className="bg-background shell-desktop:h-[calc(100dvh-4rem-env(safe-area-inset-top,0px))] -mx-4 -mt-6 -mb-20 flex h-[calc(100dvh-8rem-env(safe-area-inset-top,0px)-env(safe-area-inset-bottom,0px))] min-h-[32rem] flex-col overflow-hidden md:-mx-6"
+      className="bg-background -mx-4 -mt-6 -mb-(--floating-action-clearance) flex h-[calc(100dvh-4rem-var(--safe-area-top)-var(--chrome-bottom))] min-h-[32rem] flex-col overflow-hidden md:-mx-6"
     >
       <CoachConversationsBody readOnly={!coach.available} />
     </div>

@@ -38,13 +38,8 @@
  * labels) are scrubbed of forged markers instead, as the existing search
  * titles are, because a host renders them in a list.
  */
-import type {
-  EncounterKind,
-  IllnessLifecycle,
-  IllnessType,
-  InboundDocumentKind,
-  Laterality,
-} from "@/generated/prisma/client";
+import { textContains } from "@/lib/db-like";
+import type { EncounterKind, Laterality } from "@/generated/prisma/client";
 import { prisma } from "@/lib/db";
 import { decryptFromBytes } from "@/lib/ai/coach/bytes-codec";
 import { fenceUserText, scrubFenceMarkers } from "@/lib/ai/coach/data-fence";
@@ -80,6 +75,16 @@ import {
   type SearchCandidate,
 } from "@/lib/search/match";
 import { visitPath } from "@/lib/encounters/visit-links";
+import {
+  enumWords,
+  ENCOUNTER_KIND_ALIASES,
+  LATERALITY_WORDS,
+  sideTerms,
+  documentKindLabel,
+  illnessTypeLabel,
+  lifecycleLabel,
+  vaccineCatalogName,
+} from "./record-search-terms";
 
 // ── Bounds ───────────────────────────────────────────────────────────
 
@@ -137,66 +142,6 @@ function resolveLocale(locale: string | null | undefined): Locale {
   return locales.includes(locale as Locale)
     ? (locale as Locale)
     : defaultLocale;
-}
-
-/** "DISCHARGE_LETTER" → "discharge letter". */
-function enumWords(value: string): string {
-  return value.toLowerCase().replace(/_/g, " ");
-}
-
-/**
- * Words a person uses for a visit kind that neither the enum nor the bundle
- * label carries. "Operation" is the common one: nobody asks for their "left
- * knee procedure or surgery".
- */
-const ENCOUNTER_KIND_ALIASES: Partial<Record<EncounterKind, string>> = {
-  PROCEDURE: "surgery surgical operation operiert eingriff",
-  HOSPITAL: "inpatient krankenhaus klinik",
-  EMERGENCY: "notaufnahme notfall",
-};
-
-const LATERALITY_WORDS: Record<Laterality, string> = {
-  LEFT: "left",
-  RIGHT: "right",
-  BOTH: "both sides",
-};
-
-function sideTerms(
-  laterality: Laterality | null,
-  owner: Locale,
-): string | null {
-  if (!laterality) return null;
-  const key =
-    laterality === "LEFT"
-      ? "encounters.laterality.left"
-      : laterality === "RIGHT"
-        ? "encounters.laterality.right"
-        : "encounters.laterality.both";
-  const en = getServerTranslator("en").t(key);
-  const own = getServerTranslator(owner).t(key);
-  return `${LATERALITY_WORDS[laterality]} ${en} ${own}`;
-}
-
-function documentKindLabel(kind: InboundDocumentKind, locale: Locale): string {
-  return getServerTranslator(locale).t(`documents.kind.${kind}`);
-}
-
-function illnessTypeLabel(type: IllnessType, locale: Locale): string {
-  return getServerTranslator(locale).t(`illness.type.${type}`);
-}
-
-function lifecycleLabel(lifecycle: IllnessLifecycle): string {
-  return getServerTranslator("en").t(`illness.lifecycle.${lifecycle}`);
-}
-
-/** The catalogue name of a dose's slug, or null for a slug it does not know. */
-function vaccineCatalogName(
-  slug: string | null,
-  locale: Locale,
-): string | null {
-  const entry = resolveVaccineEntry({ antigenSlug: slug });
-  if (!entry?.slug) return null;
-  return getServerTranslator(locale).t(`vaccinations.catalog.${entry.slug}`);
 }
 
 /** Decrypt a free-text `Bytes` column fail-soft: a rotation gap reads as absent. */
@@ -366,13 +311,21 @@ async function visitCandidates(
     },
     orderBy: [{ occurredAt: "desc" }, { id: "asc" }],
     take: probeTake(read),
-    include: { practitioner: PRACTITIONER_SELECT },
+    include: {
+      practitioner: PRACTITIONER_SELECT,
+      // A session is found by its series' title too ("physio").
+      series: { select: { titleEncrypted: true, deletedAt: true } },
+    },
   });
   return mapUntilStopped(
     withinCap(rows, read),
     read,
     (row): SearchCandidate => {
       const practitioner = visitPractitioner(row.practitioner);
+      const seriesTitle =
+        row.series && row.series.deletedAt === null
+          ? decryptText(row.series.titleEncrypted)
+          : null;
       const reason = decryptText(row.reasonEncrypted);
       const outcome = decryptText(row.outcomeEncrypted);
       const bodySite = decryptText(row.bodySiteEncrypted);
@@ -401,6 +354,7 @@ async function visitCandidates(
             title ? kindLabel : null,
             practitioner?.name,
             sitePhrase(bodySite, row.laterality, owner.display),
+            seriesTitle,
           ]),
           day,
           path: recordPath("visit", row.id),
@@ -425,6 +379,7 @@ async function visitCandidates(
             weight: WEIGHT.secondary,
           },
           { text: outcome ?? "", weight: WEIGHT.secondary, body: true },
+          { text: seriesTitle ?? "", weight: WEIGHT.secondary },
         ],
       };
     },
@@ -632,16 +587,15 @@ async function documentCandidates(
     words.length > 0
       ? contentMatches(userId, words, includeAiDeferred)
       : Promise.resolve(new Map<string, Set<string>>()),
-    // Title and file name are plaintext columns, so an older document is
-    // found by them in SQL, the way the vault list finds it.
+    // Plaintext title and file name: SQL finds older documents by them too.
     nameTerms.length > 0
       ? prisma.inboundDocument.findMany({
           where: {
             userId,
             deletedAt: null,
             OR: nameTerms.flatMap((term) => [
-              { title: { contains: term, mode: "insensitive" as const } },
-              { filename: { contains: term, mode: "insensitive" as const } },
+              { title: textContains(term) },
+              { filename: textContains(term) },
             ]),
           },
           select: { id: true },

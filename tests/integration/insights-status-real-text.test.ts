@@ -1,5 +1,5 @@
 /**
- * Wave 1D — the per-card status path delivers the REAL provider text.
+ * The per-card status path delivers the REAL provider text.
  *
  * Pins two contracts against a real Postgres + a seeded rich account:
  *
@@ -39,7 +39,6 @@ vi.mock("@/lib/ai/provider", async (importOriginal) => ({
       },
     },
   ]),
-  resolveProvider: vi.fn().mockResolvedValue({ type: "none" }),
 }));
 
 import { decryptFromBytes } from "@/lib/ai/coach/bytes-codec";
@@ -171,7 +170,10 @@ describe("status path delivers real provider text", () => {
       },
     });
     const { resolveProviderChain } = await import("@/lib/ai/provider");
-    const [entry] = await vi.mocked(resolveProviderChain)(user.id);
+    const [entry] = await vi.mocked(resolveProviderChain)(
+      user.id,
+      "statusText",
+    );
     const generate = vi.mocked(entry.instance.generateCompletion);
     generate.mockClear();
 

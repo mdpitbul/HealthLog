@@ -39,7 +39,7 @@ vi.mock("../use-symptoms", () => ({
     isError: false,
     refetch: vi.fn(),
     data: {
-      limit: 8,
+      limit: 30,
       definitions: [
         { id: "aura", label: "Aura", icon: "Zap", isActive: true },
         { id: "headache", label: "Headache", icon: "Brain", isActive: true },
@@ -83,6 +83,9 @@ function event(
     intensity: 5,
     note: null,
     episodeId,
+    endAt: null,
+    source: "MANUAL",
+    externalId: null,
     createdAt: "2026-10-10T09:00:00.000Z",
     updatedAt: "2026-10-10T09:00:00.000Z",
   };

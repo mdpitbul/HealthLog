@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { parseCsvMeasurements } from "@/lib/import/csv-measurements";
 import {
   toCSV,
   formatMeasurementsForExport,
@@ -93,6 +94,7 @@ describe("formatMeasurementsForExport", () => {
         measuredAt: new Date("2025-01-15T08:00:00Z"),
         source: "MANUAL",
         notes: null,
+        ingestTokenId: null,
       },
     ];
 
@@ -106,7 +108,43 @@ describe("formatMeasurementsForExport", () => {
       source: "MANUAL",
       notes: "",
       glucoseContext: "",
+      sourceDetail: "",
     });
+  });
+
+  it("names a relayed reading's origin in the last column", () => {
+    const rows = formatMeasurementsForExport([
+      {
+        type: "WEIGHT",
+        value: 75.5,
+        unit: "kg",
+        measuredAt: new Date("2025-01-15T08:00:00Z"),
+        source: "HEALTH_CONNECT",
+        notes: null,
+        ingestTokenId: null,
+        externalSourceVersion:
+          "com.sec.android.app.shealth|Samsung Galaxy Watch6",
+      },
+      {
+        type: "HEART_RATE",
+        value: 61,
+        unit: "bpm",
+        measuredAt: new Date("2025-01-15T07:00:00Z"),
+        source: "APPLE_HEALTH",
+        notes: null,
+        ingestTokenId: null,
+        externalSourceVersion: "Watch7,1",
+      },
+    ]);
+    expect(rows.map((r) => r.sourceDetail)).toEqual([
+      "Samsung Health · Samsung Galaxy Watch6",
+      "Apple Watch",
+    ]);
+    // Appended, so the existing columns keep their positions.
+    const header = toCSV(rows).split("\n")[0];
+    expect(header).toBe(
+      "type,value,unit,measuredAt,source,notes,glucoseContext,sourceDetail",
+    );
   });
 
   it("round-trips glucoseContext on BLOOD_GLUCOSE rows", () => {
@@ -118,6 +156,7 @@ describe("formatMeasurementsForExport", () => {
         measuredAt: new Date("2025-01-15T08:00:00Z"),
         source: "MANUAL",
         notes: null,
+        ingestTokenId: null,
         glucoseContext: "FASTING",
       },
     ];
@@ -140,6 +179,7 @@ describe("formatMeasurementsForExport", () => {
         measuredAt: new Date("2025-01-15T08:00:00Z"),
         source: "MANUAL",
         notes: null,
+        ingestTokenId: null,
         glucoseContext: "FASTING",
       },
     ];
@@ -159,6 +199,7 @@ describe("formatMeasurementsForExport", () => {
         measuredAt: new Date("2025-01-15T08:00:00Z"),
         source: "MANUAL",
         notes: null,
+        ingestTokenId: null,
         glucoseContext: "FASTING",
       },
       {
@@ -168,17 +209,59 @@ describe("formatMeasurementsForExport", () => {
         measuredAt: new Date("2025-01-16T08:00:00Z"),
         source: "MANUAL",
         notes: null,
+        ingestTokenId: null,
         glucoseContext: "FASTING",
       },
     ];
     const result = formatMeasurementsForExport(measurements, undefined, {
       glucoseUnit: "mmol/L",
     });
-    // 100 mg/dL → 5.5 mmol/L, 126 mg/dL → 7.0 mmol/L.
-    expect(result[0].value).toBe(5.5);
+    // 100 mg/dL → 5.550 mmol/L, 126 mg/dL → 6.993 mmol/L: three places,
+    // so the file reads back as the stored mg/dL value.
+    expect(result[0].value).toBe(5.55);
     expect(result[0].unit).toBe("mmol/L");
-    expect(result[1].value).toBe(7);
+    expect(result[1].value).toBe(6.993);
     expect(result[1].unit).toBe("mmol/L");
+  });
+
+  it("writes mmol/L glucose that the CSV import reads back as the stored value", () => {
+    const stored = [54, 70, 99.1, 100, 126, 180, 250.5, 400];
+    const records = formatMeasurementsForExport(
+      stored.map((value, i) => ({
+        type: "BLOOD_GLUCOSE",
+        value,
+        unit: "mg/dL",
+        measuredAt: new Date(Date.UTC(2025, 0, 15, 8, i)),
+        source: "MANUAL",
+        notes: null,
+        ingestTokenId: null,
+      })),
+      undefined,
+      { glucoseUnit: "mmol/L" },
+    );
+    const back = parseCsvMeasurements(toCSV(records), {
+      now: Date.UTC(2025, 1, 1),
+    });
+    expect(back.rows.map((r) => r.row?.value)).toEqual(stored);
+  });
+
+  it("writes mg/dL glucose as stored, tenths included", () => {
+    const records = formatMeasurementsForExport(
+      [
+        {
+          type: "BLOOD_GLUCOSE",
+          value: 99.1,
+          unit: "mg/dL",
+          measuredAt: new Date("2025-01-15T08:00:00Z"),
+          source: "APPLE_HEALTH",
+          notes: null,
+          ingestTokenId: null,
+        },
+      ],
+      undefined,
+      { glucoseUnit: "mg/dL" },
+    );
+    expect(records[0].value).toBe(99.1);
   });
 
   it("does not touch non-glucose rows when a glucose unit is set", () => {
@@ -190,6 +273,7 @@ describe("formatMeasurementsForExport", () => {
         measuredAt: new Date("2025-01-15T08:00:00Z"),
         source: "MANUAL",
         notes: null,
+        ingestTokenId: null,
       },
     ];
     const result = formatMeasurementsForExport(measurements, undefined, {
@@ -210,6 +294,7 @@ describe("formatMeasurementsForExport", () => {
         measuredAt: new Date("2026-05-15T09:00:00Z"),
         source: "MANUAL",
         notes: null,
+        ingestTokenId: null,
       },
     ];
     const result = formatMeasurementsForExport(measurements, "Europe/Berlin");
@@ -225,6 +310,7 @@ describe("formatMeasurementsForExport", () => {
         measuredAt: new Date("2026-05-15T09:00:00Z"),
         source: "MANUAL",
         notes: null,
+        ingestTokenId: null,
       },
     ];
     const result = formatMeasurementsForExport(
@@ -243,6 +329,7 @@ describe("formatMeasurementsForExport", () => {
         measuredAt: new Date("2026-05-15T09:00:00Z"),
         source: "MANUAL",
         notes: null,
+        ingestTokenId: null,
       },
     ];
     const result = formatMeasurementsForExport(measurements);
@@ -259,6 +346,7 @@ describe("formatMeasurementsForExport", () => {
         measuredAt: new Date("2026-06-04T03:00:00Z"),
         source: "APPLE_HEALTH",
         notes: null,
+        ingestTokenId: null,
         sleepStage: "CORE" as const,
       },
       {
@@ -268,6 +356,7 @@ describe("formatMeasurementsForExport", () => {
         measuredAt: new Date("2026-06-04T05:00:00Z"),
         source: "APPLE_HEALTH",
         notes: null,
+        ingestTokenId: null,
         sleepStage: "DEEP" as const,
       },
       {
@@ -277,6 +366,7 @@ describe("formatMeasurementsForExport", () => {
         measuredAt: new Date("2026-06-04T07:00:00Z"),
         source: "APPLE_HEALTH",
         notes: null,
+        ingestTokenId: null,
         sleepStage: "REM" as const,
       },
     ];
@@ -303,6 +393,7 @@ describe("formatMeasurementsForExport", () => {
         measuredAt: new Date("2026-06-04T03:00:00Z"),
         source: "APPLE_HEALTH",
         notes: null,
+        ingestTokenId: null,
         sleepStage: "CORE" as const,
       },
       {
@@ -312,6 +403,7 @@ describe("formatMeasurementsForExport", () => {
         measuredAt: new Date("2026-06-04T05:00:00Z"),
         source: "APPLE_HEALTH",
         notes: null,
+        ingestTokenId: null,
         sleepStage: "DEEP" as const,
       },
     ];
@@ -330,6 +422,7 @@ describe("formatMeasurementsForExport", () => {
         measuredAt: new Date("2026-06-04T08:00:00Z"),
         source: "MANUAL",
         notes: null,
+        ingestTokenId: null,
       },
       {
         type: "SLEEP_DURATION",
@@ -338,6 +431,7 @@ describe("formatMeasurementsForExport", () => {
         measuredAt: new Date("2026-06-04T06:00:00Z"),
         source: "APPLE_HEALTH",
         notes: null,
+        ingestTokenId: null,
         sleepStage: "ASLEEP" as const,
       },
     ];

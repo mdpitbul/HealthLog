@@ -15,6 +15,8 @@
  * it, each passing the labels its own inputs already carry.
  */
 
+import { ownRecord, ownValue, type OwnRecord } from "@/lib/own-key";
+
 /** A single rejected-field entry from `applyProfileUpdate`'s wire shape
  * (`details.issues` on failure, `data.rejectedFields` on a partial
  * success) — `path` is the schema field name, never shown verbatim. */
@@ -44,6 +46,8 @@ export const PROFILE_FIELD_LABEL_KEYS: Record<string, string> = {
   fullName: "settings.identity.fullName",
   insurerName: "settings.identity.insurer",
   insuranceNumber: "settings.identity.insuranceNumber",
+  insuranceNumberCountry: "settings.identity.insuranceCountry",
+  insuranceGroupNumber: "settings.identity.insuranceGroupNumber",
 };
 
 /**
@@ -58,7 +62,7 @@ export function describeRejectedProfileField(
 ): string | null {
   const first = fields?.[0];
   if (!first) return null;
-  const labelKey = labelKeys[first.path];
+  const labelKey = ownValue(labelKeys, first.path);
   return labelKey ? t(labelKey) : first.path;
 }
 
@@ -84,6 +88,14 @@ const REJECTION_REASON_KEYS: Record<string, string> = {
   reproof_required: "settings.profileRejection.reproofRequired",
   reproof_failed: "settings.profileRejection.reproofFailed",
   second_factor_required: "settings.profileRejection.secondFactorRequired",
+  // Not Zod codes: the insurance number failed the rule of its country
+  // (`src/lib/validations/insurance-number.ts`), one sentence per rule.
+  invalid_kvnr: "settings.profileRejection.invalidKvnr",
+  invalid_svnr: "settings.profileRejection.invalidSvnr",
+  invalid_ahv: "settings.profileRejection.invalidAhv",
+  invalid_bsn: "settings.profileRejection.invalidBsn",
+  invalid_nir: "settings.profileRejection.invalidNir",
+  invalid_member_id: "settings.profileRejection.invalidMemberId",
   too_big: "settings.profileRejection.tooBig",
   too_small: "settings.profileRejection.tooSmall",
   invalid_value: "settings.profileRejection.invalidValue",
@@ -112,11 +124,12 @@ const REJECTION_FALLBACK_KEY = "settings.profileRejection.other";
 export function describeRejectedProfileFields(
   fields: RejectedProfileField[] | undefined,
   t: (key: string, params?: Record<string, string | number>) => string,
-): Record<string, string> {
-  const out: Record<string, string> = {};
+): OwnRecord<string> {
+  const out = ownRecord<string>();
   for (const field of fields ?? []) {
     if (out[field.path]) continue;
-    const key = REJECTION_REASON_KEYS[field.code] ?? REJECTION_FALLBACK_KEY;
+    const key =
+      ownValue(REJECTION_REASON_KEYS, field.code) ?? REJECTION_FALLBACK_KEY;
     out[field.path] = t(key);
   }
   return out;

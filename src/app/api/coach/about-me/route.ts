@@ -31,6 +31,7 @@
  * only per-field lengths — because it is free-form health prose.
  */
 import { apiHandler, requireAuth } from "@/lib/api-handler";
+import { resolveServerLocale } from "@/lib/i18n/server-locale";
 import {
   apiError,
   apiSuccess,
@@ -45,7 +46,9 @@ import { prisma } from "@/lib/db";
 import { lockAiSections } from "@/lib/profile/life-circumstances";
 import { takeBaseToken, invalidBaseTokenError } from "@/lib/optimistic-lock";
 import { checkRateLimit, rateLimitHeaders } from "@/lib/rate-limit";
-import { encryptToBytes } from "@/lib/ai/coach/bytes-codec";
+import type { Prisma } from "@/generated/prisma/client";
+import { decryptFromBytes, encryptToBytes } from "@/lib/ai/coach/bytes-codec";
+import { enqueueWalletRefresh } from "@/lib/emergency-card/wallet-pass/queues";
 import {
   getPendingQuestionsForUser,
   getSelfContextForUser,
@@ -78,6 +81,49 @@ type SelfContextConsumerGate =
   | { enabled: true; coachEnabled: boolean }
   | { enabled: false; response: Response };
 
+/** A field's new ciphertext, `null` to clear it, `undefined` to leave it. */
+function encryptOptional(
+  raw: string | undefined,
+): Uint8Array<ArrayBuffer> | null | undefined {
+  if (raw === undefined) return undefined;
+  const value = raw.trim();
+  return value.length === 0 ? null : encryptToBytes(value);
+}
+
+/**
+ * Whether a write of `next` changes the conditions text. The emergency card
+ * shows it, so read before the write: the Wallet pass is refreshed only when
+ * the text moves.
+ */
+async function conditionsMove(
+  tx: Pick<Prisma.TransactionClient, "userHealthProfile">,
+  userId: string,
+  next: string | undefined,
+): Promise<boolean> {
+  if (next === undefined) return false;
+  return (await storedConditions(tx, userId)) !== (next.trim() || null);
+}
+
+/**
+ * The stored conditions text, as the emergency card reads it; `undefined`
+ * when it cannot be read, which compares unequal to any new text.
+ */
+async function storedConditions(
+  tx: Pick<Prisma.TransactionClient, "userHealthProfile">,
+  userId: string,
+): Promise<string | null | undefined> {
+  const row = await tx.userHealthProfile.findUnique({
+    where: { userId },
+    select: { conditionsEncrypted: true },
+  });
+  if (!row?.conditionsEncrypted?.byteLength) return null;
+  try {
+    return decryptFromBytes(row.conditionsEncrypted).trim() || null;
+  } catch {
+    return undefined;
+  }
+}
+
 async function requireSelfContextConsumer(
   userId: string,
 ): Promise<SelfContextConsumerGate> {
@@ -101,7 +147,7 @@ export const GET = apiHandler(async () => {
       : Promise.resolve<string[]>([]),
     prisma.userHealthProfile.findUnique({
       where: { userId: user.id },
-      select: { updatedAt: true, aiIncludedSections: true },
+      select: { aboutMeRevisedAt: true, aiIncludedSections: true },
     }),
     getAiCapability("aboutMeQuestions"),
   ]);
@@ -120,7 +166,7 @@ export const GET = apiHandler(async () => {
       ? storedQuestions
       : buildFallbackQuestions(
           filterSelfContextForAi(ctx, aiIncludedSections),
-          user.locale,
+          await resolveServerLocale({ userLocale: user.locale ?? null }),
           aiIncludedSections,
         );
 
@@ -142,7 +188,7 @@ export const GET = apiHandler(async () => {
     coachFocus: ctx.coachFocus,
     pendingQuestions,
     aiIncludedSections,
-    updatedAt: row?.updatedAt?.toISOString() ?? null,
+    updatedAt: row?.aboutMeRevisedAt?.toISOString() ?? null,
     maxChars: ABOUT_ME_MAX_CHARS,
     fieldMaxChars: ABOUT_ME_FIELD_MAX_CHARS,
     ai,
@@ -174,9 +220,9 @@ export const PUT = apiHandler(async (req: Request) => {
 
   // v1.32.21 — pull the optimistic-concurrency base token off the body
   // BEFORE the Zod parse (issue #581 family). The token guards on
-  // `UserHealthProfile.updatedAt`, which — unlike the layout endpoints on the
-  // shared `User` row — moves only when THIS surface (or the `/adopt`
-  // sub-route) writes, so it is noise-free.
+  // `UserHealthProfile.aboutMeRevisedAt`, the document's own revision: the
+  // emergency profile and the pending questions share this row, and a write
+  // to them must not make an about-me save conflict.
   const taken = takeBaseToken(rawBody);
   if ("invalid" in taken) return invalidBaseTokenError();
   const base = taken.base;
@@ -197,13 +243,6 @@ export const PUT = apiHandler(async (req: Request) => {
 
   // Field-by-field data assembly (no mass assignment): omitted fields
   // never appear in the update object, so they stay untouched.
-  const encryptOptional = (
-    raw: string | undefined,
-  ): Uint8Array<ArrayBuffer> | null | undefined => {
-    if (raw === undefined) return undefined;
-    const value = raw.trim();
-    return value.length === 0 ? null : encryptToBytes(value);
-  };
   const update: {
     aboutMeEncrypted?: Uint8Array<ArrayBuffer> | null;
     conditionsEncrypted?: Uint8Array<ArrayBuffer> | null;
@@ -265,11 +304,16 @@ export const PUT = apiHandler(async (req: Request) => {
         ),
       ];
     }
+    const conditionsChanged = await conditionsMove(
+      tx,
+      user.id,
+      parsed.data.conditions,
+    );
     let updatedAtIso: string;
     let savedProfileUpdatedAt: Date | null = null;
 
-    // v1.32.21 — optimistic concurrency on
-    // `UserHealthProfile.updatedAt`.
+    // Optimistic concurrency on the about-me document's own revision
+    // (`aboutMeRevisedAt`, moved by the database when one of its fields does).
     //   - no base token → today's upsert (backward-compat arm);
     //   - base present + row still carries it → conditional update;
     //   - base present + zero match → create if the row vanished, otherwise
@@ -279,19 +323,19 @@ export const PUT = apiHandler(async (req: Request) => {
         where: { userId: user.id },
         create: { userId: user.id, ...update },
         update,
-        select: { updatedAt: true },
+        select: { aboutMeRevisedAt: true },
       });
-      updatedAtIso = row.updatedAt.toISOString();
-      savedProfileUpdatedAt = row.updatedAt;
+      updatedAtIso = row.aboutMeRevisedAt.toISOString();
+      savedProfileUpdatedAt = row.aboutMeRevisedAt;
     } else {
       const guarded = await tx.userHealthProfile.updateMany({
-        where: { userId: user.id, updatedAt: base },
+        where: { userId: user.id, aboutMeRevisedAt: base },
         data: update,
       });
       if (guarded.count === 0) {
         const existing = await tx.userHealthProfile.findUnique({
           where: { userId: user.id },
-          select: { updatedAt: true },
+          select: { aboutMeRevisedAt: true },
         });
         if (existing) {
           return {
@@ -301,17 +345,17 @@ export const PUT = apiHandler(async (req: Request) => {
         }
         const created = await tx.userHealthProfile.create({
           data: { userId: user.id, ...update },
-          select: { updatedAt: true },
+          select: { aboutMeRevisedAt: true },
         });
-        updatedAtIso = created.updatedAt.toISOString();
-        savedProfileUpdatedAt = created.updatedAt;
+        updatedAtIso = created.aboutMeRevisedAt.toISOString();
+        savedProfileUpdatedAt = created.aboutMeRevisedAt;
       } else {
         const fresh = await tx.userHealthProfile.findUnique({
           where: { userId: user.id },
-          select: { updatedAt: true },
+          select: { aboutMeRevisedAt: true },
         });
-        updatedAtIso = (fresh?.updatedAt ?? new Date()).toISOString();
-        savedProfileUpdatedAt = fresh?.updatedAt ?? null;
+        updatedAtIso = (fresh?.aboutMeRevisedAt ?? new Date()).toISOString();
+        savedProfileUpdatedAt = fresh?.aboutMeRevisedAt ?? null;
       }
     }
 
@@ -330,6 +374,7 @@ export const PUT = apiHandler(async (req: Request) => {
       conflict: false as const,
       updatedAtIso,
       savedProfileUpdatedAt,
+      conditionsChanged,
     };
   });
 
@@ -345,6 +390,7 @@ export const PUT = apiHandler(async (req: Request) => {
 
   let { updatedAtIso } = persistence;
   const { savedProfileUpdatedAt } = persistence;
+  if (persistence.conditionsChanged) await enqueueWalletRefresh(user.id);
   if (parsed.data.aiIncludedSections !== undefined) {
     invalidateUserInsights(user.id);
   }
@@ -390,7 +436,7 @@ export const PUT = apiHandler(async (req: Request) => {
     const derived = await deriveClarifyingQuestions(
       user.id,
       aiContext,
-      user.locale,
+      await resolveServerLocale({ userLocale: user.locale ?? null }),
       aiIncludedSections,
       { aiAvailable: ai.available },
     );
@@ -439,10 +485,10 @@ export const PUT = apiHandler(async (req: Request) => {
 
   const finalProfileRow = await prisma.userHealthProfile.findUnique({
     where: { userId: user.id },
-    select: { updatedAt: true },
+    select: { aboutMeRevisedAt: true },
   });
   if (finalProfileRow) {
-    updatedAtIso = finalProfileRow.updatedAt.toISOString();
+    updatedAtIso = finalProfileRow.aboutMeRevisedAt.toISOString();
   }
 
   return apiSuccess({

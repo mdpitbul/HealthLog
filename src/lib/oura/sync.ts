@@ -57,8 +57,9 @@ import {
 } from "@/lib/sleep/sweep-stale-segments";
 import {
   MeasurementReconciliationError,
-  reconcileExternalMeasurement,
+  reconcileExternalMeasurements,
 } from "@/lib/measurements/reconcile-external-measurement";
+import { verdictChangedRows } from "@/lib/measurements/reconcile-rules";
 import {
   fetchCardiovascularAge,
   fetchDailyActivity,
@@ -648,7 +649,7 @@ export async function retireOuraSleepRecords(
     if (rows.length === 0) return 0;
     const res = await prisma.measurement.updateMany({
       where: { userId, id: { in: rows.map((r) => r.id) }, deletedAt: null },
-      data: { deletedAt: new Date() },
+      data: { deletedAt: new Date(), syncVersion: { increment: 1 } },
     });
     await afterMeasurementMutation(userId, rows, {
       source: "sync",
@@ -840,28 +841,26 @@ export async function upsertOuraMeasurements(
 
   const verdicts = await prisma.$transaction(
     async (tx) => {
-      const outcomes = [];
-      for (const r of readings) {
-        const verdict = await reconcileExternalMeasurement(
-          tx,
-          {
-            userId,
-            type: r.type as MeasurementType,
-            source: "OURA",
-            value: r.value,
-            unit: r.unit,
-            measuredAt: r.measuredAt,
-            externalId: r.externalId,
-            sleepStage: r.sleepStage ?? null,
-          },
-          { exactExternalMatch: "update" },
-        );
+      const outcomes = await reconcileExternalMeasurements(
+        tx,
+        readings.map((r) => ({
+          userId,
+          type: r.type as MeasurementType,
+          source: "OURA" as const,
+          value: r.value,
+          unit: r.unit,
+          measuredAt: r.measuredAt,
+          externalId: r.externalId,
+          sleepStage: r.sleepStage ?? null,
+        })),
+        { exactExternalMatch: "update" },
+      );
+      return outcomes.map((verdict) => {
         if (verdict.status === "failed") {
           throw new MeasurementReconciliationError(verdict);
         }
-        outcomes.push(verdict);
-      }
-      return outcomes;
+        return verdict;
+      });
     },
     { timeout: 60_000 },
   );
@@ -869,10 +868,9 @@ export async function upsertOuraMeasurements(
   for (let index = 0; index < readings.length; index++) {
     const reading = readings[index]!;
     const verdict = verdicts[index]!;
-    // Refused by the plausibility gate: nothing was written and nothing was
-    // touched, so the reading counts as neither imported nor a rollup dirt
-    // mark. The drop is already on the wide event.
-    if (verdict.status === "rejected_range") continue;
+    // Refused (already on the wide event) or unchanged: nothing written or
+    // touched, so neither imported nor a rollup dirt mark.
+    if (!verdictChangedRows(verdict)) continue;
     for (const dirty of verdict.dirtyIdentities ?? []) {
       touched.push(dirty);
     }

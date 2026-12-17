@@ -1,7 +1,20 @@
 import { defineConfig, globalIgnores } from "eslint/config";
 import nextVitals from "eslint-config-next/core-web-vitals";
 import nextTs from "eslint-config-next/typescript";
+import { readFileSync } from "node:fs";
 import healthlogPlugin from "./eslint-plugins/healthlog/index.js";
+
+// Counted allowances live in JSON so the pull-request check in
+// scripts/release-policy.mjs can compare them with the base.
+const NO_FREE_HINT_ALLOWANCE = JSON.parse(
+  readFileSync(
+    new URL(
+      "./eslint-plugins/healthlog/allowances/no-free-hint.json",
+      import.meta.url,
+    ),
+    "utf8",
+  ),
+);
 
 const eslintConfig = defineConfig([
   ...nextVitals,
@@ -28,6 +41,9 @@ const eslintConfig = defineConfig([
     // Third-party OCR engine copied from node_modules at prebuild/predev by
     // scripts/stage-tesseract-assets.mjs; gitignored, minified, not ours.
     "public/tesseract/**",
+    // The push relay's Wallet reference and vectors, copied byte for byte
+    // from healthlog-push (CC0) and pinned by hash in the test beside them.
+    "src/lib/emergency-card/wallet-pass/__tests__/relay-spec/**",
   ]),
   // Factory enforcement for every client module: all components/hooks plus
   // `"use client"` app/lib modules. Tests and `src/lib/query-keys/**` own
@@ -139,7 +155,6 @@ const eslintConfig = defineConfig([
             "src/components/medications/medication-detail-section.tsx",
             // The sanctioned identity surface of the dashboard (§1).
             "src/components/daily/today-hero.tsx",
-            "src/components/daily/today-hero-skeleton.tsx",
             // Floating surfaces: a chart tooltip, the tour popovers, the
             // wizard's icon tile.
             "src/components/charts/chart-tooltip.tsx",
@@ -151,16 +166,16 @@ const eslintConfig = defineConfig([
             "src/components/charts/chart-skeleton.tsx",
             "src/components/charts/chart-error-state.tsx",
             "src/components/charts/medication-compliance-chart.tsx",
-            "src/components/insights/derived/score-trend-chart.tsx",
             "src/components/insights/intraday-pulse-chart.tsx",
             // Table frames: a clipped, unpadded border around a table.
             "src/components/medications/medication-table.tsx",
-            "src/app/notifications/page.tsx",
+            "src/components/settings/notification-matrix.tsx",
             // Surfaces that render outside the app shell: sign-in, register,
             // claim, the key-mismatch gate.
             "src/app/auth/login/page.tsx",
             "src/app/auth/register/page.tsx",
             "src/components/auth/claim-profile.tsx",
+            "src/components/auth/first-account-setup.tsx",
             "src/app/key-mismatch-page.tsx",
             // The first-run flow: full-screen steps with their own rhythm.
             "src/components/onboarding/anamnesis-card.tsx",
@@ -169,6 +184,70 @@ const eslintConfig = defineConfig([
             "src/components/onboarding/done-screen.tsx",
             "src/components/onboarding/first-result-screen.tsx",
             "src/components/onboarding/getting-started-checklist.tsx",
+          ],
+        },
+      ],
+      // The action row of a card: SettingsCardActions sets its buttons'
+      // height and width, so a button inside says size="sm" and carries no
+      // sizing class, the row takes no layout class, align="start" holds no
+      // primary action, a save button has no disk glyph, and nothing follows
+      // the row (UI standards §12). See the rule header.
+      "healthlog/card-action-row": "error",
+      // A switch with a name is a SwitchRow (UI standards §6); a switch for
+      // a whole card stands in the card header's status slot. The files
+      // below hold the bare switches that remain, counted, so a new one
+      // fails and one that moves over has to take its number down. See the
+      // rule header.
+      "healthlog/switch-row": [
+        "error",
+        {
+          allow: {
+            // Not a row: a cell of a matrix, or a list row that also holds
+            // reorder, weight or remove controls.
+            "src/components/settings/notification-matrix.tsx": 1,
+            "src/components/settings/dashboard-layout/widget-lists.tsx": 4,
+            "src/components/settings/ai/fallback-chain-card.tsx": 1,
+            // A list row whose switch trades places with a pending spinner.
+            "src/components/insights/coach-panel/sources-rail.tsx": 1,
+            // The chart's own popover: compact 12 px rows that belong to the
+            // chart frame, not to a card.
+            "src/components/charts/chart-overlay-controls.tsx": 3,
+            // A name that carries a FieldInfo button beside it; a button
+            // cannot sit inside the label SwitchRow renders.
+            "src/components/cycle/log-day-sheet.tsx": 3,
+            // A secondary control in a row named by the dose time; the
+            // switch's caption is not the row's name.
+            "src/components/medications/scheduling/dose-window-editor.tsx": 1,
+          },
+        },
+      ],
+      // Explanatory text inside a card stands in the sanctioned hint element
+      // (InfoPopover or the card's shared hint slot), so it counts against
+      // the per-route explainer budget; a muted <p>/<span> with a t() call in
+      // a card body is the same text in a shape nothing counts. The files in
+      // allowances/no-free-hint.json hold the ones that remain, counted: a
+      // new one fails, and one that moves has to take its number down. See
+      // the rule header.
+      "healthlog/no-free-hint": [
+        "error",
+        {
+          allow: NO_FREE_HINT_ALLOWANCE.entries,
+        },
+      ],
+      // Text sizes come from the type scale: no arbitrary text-[<length>],
+      // text-2xs is the one step below text-xs. Labels are sentence case;
+      // `uppercase` stays on the nav group labels alone, which are the
+      // files below (the rail, its phone counterpart the More hub, and the
+      // settings and admin navigation). See the rule header.
+      "healthlog/type-scale": [
+        "error",
+        {
+          allowUppercaseIn: [
+            "src/components/layout/rail-nav-groups.tsx",
+            "src/components/layout/more-hub-groups.tsx",
+            "src/components/settings/settings-shell.tsx",
+            "src/components/settings/settings-mobile-nav.tsx",
+            "src/components/admin/admin-shell.tsx",
           ],
         },
       ],
@@ -214,7 +293,8 @@ const eslintConfig = defineConfig([
       // they sit inside the same chart-runtime graph.
       "src/components/charts/health-chart/chart-layers.tsx",
       "src/components/charts/medication-compliance-chart.tsx",
-      "src/components/charts/mood-chart.tsx",
+      // MoodChart's plot, imported by mood-chart.tsx alone.
+      "src/components/charts/mood-chart/plot.tsx",
       "src/components/charts/nutrient-daily-bar-chart.tsx",
       "src/components/charts/scatter-correlation-chart.tsx",
       "src/components/custom-metrics/custom-metric-chart.tsx",
@@ -226,6 +306,7 @@ const eslintConfig = defineConfig([
       "src/components/insights/mood/mood-time-of-day-chart.tsx",
       "src/components/insights/mood/mood-weekday-chart.tsx",
       "src/components/insights/sleep-stage-stacked-bar.tsx",
+      "src/components/insights/sleep/sleep-hypnogram-chart.tsx",
       "src/components/labs/lab-biomarker-chart.tsx",
       "src/components/medications/detail/efficacy/efficacy-chart.tsx",
       "src/components/medications/dose-strength-curve.tsx",
@@ -234,7 +315,7 @@ const eslintConfig = defineConfig([
       "src/components/charts/workout-hr-chart.tsx",
       "src/components/charts/workout-elevation-chart.tsx",
       "src/components/insights/coach-panel/result-chart.tsx",
-      "src/components/insights/derived/score-trend-chart.tsx",
+      "src/components/insights/score-page/score-day-bars.tsx",
       // Browser tests draw a chart with Recharts itself to pin what it lays
       // out; a test file is never bundled, so it mints no chunk.
       "src/**/*.browser.test.tsx",

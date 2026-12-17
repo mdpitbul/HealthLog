@@ -27,6 +27,7 @@ import { cn } from "@/lib/utils";
 import { useTranslations } from "@/lib/i18n/context";
 
 import { COACH_COMPOSER_ID } from "./composer-focus";
+import { FileInput } from "@/components/ui/file-picker";
 
 /**
  * v1.4.20 — Coach composer.
@@ -89,7 +90,7 @@ export interface CoachInputProps {
    */
   placeholder?: string;
   /**
-   * v1.29.x (S7) — mount the document-attach trigger (a leading paperclip menu:
+   * v1.29.x — mount the document-attach trigger (a leading paperclip menu:
    * "Choose from documents" + "Upload new document"). Set by the parent only
    * when the `inboundDocuments` module is enabled for the user; hidden entirely
    * otherwise. It stages fenced document attachments; conversations are managed
@@ -97,12 +98,12 @@ export interface CoachInputProps {
    */
   attachEnabled?: boolean;
   /**
-   * v1.29.x (S7) — open the vault picker dialog. The parent owns the dialog +
+   * v1.29.x — open the vault picker dialog. The parent owns the dialog +
    * the staged-attachment state. Required when `attachEnabled` is set.
    */
   onPickFromVault?: () => void;
   /**
-   * v1.29.x (S7) — the user chose files from the "Upload new document" item.
+   * v1.29.x — the user chose files from the "Upload new document" item.
    * The parent uploads them through the existing `/api/documents/inbound`
    * pipeline and stages the resulting documents as indexing pills.
    */
@@ -267,15 +268,14 @@ export function CoachInput({
       </Button>
     );
 
-  // v1.29.x (S7) — the document-attach affordance: a leading paperclip menu
+  // v1.29.x — the document-attach affordance: a leading paperclip menu
   // ("Choose from documents" opens the vault picker; "Upload new document"
   // opens the file input, reusing the existing `/api/documents/inbound`
   // pipeline). Rendered only when the parent enables it (module-gated).
   const attachButton = attachEnabled ? (
     <>
-      <input
+      <FileInput
         ref={attachFileInputRef}
-        type="file"
         multiple
         className="hidden"
         data-slot="coach-input-attach-file"

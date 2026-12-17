@@ -9,7 +9,7 @@
  * session (and native device logins) while keeping the current one. All reads
  * + writes route through the centralised query-key factory.
  */
-import { useId, useState } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, Loader2, MonitorSmartphone } from "lucide-react";
 
@@ -23,6 +23,7 @@ import { QueryErrorRow } from "@/components/ui/query-error-row";
 import { useTranslations, useFormatters } from "@/lib/i18n/context";
 import { queryKeys } from "@/lib/query-keys";
 import { apiGet, apiDelete } from "@/lib/api/api-fetch";
+import { CONFIRMS_INLINE } from "@/lib/api/mutation-feedback";
 import {
   useAccountGrants,
   useRevokeGrant,
@@ -64,13 +65,10 @@ export function SecuritySessionsCard({
   const queryClient = useQueryClient();
   const [status, setStatus] = useState<string | null>(null);
   // "Everywhere" also ends clinician share links unless the person keeps
-  // them. Revoking is the default: this is often pressed after losing a
-  // device or a session, and a link made by whoever held it opens the record
-  // without signing in.
+  // them. Revoking is the default: this is often pressed after losing a device,
+  // and a link made by whoever held it opens the record without signing in.
   const [endShareLinks, setEndShareLinks] = useState(true);
-  // Collapsed by default — the list opens only when the user asks for it, so
-  // the security surface stays calm and skimmable on first paint. UI-only
-  // state; nothing is persisted across reloads.
+  // Collapsed until asked for, so the surface stays calm; UI-only state.
   const [open, setOpen] = useState(false);
   const regionId = useId();
   // The people who can still read this record after "sign out everywhere".
@@ -79,9 +77,8 @@ export function SecuritySessionsCard({
   // a one-click end instead. Held only until the card unmounts.
   const [keptGrants, setKeptGrants] = useState<KeptGrant[]>([]);
   const revokeGrant = useRevokeGrant();
-  // Ending one of them is the same act as on the access card, so it asks the
-  // same question with the same disclosure — and that names the audit window,
-  // which rides the grant list. Read only once there is a row to end.
+  // Ending one asks the access card's question and disclosure, which names the
+  // audit window riding the grant list; read only once there is a row to end.
   const grantListQuery = useAccountGrants(keptGrants.length > 0);
 
   const { data, isLoading, isError, error, refetch } = useQuery({
@@ -91,6 +88,8 @@ export function SecuritySessionsCard({
   });
 
   const revokeOne = useMutation({
+    // Confirms in place: the session leaves the list.
+    meta: CONFIRMS_INLINE,
     mutationFn: (id: string) => apiDelete(`/api/auth/me/sessions/${id}`),
     onSuccess: () => {
       setStatus(null);
@@ -103,6 +102,8 @@ export function SecuritySessionsCard({
   });
 
   const revokeOthers = useMutation({
+    // Confirms in place: the status line counts the sessions ended.
+    meta: CONFIRMS_INLINE,
     mutationFn: () =>
       apiDelete<{
         sessionsRevoked: number;
@@ -141,32 +142,29 @@ export function SecuritySessionsCard({
   const sessions = data?.sessions ?? [];
 
   return (
-    <SettingsCard data-slot="settings-security-sessions-card">
+    <SettingsCard flush data-slot="settings-security-sessions-card">
+      {/* The header is the card's one row: the whole line opens the list. */}
       <SettingsCardHeader
+        rows
         anchor="sessions"
         icon={MonitorSmartphone}
         title={
-          <button
-            type="button"
-            onClick={() => setOpen((v) => !v)}
-            aria-expanded={open}
-            aria-controls={regionId}
-            data-slot="settings-security-sessions-toggle"
-            className="hover:text-foreground focus-visible:ring-ring/50 -m-1 flex min-h-11 items-center gap-2 rounded-md p-1 text-left focus-visible:ring-2 focus-visible:outline-none"
+          <DisclosureTitle
+            open={open}
+            onToggle={() => setOpen((v) => !v)}
+            controls={regionId}
+            slot="settings-security-sessions-toggle"
           >
             {t("settings.security.sessionsTitle")}
-            <ChevronDown
-              aria-hidden="true"
-              className={cn(
-                "text-muted-foreground size-4 shrink-0 transition-transform",
-                open && "rotate-180",
-              )}
-            />
-          </button>
+          </DisclosureTitle>
         }
-        description={t("settings.security.sessionsDescription")}
+        className={DISCLOSURE_HEADER}
       />
-      <div id={regionId} hidden={!open} className="space-y-4">
+      <div
+        id={regionId}
+        hidden={!open}
+        className="border-border/70 space-y-4 border-t px-4 py-4 md:px-6"
+      >
         {isLoading && (
           <Loader2 className="text-muted-foreground h-5 w-5 animate-spin motion-reduce:animate-none" />
         )}
@@ -183,7 +181,6 @@ export function SecuritySessionsCard({
         {!isLoading && !isError && sessions.length === 0 && (
           <EmptyState
             variant="plain"
-            size="compact"
             title={t("settings.security.sessionsEmpty")}
           />
         )}
@@ -211,7 +208,7 @@ export function SecuritySessionsCard({
                       s.ipMasked,
                     ]
                       .filter(Boolean)
-                      .join(" · ")}
+                      .join(", ")}
                   </p>
                   {s.lastActiveAt && (
                     <p className="text-muted-foreground text-xs">
@@ -226,7 +223,7 @@ export function SecuritySessionsCard({
                     slot="revoke-session"
                     destructive
                     size="sm"
-                    className="min-h-9 shrink-0"
+                    className="shrink-0"
                     label={t("settings.security.revokeSession")}
                     title={t("settings.security.revokeSessionConfirmTitle")}
                     body={t("settings.security.revokeSessionConfirmBody", {
@@ -242,12 +239,30 @@ export function SecuritySessionsCard({
           </ul>
         )}
 
+        {status && (
+          <p role="status" className="text-muted-foreground text-right text-sm">
+            {status}
+          </p>
+        )}
+
+        <KeptGrantsList
+          grants={keptGrants}
+          grantList={grantListQuery}
+          revokeGrant={revokeGrant}
+          onRevoked={(id) =>
+            setKeptGrants((current) => current.filter((g) => g.id !== id))
+          }
+          onRevokeFailed={() =>
+            setStatus(t("recordSharing.actionError.revokeFailed"))
+          }
+        />
+
         {data && (
           <SettingsCardActions>
             <ConfirmButton
+              size="sm"
               slot="sign-out-everywhere"
               destructive
-              className="min-h-11 sm:min-h-9"
               label={t("settings.security.signOutEverywhere")}
               title={t("settings.security.signOutEverywhereConfirmTitle")}
               body={t("settings.security.signOutEverywhereConfirmBody")}
@@ -277,24 +292,6 @@ export function SecuritySessionsCard({
             />
           </SettingsCardActions>
         )}
-
-        {status && (
-          <p role="status" className="text-muted-foreground text-right text-sm">
-            {status}
-          </p>
-        )}
-
-        <KeptGrantsList
-          grants={keptGrants}
-          grantList={grantListQuery}
-          revokeGrant={revokeGrant}
-          onRevoked={(id) =>
-            setKeptGrants((current) => current.filter((g) => g.id !== id))
-          }
-          onRevokeFailed={() =>
-            setStatus(t("recordSharing.actionError.revokeFailed"))
-          }
-        />
       </div>
     </SettingsCard>
   );
@@ -369,7 +366,7 @@ export function KeptGrantsList({
               slot="kept-grant-revoke"
               destructive
               size="sm"
-              className="min-h-11 shrink-0 sm:min-h-9"
+              className="shrink-0"
               label={t("recordSharing.given.revoke")}
               title={t("recordSharing.given.revokeTitle", {
                 name: accountLabel(grant.account),
@@ -398,5 +395,48 @@ export function KeptGrantsList({
         ))}
       </ul>
     </div>
+  );
+}
+
+/**
+ * A card header that is the card's one pressable row: the title button
+ * covers the whole line, and the chevron stands where a row's value ends.
+ */
+export const DISCLOSURE_HEADER =
+  "hover:bg-muted/40 has-[button:focus-visible]:ring-ring/50 relative transition-colors has-[button:focus-visible]:ring-[3px] has-[button:focus-visible]:ring-inset [&_h2]:flex-1";
+
+export function DisclosureTitle({
+  open,
+  onToggle,
+  controls,
+  slot,
+  children,
+}: {
+  open: boolean;
+  onToggle: () => void;
+  /** The id of the region the button shows and hides. */
+  controls: string;
+  slot: string;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      aria-expanded={open}
+      aria-controls={controls}
+      data-slot={slot}
+      className="flex w-full items-center justify-between gap-4 text-left after:absolute after:inset-0 after:content-[''] focus-visible:outline-none"
+    >
+      {children}
+      <span
+        aria-hidden="true"
+        className="text-muted-foreground flex size-8 shrink-0 items-center justify-center"
+      >
+        <ChevronDown
+          className={cn("size-4 transition-transform", open && "rotate-180")}
+        />
+      </span>
+    </button>
   );
 }

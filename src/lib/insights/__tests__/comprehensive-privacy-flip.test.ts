@@ -16,7 +16,6 @@ const findUnique = vi.fn();
 const userUpdate = vi.fn();
 const userUpdateMany = vi.fn();
 const resolveProviderChain = vi.fn();
-const resolveProvider = vi.fn();
 const runRawCompletionWithFallback = vi.fn();
 const extractFeatures = vi.fn();
 const invalidateUserInsights = vi.fn();
@@ -59,7 +58,6 @@ vi.mock("@/lib/ai/capabilities/gate", () => ({
 }));
 vi.mock("@/lib/ai/provider", () => ({
   resolveProviderChain: (...a: unknown[]) => resolveProviderChain(...a),
-  resolveProvider: (...a: unknown[]) => resolveProvider(...a),
 }));
 vi.mock("@/lib/ai/provider-runner", () => ({
   AllProvidersFailedError: class extends Error {},
@@ -140,7 +138,6 @@ beforeEach(() => {
   resolveProviderChain.mockResolvedValue([
     { providerType: "openai", instance: {} },
   ]);
-  resolveProvider.mockResolvedValue({ type: "none" });
   extractFeatures.mockResolvedValue(FEATURES);
   userUpdate.mockResolvedValue({});
   getSelfContextTextForUser.mockResolvedValue(null);
@@ -153,14 +150,14 @@ describe("generateComprehensiveInsight — consent withdrawn in flight", () => {
       insightsPrivacyMode: "aggregated",
       insightsCachedAt: new Date(Date.now() - 26 * 60 * 60 * 1000),
       insightsCachedTextEncrypted: sealInsightsCachedText(
-        JSON.stringify({ dailyBriefing: { p: "old" } }),
+        JSON.stringify({ dailyBriefing: { paragraph: "old" } }),
       ),
       insightsExcludeMetrics: [],
       insightsSnapshotHash: "0".repeat(64),
     });
     runRawCompletionWithFallback.mockResolvedValue({
       result: {
-        content: JSON.stringify({ dailyBriefing: { p: "new" } }),
+        content: JSON.stringify({ dailyBriefing: { paragraph: "new" } }),
         tokensUsed: 10,
         providerType: "openai",
         model: "m",
@@ -196,14 +193,14 @@ describe("generateComprehensiveInsight — scope/version commit guard", () => {
       insightsPrivacyMode: "aggregated",
       insightsCachedAt: new Date(Date.now() - 26 * 60 * 60 * 1000),
       insightsCachedTextEncrypted: sealInsightsCachedText(
-        JSON.stringify({ dailyBriefing: { p: "old" } }),
+        JSON.stringify({ dailyBriefing: { paragraph: "old" } }),
       ),
       insightsExcludeMetrics: [],
       insightsSnapshotHash: "0".repeat(64), // changed → full generation
     });
     runRawCompletionWithFallback.mockResolvedValue({
       result: {
-        content: JSON.stringify({ dailyBriefing: { p: "new" } }),
+        content: JSON.stringify({ dailyBriefing: { paragraph: "new" } }),
         tokensUsed: 10,
         providerType: "openai",
         model: "m",
@@ -244,7 +241,7 @@ describe("generateComprehensiveInsight — scope/version commit guard", () => {
       insightsPrivacyMode: "aggregated",
       insightsCachedAt: new Date(Date.now() - 26 * 60 * 60 * 1000),
       insightsCachedTextEncrypted: sealInsightsCachedText(
-        JSON.stringify({ dailyBriefing: { p: "old" } }),
+        JSON.stringify({ dailyBriefing: { paragraph: "old" } }),
       ),
       insightsExcludeMetrics: ["sleep"],
       insightsSnapshotHash: "0".repeat(64),
@@ -253,7 +250,7 @@ describe("generateComprehensiveInsight — scope/version commit guard", () => {
     });
     runRawCompletionWithFallback.mockResolvedValue({
       result: {
-        content: JSON.stringify({ dailyBriefing: { p: "new" } }),
+        content: JSON.stringify({ dailyBriefing: { paragraph: "new" } }),
         tokensUsed: 10,
         providerType: "openai",
         model: "m",
@@ -291,7 +288,7 @@ describe("generateComprehensiveInsight — scope/version commit guard", () => {
       insightsPrivacyMode: "aggregated",
       insightsCachedAt: new Date(Date.now() - 26 * 60 * 60 * 1000),
       insightsCachedTextEncrypted: sealInsightsCachedText(
-        JSON.stringify({ dailyBriefing: { p: "old" } }),
+        JSON.stringify({ dailyBriefing: { paragraph: "old" } }),
       ),
       insightsExcludeMetrics: ["sleep"],
       insightsSnapshotHash: "0".repeat(64),
@@ -300,7 +297,7 @@ describe("generateComprehensiveInsight — scope/version commit guard", () => {
     });
     runRawCompletionWithFallback.mockResolvedValue({
       result: {
-        content: JSON.stringify({ dailyBriefing: { p: "new" } }),
+        content: JSON.stringify({ dailyBriefing: { paragraph: "new" } }),
         tokensUsed: 10,
         providerType: "openai",
         model: "m",
@@ -336,7 +333,7 @@ describe("generateComprehensiveInsight — scope/version commit guard", () => {
       insightsPrivacyMode: "aggregated",
       insightsCachedAt: new Date(Date.now() - 26 * 60 * 60 * 1000),
       insightsCachedTextEncrypted: sealInsightsCachedText(
-        JSON.stringify({ dailyBriefing: { p: "old" } }),
+        JSON.stringify({ dailyBriefing: { paragraph: "old" } }),
       ),
       insightsExcludeMetrics: [],
       insightsSnapshotHash: "0".repeat(64),
@@ -346,7 +343,7 @@ describe("generateComprehensiveInsight — scope/version commit guard", () => {
       .mockResolvedValueOnce(null);
     runRawCompletionWithFallback.mockResolvedValue({
       result: {
-        content: JSON.stringify({ dailyBriefing: { p: "new" } }),
+        content: JSON.stringify({ dailyBriefing: { paragraph: "new" } }),
         tokensUsed: 10,
         providerType: "openai",
         model: "m",

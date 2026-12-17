@@ -4,14 +4,18 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { NextRequest } from "next/server";
 
-vi.mock("@/lib/db", () => ({
-  prisma: {
-    user: {
-      findUnique: vi.fn(),
-      update: vi.fn(),
+vi.mock("@/lib/db", () => {
+  // The write reads and writes inside a row-locked transaction; the
+  // transaction client is the same mocked user model.
+  const user = { findUnique: vi.fn(), update: vi.fn() };
+  const tx = { user, $queryRaw: vi.fn(async () => []) };
+  return {
+    prisma: {
+      ...tx,
+      $transaction: vi.fn(async (fn: (client: typeof tx) => unknown) => fn(tx)),
     },
-  },
-}));
+  };
+});
 
 vi.mock("@/lib/auth/session", () => ({ getSession: vi.fn() }));
 vi.mock("@/lib/auth/audit", () => ({
@@ -116,7 +120,22 @@ describe("PUT /api/user/thresholds — 422 multi-issue (v1.4.43 W6)", () => {
     expect(body.error).toBe("Validation failed");
     expect(body.details.issues.length).toBeGreaterThanOrEqual(2);
     for (const issue of body.details.issues) {
-      expect(Object.keys(issue).sort()).toEqual(["code", "message", "path"]);
+      expect(
+        // The declared bounds of a size issue come from the schema.
+        Object.keys(issue)
+          .filter(
+            (k) =>
+              ![
+                "minimum",
+                "maximum",
+                "inclusive",
+                "origin",
+                "minimumInclusive",
+                "maximumInclusive",
+              ].includes(k),
+          )
+          .sort(),
+      ).toEqual(["code", "message", "path"]);
     }
   });
 

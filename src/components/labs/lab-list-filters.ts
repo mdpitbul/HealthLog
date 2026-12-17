@@ -3,19 +3,15 @@
 /**
  * Pure URL-facet helpers for the labs overview list, following the
  * documents-vault and measurements patterns: the list's filter state
- * lives in the page URL (?q&status&category&from&to) so a filtered view is
+ * lives in the page URL (?q&status&category&source&from&to) so a filtered view is
  * deep-linkable and survives navigation, reload and back/forward. Parsing is
  * lenient — an unknown facet drops silently — and serialisation omits defaults
  * so the unfiltered list keeps a clean URL.
  */
+import { pageHref, recordHref } from "@/lib/links/hrefs";
 import { applyOrder } from "@/lib/module-list-prefs";
 import type { ModuleSortDir } from "@/lib/settings/module-list-layout";
-import {
-  dateOnlyKey,
-  isCalendarDateKey,
-  isNoonUtcAnchor,
-} from "@/lib/tz/date-only";
-import { userDayKey } from "@/lib/tz/format";
+import { isCalendarDateKey } from "@/lib/tz/date-only";
 import type { MarkerRow } from "./lab-list-rows";
 import type { LabOverviewCategoryDto } from "./types";
 
@@ -39,6 +35,12 @@ export interface LabListFilters {
   status?: LabStatusFilter;
   /** Category key (matches category.key) or ALL. */
   category?: string;
+  /**
+   * How the marker's newest reading reached the record (`LabResult.source`,
+   * `?source=`): typed, scanned, imported from a CSV or from Apple Health.
+   * Like "Last measured", only the newest reading is looked at.
+   */
+  source?: string;
   /**
    * "Last measured": inclusive day bounds (`?from` / `?to`, YYYY-MM-DD) on
    * the marker's newest reading (`latest.takenAt`), in the display zone.
@@ -93,6 +95,11 @@ export function parseLabListSearchParams(
     filters.category = category;
   }
 
+  const source = params.get("source")?.trim();
+  if (source && source !== "ALL" && /^[A-Z_]{1,40}$/.test(source)) {
+    filters.source = source;
+  }
+
   const fromDay = dayOrUndefined(params.get("from"));
   if (fromDay) filters.fromDay = fromDay;
 
@@ -120,34 +127,35 @@ export function labListFiltersToSearch(filters: LabListFilters): string {
   if (filters.category && filters.category !== "ALL") {
     sp.set("category", filters.category);
   }
+  if (filters.source && filters.source !== "ALL") {
+    sp.set("source", filters.source);
+  }
   if (filters.fromDay) sp.set("from", filters.fromDay);
   if (filters.toDay) sp.set("to", filters.toDay);
   return sp.toString();
 }
 
 /**
- * Resolve the local calendar day key (`YYYY-MM-DD`) for a lab reading.
- *
- * Data model semantics & date-only heuristic:
- * The data model (`LabResult` in Prisma and `LabResultDto`) stores `takenAt` as
- * an ISO timestamp and does not have an explicit date-only marker column (e.g.
- * `hasTime` or `dateOnly`). Instead, the codebase convention (`@/lib/tz/date-only`)
- * stores date-only imports at 12:00:00.000 UTC (`dateOnlyAtNoonUtc`).
- *
- * Inherent ambiguity:
- * An instant reading entered at exactly 12:00:00.000Z is indistinguishable from a
- * date-only anchor without schema changes. We preserve the `isNoonUtcAnchor`
- * heuristic here so that the day key used for filtering matches exactly what the
- * row displays to the user via `useLabDate` (`calendarDate(instant)` for noon-UTC
- * anchors, avoiding timezone-shift discrepancies in timezones like UTC+14).
- * Timestamps with a time of day resolve in the user's timezone via `userDayKey`.
+ * The detail link from the list carries the list's filters as `?list=`, so
+ * the detail's back link returns to the list as it was left (#1116). An
+ * installed app has no browser back button, and a bare `/labs` dropped every
+ * filter. The value is the list's own serialised filters, and the detail
+ * re-parses it through the same whitelist, so nothing else can ride along
+ * and the target is always `/labs`.
  */
-export function labReadingDayKey(takenAt: string, tz: string): string {
-  const instant = new Date(takenAt);
-  if (isNoonUtcAnchor(instant)) {
-    return dateOnlyKey(instant);
-  }
-  return userDayKey(instant, tz);
+export function labDetailHref(biomarkerId: string, listSearch: string): string {
+  return `${recordHref("biomarker", biomarkerId)}${listSearch ? `?list=${encodeURIComponent(listSearch)}` : ""}`;
+}
+
+/** The list a detail page returns to, from its `?list=` value. */
+export function labListHref(list: string | null): string {
+  const search = list
+    ? labListFiltersToSearch(
+        parseLabListSearchParams(new URLSearchParams(list)),
+      )
+    : "";
+  const base = pageHref("labs");
+  return search ? `${base}?${search}` : base;
 }
 
 /**
@@ -159,7 +167,8 @@ function searchFold(value: string): string {
 }
 
 /**
- * Filter rows by text search, reference range status, category, and date bounds.
+ * Filter rows by text search, reference range status, category, source and
+ * date bounds.
  */
 export function filterMarkerRows(
   rows: readonly MarkerRow[],
@@ -171,6 +180,7 @@ export function filterMarkerRows(
   const query = trimmed ? searchFold(trimmed) : undefined;
   const status = filters.status;
   const category = filters.category;
+  const source = filters.source;
   const fromDay = filters.fromDay;
   const toDay = filters.toDay;
 
@@ -201,7 +211,12 @@ export function filterMarkerRows(
       if (markerCategory !== category) return false;
     }
 
-    // 4. "Last measured": the newest reading's day, never an older one
+    // 4. Source of the newest reading
+    if (source && source !== "ALL" && row.latest.source !== source) {
+      return false;
+    }
+
+    // 5. "Last measured": the newest reading's day, never an older one
     if (fromDay || toDay) {
       const takenDate = dayKeyOf(row.latest.takenAt);
       if (fromDay && takenDate < fromDay) return false;

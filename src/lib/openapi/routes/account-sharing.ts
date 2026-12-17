@@ -20,9 +20,13 @@
  *
  * Part of the OpenAPI route table; aggregated in `./index.ts`.
  */
+import { medicineRegistryField } from "./medications/leaflet";
 import { HANDOVER_METHODS } from "@/lib/validations/claim-sso";
 import type { ZodOpenApiObject } from "zod-openapi";
 import { z } from "zod/v4";
+import { accountFeaturesBlock } from "./account-features";
+import { emergencyWalletAppleSchema } from "./emergency-card";
+import { accountPushBlock } from "./push-relay";
 
 import { accountAccessBlockSchema } from "@/lib/sharing/account-access-schema";
 import { SHARE_DOMAINS } from "@/lib/sharing/scope";
@@ -366,6 +370,18 @@ const recordActivityResponse = z
       "The owner's record of what somebody else did in their record, bounded by the instance's audit retention.",
   });
 
+const managedProfileActivityResponse = z
+  .object({
+    entries: z.array(recordActivityEntry),
+    retentionDays: z
+      .number()
+      .int()
+      .describe(
+        "How far back this feed can see, in days: the instance's audit retention setting, the same number `GET /api/account/activity` sends.",
+      ),
+  })
+  .meta({ id: "ManagedProfileActivity" });
+
 const sharingRefusal = {
   description:
     "Refused. `meta.errorCode` is `sharing.not_permitted` when the request was made while acting on another account (grant management is never delegable), or `sharing.access.denied` when the caller may not act as the account they named. The latter is byte-identical for an account that does not exist and one that granted nothing — the refusal is not an enumeration oracle.",
@@ -518,44 +534,55 @@ const accountPayload = z
       .describe(
         "The IANA zone the server cuts this account's days in: the stored zone, or the instance default when the stored one is unusable. Resolved, never the raw column, so bucket day keys by this value.",
       ),
+    mfaEnrollment: z
+      .object({
+        state: z.enum(["none", "grace", "required"]),
+        dueAt: isoDateTime().nullable(),
+        openPaths: z
+          .array(
+            z.object({
+              path: z.string(),
+              match: z.enum(["exact", "prefix"]),
+              methods: z
+                .array(z.string())
+                .nullable()
+                .describe("Null: every method."),
+            }),
+          )
+          .describe(
+            "The API routes a browser session in state `required` may still reach (from v1.51 a sign-in token too) (account read, sign-out, removing a device's push binding, enrolment, the public probes). `prefix` admits every path under `path`. Read it from here rather than keeping a copy: the list may change between releases. `POST /api/auth/refresh` with `revoke: true` also always works.",
+          ),
+      })
+      .describe(
+        "Whether a second-factor policy requires this caller to enrol a factor (TOTP, a security key or a passkey), and by when; decided by the same function that enforces it. `none`: no policy covers the account, it has a factor, it is a public demo, or the caller is a narrow-scope token; `grace`: enrol by `dueAt`, everything works until then; `required`: `dueAt` has passed; a new native sign-in is refused with 403 `auth.mfa.enrollment_required` until the account enrols, and for a browser session every route outside `openPaths` answers the same 403. A sign-in token keeps working in v1.50, refresh included; from v1.51 it is held to `openPaths` like a browser session. The account's devices get one SECURITY_ALERT (`securityKind` `mfa_due`) when the grace period starts.",
+      ),
     glucoseUnit: z
       .enum(["mg/dL", "mmol/L"])
       .nullable()
       .describe(
         "The account's chosen glucose display unit, as stored. `null` means the person never chose one (or the stored value is neither unit), and the server then shows glucose in mg/dL.",
       ),
-    features: z
-      .object({
-        trackIntake: z
-          .literal(true)
-          .describe(
-            "Medications take `trackIntake`: a medication can be kept as a record whose doses are never due, and a dose written against one is refused with `medication.intake.notTracked`.",
-          ),
-        cumulativeHourBuckets: z
-          .boolean()
-          .optional()
-          .describe(
-            "v1.43 — `POST /api/measurements/batch` takes hourly `stats:<HK>:<YYYY-MM-DD>T<HH>` rows for steps, active energy, walking and running distance and flights climbed. Send them only when this is `true`: an older server stores every hour as its own measurement.",
-          ),
-        syncTriggerBackfill: z
-          .boolean()
-          .optional()
-          .describe(
-            'v1.43 — `syncTrigger: "backfill"` is accepted on the measurement batch and the intake bulk. Send it only when this is `true`: an older server refuses the whole batch.',
-          ),
-        biomarkerMerge: z
-          .boolean()
-          .optional()
-          .describe("v1.43 — `POST /api/biomarkers/{id}/merge` is available."),
-        lifeCircumstances: z
-          .boolean()
-          .optional()
-          .describe(
-            "v1.43 — the life-circumstances routes under `/api/anamnesis/life-circumstances` and `/api/anamnesis/audit-c` are available.",
-          ),
-      })
+    // #1430 — enumerated: the medication surfaces and the settings read it.
+    medicineRegistry: medicineRegistryField,
+    showNavCounts: z
+      .boolean()
       .describe(
-        "What this server understands, for a client released apart from it. Constant across accounts. A flag that is absent or `false` means this server does not have the feature; a client checks for `true` before it calls a route or sends a request form the flag names. Absent on servers older than v1.42.0. A client that meets a flag it does not know ignores it.",
+        "#1113 — whether the navigation shows its counts (doses due on Medications, check-ups due on Checkups). `true` by default. When `false`, show no count and do not call `GET /api/nav/counts`. Set it with `PATCH /api/auth/me/show-nav-counts`.",
+      ),
+    dismissedHints: z
+      .array(z.string())
+      .describe(
+        "The one-time hints, notes and banners this account has put away, by id (a family such as `timeline-readiness`, or `family.member` such as `i18n-banner.fr`). Show a hint only while its id, or its family, is absent. Change it with `PATCH /api/auth/me/dismissed-hints`.",
+      ),
+    features: accountFeaturesBlock,
+    push: accountPushBlock,
+    // Enumerated because a client decides on it: the card page and
+    // the app show the Wallet option from this resolved answer.
+    emergencyCard: z
+      .object({ wallet: z.object({ apple: emergencyWalletAppleSchema }) })
+      .nullable()
+      .describe(
+        "The emergency card for the record on screen. Null only when rendered without a request; `GET /api/auth/me` always carries it.",
       ),
     accountAccess: accountAccessBlock,
     moduleAccess: moduleAccessMap,
@@ -1210,6 +1237,36 @@ export const accountSharingPaths: NonNullable<ZodOpenApiObject["paths"]> = {
         "404": {
           description:
             "No such managed profile, or the caller is not one of its Guardians (`meta.errorCode: managed_profile.not_found`). The two are byte-identical, so the refusal is not an enumeration oracle — and an ordinary record whose owner granted somebody MANAGE is not a managed profile, so it answers here too.",
+          content: { "application/json": { schema: errorEnvelope } },
+        },
+      },
+    },
+  },
+  "/api/managed-profiles/{id}/activity": {
+    get: {
+      tags: ["Account sharing"],
+      summary: "Who did what in a managed profile",
+      description:
+        "The audit rows filed under one managed profile that a person performed, newest first: every Guardian's acts, the caller's own included, because nobody signs in to a managed profile and every act on it is a Guardian's. Reads coalesce to one row per Guardian per day with a count, as on `GET /api/account/activity`; the entry shape and the window are the same, and `meta.truncated` says whether the row ceiling was hit. Only the action, the actor and the instant are published, never a row's details. Cookie transport only, an ACTOR surface like the roster beside it. Anyone who is not an active Guardian of THIS managed profile gets the same 404 as an unknown id, an adult's record shared at manage level included.",
+      requestParams: {
+        path: z.object({ id: z.string() }),
+      },
+      responses: {
+        ...stdResponses,
+        "200": {
+          description: "The profile's activity, and how far back it can see.",
+          content: {
+            "application/json": {
+              schema: listEnvelope(
+                managedProfileActivityResponse,
+                "ManagedProfileActivityEnvelope",
+              ),
+            },
+          },
+        },
+        "404": {
+          description:
+            "No such managed profile, or the caller is not one of its Guardians (`meta.errorCode: managed_profile.not_found`). The two are byte-identical.",
           content: { "application/json": { schema: errorEnvelope } },
         },
       },

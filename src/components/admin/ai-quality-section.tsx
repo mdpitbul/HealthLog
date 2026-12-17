@@ -1,7 +1,7 @@
 "use client";
 
 /**
- * `<AiQualitySection>` — admin AI quality preview (v1.4.16 phase B5e).
+ * `<AiQualitySection>` — admin AI quality preview (v1.4.16).
  *
  * Surfaces the aggregator-written helpful-rate per (severity x
  * provider x prompt-version) bucket. The pg-boss `feedback-aggregator`
@@ -88,7 +88,7 @@ export function AiQualitySection() {
               {t("admin.aiQuality.windowLabel", {
                 days: String(summary.windowDays),
               })}
-              {" · "}
+              {", "}
               {t("admin.aiQuality.generatedAtLabel")}{" "}
               {fmt.dateTime(summary.generatedAt)}
             </p>
@@ -111,16 +111,12 @@ export function AiQualitySection() {
           onRetry={() => void query.refetch()}
         />
       ) : !hasData ? (
-        <EmptyState
-          variant="plain"
-          size="compact"
-          title={t("admin.aiQuality.empty")}
-        />
+        <EmptyState variant="plain" title={t("admin.aiQuality.empty")} />
       ) : (
         <div className="relative overflow-x-auto">
           <table className="w-full text-sm" data-slot="ai-quality-table">
             <thead>
-              <tr className="text-muted-foreground border-border border-b text-left text-xs tracking-wider uppercase">
+              <tr className="text-muted-foreground border-border border-b text-left text-xs">
                 <th className="py-2 pr-3 font-medium">
                   {t("admin.aiQuality.colSeverity")}
                 </th>
@@ -174,7 +170,7 @@ export function AiQualitySection() {
                         bucket.helpfulRate,
                       )}`}
                     >
-                      {ratePct}%
+                      {fmt.percent(ratePct / 100)}
                     </td>
                   </tr>
                 );

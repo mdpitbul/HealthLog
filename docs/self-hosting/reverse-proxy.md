@@ -46,8 +46,8 @@ to defeat IP-based rate limits.
 | --------------------------------------------------------- | ---------------------------------- |
 | App is internet-facing with no proxy                      | `0` (the connection's own address) |
 | Single proxy in front (Caddy / Traefik / Nginx / Coolify) | `1` (default)                      |
-| Cloudflare → your proxy → app                             | `2`                                |
-| Cloudflare → Coolify-Tunnel → Coolify → app               | `3`                                |
+| Cloudflare > your proxy > app                             | `2`                                |
+| Cloudflare > Coolify-Tunnel > Coolify > app               | `3`                                |
 
 A misconfigured count logs a one-shot warning to stderr and collapses
 every anonymous caller into one shared rate-limit bucket. Match the
@@ -197,7 +197,7 @@ that Cloudflare placed in the chain.
 
 In the NPM UI:
 
-1. **Proxy Hosts → Add Proxy Host.**
+1. **Proxy Hosts > Add Proxy Host.**
 2. **Domain Names:** `your-instance.example.com`.
 3. **Scheme:** `http`; **Forward Hostname / IP:** the Docker host or
    internal hostname; **Forward Port:** `3000`.
@@ -225,16 +225,16 @@ Pair with `TRUST_PROXY_HOPS=1`.
 Coolify's bundled Traefik handles most of this. The pieces that need
 operator attention:
 
-1. **Application → Domains:** set `https://your-instance.example.com`.
+1. **Application > Domains:** set `https://your-instance.example.com`.
    Coolify provisions the certificate and adds the Traefik labels.
-2. **Application → Environment Variables:** set
+2. **Application > Environment Variables:** set
    `NEXT_PUBLIC_APP_URL`, `APP_URL`, and any optional secrets
    (`WITHINGS_*`, `APNS_*`, `LOKI_*`).
-3. **Application → General → Pull policy:** `always`. The bundled
+3. **Application > General > Pull policy:** `always`. The bundled
    `docker-compose.yml` declares this explicitly (v1.4.34.2 fix) so
    Coolify re-checks the GHCR digest on every redeploy instead of
    reusing the cached `:latest` layer.
-4. **Notifications → Webhook:** point at `/api/internal/deploy-webhook`
+4. **Notifications > Webhook:** point at `/api/internal/deploy-webhook`
    with the `X-Deploy-Webhook-Secret` header set to
    `DEPLOY_WEBHOOK_SECRET`. The app gates the endpoint with a
    timing-safe compare against that env var.
@@ -282,6 +282,9 @@ server {
 
     ssl_certificate     /etc/letsencrypt/live/your-instance.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/your-instance.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
+    ssl_prefer_server_ciphers off;
 
     client_max_body_size 1600M;  # Apple Health export.zip cap is 1.5 GB
 
@@ -303,7 +306,8 @@ server {
     listen 80;
     listen [::]:80;
     server_name your-instance.example.com;
-    return 301 https://$host$request_uri;
+    location /api/ { return 403; }
+    location / { return 301 https://$host$request_uri; }
 }
 ```
 
@@ -312,6 +316,82 @@ to support Apple Health `export.zip` uploads — the app caps the
 upload at 1.5 GB and Nginx will reject the body before the app sees
 it otherwise. `proxy_buffering off` keeps streamed insight events
 flowing without buffer pauses. Pair with `TRUST_PROXY_HOPS=1`.
+
+## Apache
+
+Apache's `mod_proxy` sends `X-Forwarded-For` and `X-Forwarded-Host` on its
+own, but not `X-Forwarded-Proto`. Without it HealthLog takes the scheme from
+`NEXT_PUBLIC_APP_URL` when that names the same host, and from the plain-HTTP
+connection otherwise, and the setup check asks you to add the header.
+Needs `mod_ssl`, `mod_proxy`, `mod_proxy_http` and `mod_headers`:
+
+```apache
+<VirtualHost *:443>
+    ServerName your-instance.example.com
+
+    SSLEngine on
+    SSLCertificateFile    /etc/letsencrypt/live/your-instance.example.com/fullchain.pem
+    SSLCertificateKeyFile /etc/letsencrypt/live/your-instance.example.com/privkey.pem
+
+    ProxyPreserveHost On
+    RequestHeader set X-Forwarded-Proto "https"
+    ProxyTimeout 300
+    # The Apple Health export.zip cap is 1.5 GB.
+    LimitRequestBody 1677721600
+
+    ProxyPass        / http://127.0.0.1:3000/
+    ProxyPassReverse / http://127.0.0.1:3000/
+</VirtualHost>
+```
+
+Pair with `TRUST_PROXY_HOPS=1`, and name Apache's address in
+`TRUSTED_PROXY_CIDRS` when it does not reach the container from a private
+address.
+
+## TLS versions and ciphers
+
+HealthLog does not terminate TLS; the proxy does, and its settings are the
+instance's. Offer TLS 1.2 and TLS 1.3 only, with the cipher suites of
+Mozilla's "intermediate" profile
+(<https://ssl-config.mozilla.org/#config=intermediate>), and a certificate
+from a public CA (or `tailscale serve` on a tailnet).
+
+- **Caddy** offers TLS 1.2 and 1.3 with a modern suite list by default;
+  nothing to add.
+- **Traefik** defaults to TLS 1.2 as the minimum. To state it, set
+  `tls.options.default.minVersion: VersionTLS12` in Traefik's dynamic file
+  configuration; the option named `default` applies to every router.
+- **Nginx** (and Nginx Proxy Manager's custom configuration): the
+  `ssl_protocols` and `ssl_ciphers` lines in the bare Nginx block above.
+
+The app sends `Strict-Transport-Security: max-age=31536000; includeSubDomains;
+preload` on every response. `includeSubDomains` applies to every host under
+the instance's domain: if other services there still need plain HTTP, strip
+or override the header at the proxy.
+
+Check the result with `openssl s_client -connect your-instance.example.com:443 -tls1_1`
+(it must fail) or any TLS scanner.
+
+## Plain HTTP on port 80
+
+Redirect browsers to HTTPS, but answer `/api/*` on port 80 with an error
+instead of a redirect. A client that sends a token or a cookie over plain HTTP
+has already exposed it; a redirect hides that and the client keeps doing it,
+while a 403 makes the misconfiguration visible at once. The bare Nginx block
+above does this. In Caddy, an explicit `http://` site replaces the automatic
+redirect:
+
+```
+http://your-instance.example.com {
+    @api path /api/*
+    respond @api "HTTPS required" 403
+    redir https://{host}{uri} 308
+}
+```
+
+In Traefik, give the HTTP entrypoint's redirect router the rule
+``Host(`your-instance.example.com`) && !PathPrefix(`/api`)``; an `/api`
+request on port 80 then matches no router and gets 404.
 
 ## Verifying the proxy chain
 
@@ -336,11 +416,24 @@ A `TRUST_PROXY_HOPS` value that is not a whole number resolves no client
 address at all (requests keep working) and is named in the `[proxy-trust]`
 boot line.
 
+## An authenticating proxy that forwards `Authorization`
+
+A proxy that signs people in before HealthLog (oauth2-proxy with
+`--pass-authorization-header`, a forward-auth service that answers with an
+`Authorization` header) may hand its own `Bearer` credential on to the app.
+HealthLog reads a `Bearer` header only when it carries one of its own tokens
+(`hlk_…`, what the iPhone app and the API tokens under Settings send). Any
+other value is ignored and the request is answered on its session cookie, so
+the web app works behind such a proxy as it does without one. The proxy's
+login is in front of HealthLog's, not instead of it: the browser still signs
+in to HealthLog.
+
 ## Credentials in the URL path: keep them out of access logs
 
 A few HealthLog URLs carry their credential in the path, because the caller
-cannot send a header: the cycle calendar feed (`/api/cycle/feed/hlf_…`,
-polled by Google, Apple or Outlook), the clinician share view (`/c/hls_…`)
+cannot send a header: the calendar feeds (`/api/cycle/feed/hlf_…` and
+`/api/care/feed/hlf_…`, polled by Google, Apple or Outlook), the clinician
+share view (`/c/hls_…`), the emergency card link (`/e/hlm_…`)
 and the provider webhooks. HealthLog scrubs these segments from its own logs
 and error reports. It cannot reach your proxy's access log, which records the
 full path of every request by default, so anyone who can read that log can
@@ -351,7 +444,7 @@ is written. For Caddy, skip logging the token-bearing paths:
 
 ```caddyfile
 your-instance.example.com {
-    @credential_paths path /api/cycle/feed/* /c/*
+    @credential_paths path /api/cycle/feed/* /api/care/feed/* /c/* /e/*
     log_skip @credential_paths
     reverse_proxy app:3000
 }
@@ -362,7 +455,9 @@ For Nginx, log a redacted path instead of `$request`:
 ```nginx
 map $request_uri $redacted_uri {
     ~^/api/cycle/feed/  /api/cycle/feed/[REDACTED];
+    ~^/api/care/feed/   /api/care/feed/[REDACTED];
     ~^/c/               /c/[REDACTED];
+    ~^/e/               /e/[REDACTED];
     default             $request_uri;
 }
 log_format redacted '$remote_addr - [$time_local] "$request_method $redacted_uri" '

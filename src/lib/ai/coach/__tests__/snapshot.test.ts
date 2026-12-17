@@ -10,6 +10,19 @@ import {
 import { eventStorage } from "@/lib/logging/context";
 import { WideEventBuilder } from "@/lib/logging/event-builder";
 
+// The per-type measurement read is raw SQL; serve it from the findMany mock.
+vi.mock("@/lib/measurements/newest-per-type", async () =>
+  (
+    await import("@/__tests__/helpers/newest-per-type-mock")
+  ).newestPerTypeMock(),
+);
+
+// The seizure diary block reads the diary through its own server module;
+// its assembly is covered in seizures-snapshot.test.ts.
+vi.mock("../seizures-snapshot", () => ({
+  buildSeizuresSnapshotBlock: vi.fn().mockResolvedValue(null),
+}));
+
 vi.mock("@/lib/db", () => ({
   prisma: {
     measurement: { findMany: vi.fn() },
@@ -881,6 +894,7 @@ describe("buildCoachSnapshot", () => {
       sleepStage: "ASLEEP" as const,
       source: null,
       deviceType: null,
+      ingestTokenId: null,
     };
   }
 
@@ -918,6 +932,7 @@ describe("buildCoachSnapshot", () => {
       state: expected.sleepDebt.state,
       debtMinutes: expected.sleepDebt.debtMinutes,
       needMinutes: expected.sleepDebt.needMinutes,
+      source: "COMPUTED",
     });
     expect(parsed.sleepRhythm.chronotype).toEqual({
       state: expected.chronotype.state,
@@ -1083,6 +1098,7 @@ describe("buildCoachSnapshot", () => {
         sleepStage: "ASLEEP" as const,
         source: null,
         deviceType: null,
+        ingestTokenId: null,
       };
     });
     prismaMock.measurement.findMany.mockResolvedValue(rows);

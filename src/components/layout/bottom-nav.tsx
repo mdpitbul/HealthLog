@@ -1,27 +1,23 @@
 "use client";
 
-import {
-  Home,
-  Lightbulb,
-  MoreHorizontal,
-  Pill,
-  Plus,
-  type LucideIcon,
-} from "lucide-react";
+import { MoreHorizontal, Plus, type LucideIcon } from "lucide-react";
+import { RAIL_ICONS as ICON } from "@/components/layout/destination-icons/rail";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useQueryClient } from "@tanstack/react-query";
 import { medicationsPrefetchIntentProps } from "@/lib/queries/prefetch-medications";
 import {
   isNavDestinationActive,
-  isDestinationInSharedRecord,
   mobileMoreHubDestinations,
+  type MobileMoreHubEntry,
 } from "@/components/layout/nav-model";
 import { isSurfaceVisible } from "@/lib/modules/surface";
 import { useCallback, useMemo, useState } from "react";
 import { useAuth } from "@/hooks/use-auth";
 import { useNavModules } from "@/hooks/use-nav-modules";
 import { useMounted } from "@/hooks/use-mounted";
+import { isSharedRecordPathOpen } from "@/lib/navigation/shared-record";
+import { MoreHubGroups } from "@/components/layout/more-hub-groups";
 import { useRecordCapabilities } from "@/hooks/use-record-capabilities";
 import {
   Sheet,
@@ -33,6 +29,7 @@ import {
 import {
   CAPTURE_KIND_ORDER,
   CapturePicker,
+  captureKindForPath,
   visibleCaptureKinds,
 } from "@/components/layout/capture-picker";
 import { cn } from "@/lib/utils";
@@ -65,16 +62,28 @@ interface NavLink {
 // (`nav:/medications`): a pinned tab over a module that is off would be a
 // visible control over a notice.
 const PRIMARY_LEFT: ReadonlyArray<NavLink> = [
-  { href: "/", tKey: "nav.dashboard", icon: Home },
-  { href: "/medications", tKey: "nav.medications", icon: Pill },
+  { href: "/", tKey: "nav.dashboard", icon: ICON.dashboard },
+  { href: "/medications", tKey: "nav.medications", icon: ICON.medications },
 ];
 
 // The Insights slot belongs to no module (the `insights` key is AI analysis,
 // not the area), so it stays whatever the module map says; it still drops
 // inside a shared record, like any destination sharing does not cover.
 const PRIMARY_RIGHT: ReadonlyArray<NavLink> = [
-  { href: "/insights", tKey: "nav.insights", icon: Lightbulb },
+  { href: "/insights", tKey: "nav.insights", icon: ICON.insights },
 ];
+
+/**
+ * The tab bar's capture: on a domain page it opens that page's form directly
+ * (`captureKindForPath`), everywhere else the chooser.
+ */
+function TabBarCapture(props: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const pathname = usePathname();
+  return <CapturePicker {...props} direct={captureKindForPath(pathname)} />;
+}
 
 export function BottomNav() {
   const pathname = usePathname();
@@ -104,22 +113,22 @@ export function BottomNav() {
     visibleCaptureKinds(capabilities, CAPTURE_KIND_ORDER, user?.modules)
       .length > 0;
 
-  // v1.17.1 — the More hub is the model-computed hub: every visible
-  // feature destination that isn't a primary slot, plus the shared utility
-  // tail. Cycle is gated by the same flag the sidebar uses, so the two
-  // surfaces gate identically and cannot drift.
+  // v1.17.1 — the More hub is the model-computed hub: every visible feature
+  // destination that isn't a primary slot. Cycle is gated by the same flag
+  // the sidebar uses, so the two surfaces gate identically.
   // The Coach entry follows the `coach` AI capability (a Coach that cannot
   // answer is not offered); the sidebar reads the same map.
   const navModules = useNavModules();
-  const moreHub = useMemo<ReadonlyArray<NavLink>>(
+  const moreHub = useMemo<ReadonlyArray<MobileMoreHubEntry>>(
     () =>
       mobileMoreHubDestinations({
         modules: navModules,
         mounted,
         sharedRecord,
         sections,
+        record: capabilities,
       }),
-    [navModules, mounted, sharedRecord, sections],
+    [navModules, mounted, sharedRecord, sections, capabilities],
   );
 
   // Every slot but Home asks two things: does sharing cover it, and does its
@@ -135,12 +144,12 @@ export function BottomNav() {
         // v1.36.0 — the fixed slot asks the shared destination model
         // whether sharing covers it, rather than carrying its own answer:
         // Insights drops out under a switch.
-        (!sharedRecord || isDestinationInSharedRecord(item.href, sections)) &&
+        (!sharedRecord || isSharedRecordPathOpen(item.href, capabilities)) &&
         mounted &&
         isSurfaceVisible(`nav:${item.href}`, navModules)
       );
     },
-    [navModules, mounted, sharedRecord, sections],
+    [navModules, mounted, sharedRecord, capabilities],
   );
 
   // Both fixed flanks run through the ONE slot filter, so a module-gated
@@ -193,34 +202,30 @@ export function BottomNav() {
 
   return (
     <>
-      {/* v1.4.33 — bar height and safe-area defence so the bar can
-          never overlap the last viewport line of scrollable page content.
-          `min-h-16` floors the bar at 64px; `pb-(--safe-area-bottom)`
-          reserves the home-indicator inset on iOS / iPadOS PWA installs;
-          `bg-card` + `border-t` give the bar a clean visual edge so page
-          content that scrolls under the bar is occluded, not bleeding
-          through. */}
-      {/* The side insets keep the outer tabs clear of the notch on a phone
-          held sideways. `data-keyboard-hide`: while the on-screen keyboard
-          is open the bar steps aside (globals.css) instead of floating
-          over the field being typed into. */}
+      {/* The bar's height is `--bottom-bar-height` and the home indicator
+          under it `--safe-area-bottom` (globals.css), the two that make up
+          `--chrome-bottom`, which `<main>`, the Coach button and the toasts
+          clear. `bg-card` + `border-t` give the bar a clean edge over page
+          content that scrolls under it. Below the bar the document's root
+          paints the same `--card` (`--chrome-bottom-surface`), so a strip an
+          installed iOS app leaves out of its layout reads as part of the
+          bar. Side insets: clear of the notch held sideways. Keyboard open:
+          the bar steps aside, not over the field. */}
       <nav
         aria-label={t("nav.mobileNavigation")}
         data-slot="bottom-nav"
         data-keyboard-hide=""
-        className="bg-card border-border shell-desktop:hidden fixed bottom-0 left-0 z-50 min-h-16 w-full border-t pr-[env(safe-area-inset-right)] pb-(--safe-area-bottom) pl-[env(safe-area-inset-left)] backdrop-blur-md"
+        className="bg-card border-border shell-desktop:hidden fixed bottom-0 left-0 z-50 w-full border-t pr-(--safe-area-right) pb-(--safe-area-bottom) pl-(--safe-area-left)"
       >
-        <div className="mx-auto flex h-16 max-w-lg items-stretch justify-around px-1">
+        <div className="mx-auto flex h-(--bottom-bar-height) max-w-lg items-stretch justify-around px-1">
           {primaryLeft.map(renderPrimary)}
 
           {/* Center capture action — a labeled button (NOT a link) that
-              opens the capture picker. Elevated as a Floating-Action-
-              Button: it sits larger than the flanking tabs (h-14 = 56px,
-              well above the 44px tap-target floor), lifts above the bar
-              with a negative top margin, and carries a filled-primary
-              collar (a `bg-card` ring that punches it out of the bar) plus
-              a stronger shadow so it reads as the bar's primary CTA rather
-              than a fifth flush tab. */}
+              opens the capture picker, and the phone's only "add" (the tour
+              anchors there). A Floating-Action-Button: larger than the tabs
+              (h-14, above the 44px floor), lifted by a negative margin, a
+              `bg-card` collar ring and a stronger shadow, so it reads as the
+              bar's primary CTA rather than a fifth flush tab. */}
           {/* v1.36.x — a read-only delegate has nothing to capture: every
               surface behind the picker is refused for them, so the bar's
               primary CTA goes rather than opening onto an empty sheet. At
@@ -234,6 +239,7 @@ export function BottomNav() {
                 aria-expanded={captureOpen}
                 onClick={() => setCaptureOpen(true)}
                 data-testid="bottom-nav-capture"
+                data-tour-id="dashboard-quick-add"
                 className="bg-primary text-primary-foreground hover:bg-primary/90 focus-visible:ring-ring/70 ring-card -mt-5 flex h-14 w-14 items-center justify-center rounded-full shadow-lg ring-4 transition-colors focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:outline-none"
               >
                 <Plus className="h-7 w-7" />
@@ -266,75 +272,58 @@ export function BottomNav() {
         </div>
       </nav>
 
-      <CapturePicker open={captureOpen} onOpenChange={setCaptureOpen} />
+      <TabBarCapture open={captureOpen} onOpenChange={setCaptureOpen} />
 
-      <Sheet open={moreOpen} onOpenChange={setMoreOpen}>
-        <SheetContent
-          side="bottom"
-          // The sheet auto-sizes to its content; padding-bottom respects
-          // the iOS safe area so the inner buttons stay reachable above
-          // the home-indicator on iPhone-X-class devices.
-          // `gap-0`: the grip sits flush above the header, and the grid
-          // takes the header's old 16 px gap as its own top padding.
-          className="shell-desktop:hidden mx-auto max-w-md gap-0 rounded-t-xl pb-[calc(env(safe-area-inset-bottom)+1rem)]"
-          data-testid="bottom-nav-more-sheet"
-        >
-          <SheetHeader>
-            <SheetTitle>{t("nav.moreSheetTitle")}</SheetTitle>
-            <SheetDescription>{t("nav.moreSheetDescription")}</SheetDescription>
-          </SheetHeader>
-          {/* v1.22.1 — tighten the grid gutters (`px-3`) so each tile claims a
-              little more width on a 320 px phone; the long single-word labels
-              (de "Benachrichtigungen") then have room to break onto a clean
-              second line instead of clipping the last character at the tile
-              edge. It scrolls: a phone held sideways is shorter than the hub. */}
-          <div className="grid min-h-0 grid-cols-2 gap-2 overflow-y-auto overscroll-contain px-3 pt-4 pb-4">
-            {moreHub.map((item) => {
-              const isActive = isActiveLink(item.href);
-              return (
-                <Link
-                  key={item.href}
-                  href={item.href}
-                  onClick={() => setMoreOpen(false)}
-                  aria-current={isActive ? "page" : undefined}
-                  // v1.12 — `min-h-14` matches the capture-picker tiles so
-                  // the equivalent tappable rows share one height at this
-                  // tier (and the larger row is a more comfortable target).
-                  // v1.22.1 — trim the inner padding/gap (`px-3`, `gap-2.5`)
-                  // to hand the label more horizontal room without changing
-                  // the shared tile height.
-                  className={cn(
-                    "border-border flex min-h-14 items-center gap-2.5 rounded-lg border px-3 py-3 transition-colors",
-                    isActive
-                      ? "text-primary bg-primary/5"
-                      : "text-foreground hover:bg-accent/40",
-                  )}
-                >
-                  <item.icon className="h-5 w-5 shrink-0" aria-hidden="true" />
-                  {/* v1.18.10 — show the FULL label, never an ellipsis
-                      that hides meaning. The W7 `truncate` clipped long words
-                      ("Benachrichtigungen" → "Benachrichtigun…"); the goal is a
-                      readable label, not a balanced tile. Shrink the type to
-                      `text-xs` so long single-word locales (de/es/fr/it) fit on
-                      one line where they can, and allow a 2-line `line-clamp-2`
-                      fallback (with `[overflow-wrap:anywhere]` so a long word
-                      breaks rather than overflowing) for the rare label that
-                      still cannot fit one line. `min-w-0` lets the flex child
-                      shrink below its content width. v1.22.1 — with the wider
-                      text area above, "Benachrichtigungen" wraps fully inside
-                      two lines down to a 320 px viewport. */}
-                  <span
-                    className="line-clamp-2 min-w-0 text-xs leading-tight font-medium [overflow-wrap:anywhere]"
-                    title={t(item.tKey)}
-                  >
-                    {t(item.tKey)}
-                  </span>
-                </Link>
-              );
-            })}
-          </div>
-        </SheetContent>
-      </Sheet>
+      <MoreSheet
+        open={moreOpen}
+        onOpenChange={setMoreOpen}
+        entries={moreHub}
+        isActive={isActiveLink}
+      />
     </>
+  );
+}
+
+/** The "More" sheet: the rest of the app, grouped. Its description is for
+ * screen readers only; the title says what the sheet is. */
+function MoreSheet({
+  open,
+  onOpenChange,
+  entries,
+  isActive,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  entries: ReadonlyArray<MobileMoreHubEntry>;
+  isActive: (href: string) => boolean;
+}) {
+  const { t } = useTranslations();
+  return (
+    <Sheet open={open} onOpenChange={onOpenChange}>
+      <SheetContent
+        side="bottom"
+        // The sheet auto-sizes to its content; padding-bottom respects
+        // the iOS safe area so the inner buttons stay reachable above
+        // the home-indicator on iPhone-X-class devices.
+        // `gap-0`: the grip sits flush above the header, and the grid
+        // takes the header's old 16 px gap as its own top padding.
+        className="shell-desktop:hidden mx-auto max-w-md gap-0 rounded-t-xl pb-[calc(var(--safe-area-bottom)+1rem)]"
+        data-testid="bottom-nav-more-sheet"
+      >
+        {/* `pb-0`: the groups' own 16 px top padding is the one space
+            between the title and the first group. */}
+        <SheetHeader className="pb-0">
+          <SheetTitle>{t("nav.moreSheetTitle")}</SheetTitle>
+          <SheetDescription className="sr-only">
+            {t("nav.moreSheetDescription")}
+          </SheetDescription>
+        </SheetHeader>
+        <MoreHubGroups
+          entries={entries}
+          isActive={isActive}
+          onNavigate={() => onOpenChange(false)}
+        />
+      </SheetContent>
+    </Sheet>
   );
 }

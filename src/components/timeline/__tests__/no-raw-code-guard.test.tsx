@@ -35,6 +35,7 @@ import {
 } from "@/lib/day/contract";
 import { I18nProvider } from "@/lib/i18n/context";
 import { MOOD_ENUM_VALUES } from "@/lib/mood/labels";
+import { MEAL_TYPES } from "@/lib/nutrition/meals/shared";
 import { INBOUND_DOCUMENT_KINDS } from "@/lib/validations/inbound-documents";
 
 import { SelectionBar } from "../selection-bar";
@@ -125,16 +126,36 @@ function everyKind(): TimelineResponse {
       label: "travel",
     }),
   ];
-  const visits: TimelineItem[] = ENCOUNTER_KINDS.map((kind, i) =>
+  const visits: TimelineItem[] = [
+    ...ENCOUNTER_KINDS.map((kind, i) =>
+      item({
+        id: `visit-${i}`,
+        kind: kind === "PROCEDURE" ? "procedure" : "visit",
+        start: day(),
+        // Every other visit has neither a reason nor a practitioner.
+        label: i % 2 === 0 ? "" : `Termin ${i}`,
+        sub: kind,
+      }),
+    ),
+    // A treatment series, planned and open-ended: "done/planned" and "done"
+    // are both counts and must read as words.
     item({
-      id: `visit-${i}`,
-      kind: kind === "PROCEDURE" ? "procedure" : "visit",
-      start: day(),
-      // Every other visit has neither a reason nor a practitioner.
-      label: i % 2 === 0 ? "" : `Termin ${i}`,
-      sub: kind,
+      id: "series-planned",
+      kind: "treatmentSeries",
+      start: "2026-09-03",
+      end: "2026-09-20",
+      label: "Physiotherapie",
+      sub: "3/6",
     }),
-  );
+    item({
+      id: "series-open",
+      kind: "treatmentSeries",
+      start: "2026-09-05",
+      open: true,
+      label: "",
+      sub: "4",
+    }),
+  ];
   const documents: TimelineItem[] = INBOUND_DOCUMENT_KINDS.map((kind, i) =>
     item({
       id: `doc-${i}`,
@@ -166,6 +187,18 @@ function everyKind(): TimelineResponse {
             start: "2026-09-03",
             end: "2026-09-12",
             label: "Erkältung",
+          }),
+        ],
+      },
+      {
+        key: "seizures",
+        items: [
+          item({
+            id: "seizure-day",
+            kind: "seizureDay",
+            start: day(),
+            label: "Abwesenheit",
+            sub: "2",
           }),
         ],
       },
@@ -253,6 +286,20 @@ function everyKind(): TimelineResponse {
             start: "2026-09-06",
             end: "2026-09-10",
             label: "cycle",
+          }),
+          item({
+            id: "pregnancy:2025-11-01",
+            kind: "pregnancy",
+            start: "2025-11-01",
+            end: "2026-08-01",
+            label: "pregnancy",
+          }),
+          item({
+            id: "postpartum:2026-08-01",
+            kind: "postpartum",
+            start: "2026-08-01",
+            end: "2026-08-28",
+            label: "postpartum",
           }),
         ],
       },
@@ -345,7 +392,7 @@ describe.each<Locale>(["de", "en"])("the timeline in %s", (locale) => {
         locale,
       ),
     );
-    expect(text).toContain(locale === "de" ? "5 Laborwerte" : "5 lab values");
+    expect(text).toContain(locale === "de" ? "5 Laborwerte" : "5 lab results");
     expect(text).toContain(
       locale === "de" ? "über dem Referenzbereich" : "above range",
     );
@@ -468,6 +515,8 @@ function everyEvent(): DayEvent[] {
     event("illnessResolved", "ir", "Erkältung", null),
     event("illnessDayLog", "idl", "Erkältung", "2"),
     event("symptom", "sy", "Kopfschmerz", "7"),
+    event("seizure", "sz-1", "Fokal", "CONFIRMED 1"),
+    event("seizure", "sz-2", "", "SUSPECTED 3"),
     event("allergyOnset", "ao-1", "Penicillin", "SEVERE"),
     event("allergyOnset", "ao-2", "Pollen", "MILD"),
     event("labResult", "lr", "Kreatinin", "1.1 mg/dL"),
@@ -496,6 +545,10 @@ function everyEvent(): DayEvent[] {
     ),
     ...LIFE_EVENT_CATEGORIES.map((category, i) =>
       event("lifeEvent", `le-${i}`, `Ereignis ${i}`, category),
+    ),
+    // An unnamed meal is worded by its type; a named one keeps its name.
+    ...MEAL_TYPES.map((type, i) =>
+      event("meal", `meal-${i}`, i % 2 ? "Haferbrei" : "", `${type} 520 -`),
     ),
   ];
   expect([...new Set(out.map((e) => e.kind))].sort()).toEqual(

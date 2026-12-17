@@ -9,7 +9,7 @@
 
 import { useRef, useState, type FormEvent } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Loader2, Save } from "lucide-react";
+import { Loader2 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { SettingsCardActions } from "@/components/settings/_card-actions";
@@ -19,6 +19,7 @@ import { NativeSelect } from "@/components/ui/native-select";
 import { PasswordInput } from "@/components/ui/password-input";
 import { apiPatch } from "@/lib/api/api-fetch";
 import { localizedApiError } from "@/lib/api/localized-error";
+import { CONFIRMS_INLINE } from "@/lib/api/mutation-feedback";
 import { useTranslations } from "@/lib/i18n/context";
 import { aiInputDependentKeys, invalidateKeys } from "@/lib/query-keys";
 
@@ -78,6 +79,8 @@ export function OpenAIProviderForm({
       : modelChoice.trim();
 
   const saveMutation = useMutation({
+    // Confirms in place: the saved line above the action row.
+    meta: CONFIRMS_INLINE,
     mutationFn: async () => {
       const body: Record<string, unknown> = {
         provider: uiToLegacyProviderEnum("openai"),
@@ -127,14 +130,18 @@ export function OpenAIProviderForm({
             </span>
           )}
         </Label>
-        <PasswordInput
-          id="ai-openai-key"
-          data-testid="ai-openai-api-key"
-          value={apiKey}
-          onChange={(e) => setApiKey(e.target.value)}
-          placeholder={t("settings.ai.openai.apiKeyPlaceholder")}
-          className="mt-1"
-        />
+        <div className="mt-1 flex items-center gap-2 [&>div]:min-w-0 [&>div]:flex-1">
+          <PasswordInput
+            id="ai-openai-key"
+            data-testid="ai-openai-api-key"
+            value={apiKey}
+            onChange={(e) => setApiKey(e.target.value)}
+            placeholder={t("settings.ai.openai.apiKeyPlaceholder")}
+          />
+          {userProvider?.hasOpenaiKey ? (
+            <RemoveSavedKeyButton field="openaiKey" />
+          ) : null}
+        </div>
       </div>
 
       <div>
@@ -196,9 +203,6 @@ export function OpenAIProviderForm({
               onChange={(e) => setBaseUrl(e.target.value)}
               placeholder={t("settings.ai.openai.baseUrlPlaceholder")}
             />
-            <p className="text-muted-foreground text-xs">
-              {t("settings.ai.openai.baseUrlHelp")}
-            </p>
           </div>
         )}
       </div>
@@ -210,21 +214,15 @@ export function OpenAIProviderForm({
       )}
 
       <SettingsCardActions>
-        {userProvider?.hasOpenaiKey && (
-          <RemoveSavedKeyButton field="openaiKey" />
-        )}
         <Button
           type="submit"
           size="sm"
-          className="min-h-11 sm:min-h-9"
           aria-busy={saveMutation.isPending || undefined}
           disabled={saveMutation.isPending}
         >
           {saveMutation.isPending ? (
             <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" />
-          ) : (
-            <Save className="h-4 w-4" />
-          )}
+          ) : null}
           {t("settings.ai.saveCta")}
         </Button>
       </SettingsCardActions>

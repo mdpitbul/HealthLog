@@ -49,12 +49,14 @@ import {
 import { annotate } from "@/lib/logging/context";
 import { auditLog } from "@/lib/auth/audit";
 import { prisma } from "@/lib/db";
+import { withUserRowLock } from "@/lib/user-row-lock";
 import { invalidateUserHealthScore } from "@/lib/cache/invalidate";
 import { checkRateLimit, rateLimitHeaders } from "@/lib/rate-limit";
 import {
   takeBaseToken,
-  guardedUserUpdate,
+  guardedUserDocumentUpdate,
   invalidBaseTokenError,
+  userDocumentToken,
 } from "@/lib/optimistic-lock";
 import { evaluateScoreBreadth } from "@/lib/analytics/score/breadth";
 import {
@@ -97,13 +99,16 @@ export const GET = apiHandler(async () => {
 
   const row = await prisma.user.findUnique({
     where: { id: user.id },
-    select: { healthScoreConfigJson: true, updatedAt: true },
+    select: { healthScoreConfigJson: true, healthScoreConfigRevisedAt: true },
   });
   const resolved = resolveHealthScoreConfig(row?.healthScoreConfigJson);
   // A person who never chose has nothing to guard a write against, so
   // they get no token — the first save is the unconditional write.
   if (row?.healthScoreConfigJson == null) return apiSuccess(resolved);
-  return apiSuccess({ ...resolved, updatedAt: row.updatedAt?.toISOString() });
+  return apiSuccess({
+    ...resolved,
+    updatedAt: userDocumentToken(row, "healthScoreConfig"),
+  });
 });
 
 export const PATCH = apiHandler(async (req: Request) => {
@@ -167,26 +172,32 @@ export const PATCH = apiHandler(async (req: Request) => {
   // be able to say which recipe produced it, and a comparison between
   // two windows has to be able to see that the recipe moved between
   // them. Read the previous version, increment, write.
-  const existing = await prisma.user.findUnique({
-    where: { id: user.id },
-    select: { healthScoreConfigJson: true },
-  });
-  const previous = resolveHealthScoreConfig(existing?.healthScoreConfigJson);
-  const config = healthScoreConfigFromSelection({
-    selection: parsed.data.pillars,
-    version: previous.version + 1,
-    changedAt: new Date(),
-  });
-
-  const guarded = await guardedUserUpdate({
-    userId: user.id,
-    base,
-    data: { healthScoreConfigJson: config },
-    conflict: {
-      action: "auth.me.health-score-config.conflict",
-      errorCode: "health_score_config_conflict",
-      message: "The score selection changed since it was loaded",
-    },
+  // Under the row lock, so two saves that overlap cannot both read version
+  // n and both write n + 1.
+  const { config, guarded } = await withUserRowLock(user.id, async (tx) => {
+    const existing = await tx.user.findUnique({
+      where: { id: user.id },
+      select: { healthScoreConfigJson: true },
+    });
+    const previous = resolveHealthScoreConfig(existing?.healthScoreConfigJson);
+    const config = healthScoreConfigFromSelection({
+      selection: parsed.data.pillars,
+      version: previous.version + 1,
+      changedAt: new Date(),
+    });
+    const guarded = await guardedUserDocumentUpdate({
+      userId: user.id,
+      document: "healthScoreConfig",
+      base,
+      data: { healthScoreConfigJson: config },
+      conflict: {
+        action: "auth.me.health-score-config.conflict",
+        errorCode: "health_score_config_conflict",
+        message: "The score selection changed since it was loaded",
+      },
+      client: tx,
+    });
+    return { config, guarded };
   });
   if ("conflict" in guarded) return guarded.conflict;
 

@@ -46,6 +46,7 @@ import { requireAuth, HttpError, apiHandler } from "../api-handler";
 import { prisma } from "@/lib/db";
 import { getSession } from "@/lib/auth/session";
 import { hashToken } from "@/lib/auth/hmac";
+import { resetTokenLastUsedThrottle } from "@/lib/auth/token-last-used";
 import { auditLog } from "@/lib/auth/audit";
 
 const FAKE_HASH = "deadbeefcafef00d";
@@ -65,10 +66,23 @@ function setBearerHeader(value: string | null): void {
   );
 }
 
+/** Arm the mocked token lookup with one token row, owned by FAKE_USER. */
+function armTokenRow(row: {
+  id: string;
+  userId: string;
+  permissions: string[];
+  revoked: boolean;
+  expiresAt: Date | null;
+}): void {
+  vi.mocked(prisma.apiToken.findUnique).mockResolvedValue(row as never);
+  vi.mocked(prisma.user.findUnique).mockResolvedValue(FAKE_USER as never);
+}
+
 beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(hashToken).mockReturnValue(FAKE_HASH);
   vi.mocked(prisma.apiToken.update).mockResolvedValue({} as never);
+  resetTokenLastUsedThrottle();
   vi.mocked(auditLog).mockResolvedValue(undefined as never);
 });
 
@@ -78,19 +92,18 @@ describe("requireAuth — Bearer token path", () => {
     setBearerHeader(`Bearer ${RAW_TOKEN}`);
 
     const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
-    vi.mocked(prisma.apiToken.findUnique).mockResolvedValue({
+    armTokenRow({
       id: "token-1",
       userId: "user-1",
       permissions: ["*"],
       revoked: false,
       expiresAt,
-    } as never);
-    vi.mocked(prisma.user.findUnique).mockResolvedValue(FAKE_USER as never);
+    });
 
     const ctx = await requireAuth();
 
     expect(hashToken).toHaveBeenCalledWith(RAW_TOKEN);
-    // V3 audit: pin the where-clause shape — a regression that switches
+    // audit: pin the where-clause shape — a regression that switches
     // back to raw-token comparison (where: { tokenHash: RAW_TOKEN }) would
     // be a CRITICAL leak of stored hashes. Tests must enforce the hash.
     expect(prisma.apiToken.findUnique).toHaveBeenCalledWith(
@@ -379,22 +392,49 @@ describe("requireAuth — MCP-audience tokens have no REST reach", () => {
 });
 
 describe("requireAuth — cookie path remains intact", () => {
-  it("returns the session payload without consulting the Bearer header", async () => {
+  it("returns the session payload when no Bearer header is present", async () => {
     const cookieSession = {
       session: { id: "sess-1", expiresAt: new Date(Date.now() + 3600_000) },
       user: { ...FAKE_USER, role: "USER" as const },
     };
     vi.mocked(getSession).mockResolvedValue(cookieSession as never);
-    // Even if a Bearer header is present, the cookie wins (existing behaviour).
-    setBearerHeader(`Bearer ${RAW_TOKEN}`);
+    setBearerHeader(null);
 
     const ctx = await requireAuth("medication:ingest");
 
     // The cookie path carries the session payload plus the derived transport.
-    expect(ctx).toEqual({ ...cookieSession, authMethod: "cookie" });
-    // Cookie short-circuits before any token logic runs.
+    expect(ctx).toEqual({
+      ...cookieSession,
+      authMethod: "cookie",
+      // The owner rule (#1615): on the caller's own record the actor is the
+      // caller and no grant is exercised.
+      actor: cookieSession.user,
+      grantId: null,
+    });
     expect(prisma.apiToken.findUnique).not.toHaveBeenCalled();
     expect(hashToken).not.toHaveBeenCalled();
     expect(auditLog).not.toHaveBeenCalled();
+  });
+
+  it("lets a Bearer header decide over a cookie session", async () => {
+    // The cookie path must not be consulted at all: the Bearer is the
+    // credential the caller chose.
+    vi.mocked(getSession).mockImplementation(async () => {
+      throw new Error("the cookie session was consulted beside a Bearer");
+    });
+    setBearerHeader(`Bearer ${RAW_TOKEN}`);
+    armTokenRow({
+      id: "token-1",
+      userId: "user-1",
+      permissions: ["*"],
+      revoked: false,
+      expiresAt: null,
+    });
+
+    const ctx = await requireAuth();
+
+    expect(ctx.authMethod).toBe("bearer");
+    expect(ctx.user.id).toBe("user-1");
+    expect(getSession).not.toHaveBeenCalled();
   });
 });

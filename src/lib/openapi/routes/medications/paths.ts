@@ -18,6 +18,8 @@ import {
   intakeAggregateQuerySchema,
   intakeStatusUpdateSchema,
   glp1PostBodySchema,
+  glp1DoseChangeDeleteQuerySchema,
+  glp1DoseChangePatchSchema,
   bulkDeleteIntakeEventsSchema,
   updateIntakeEventSchema,
   createMedicationCategoryLabelSchema,
@@ -46,6 +48,7 @@ import {
   listEnvelope,
 } from "../shared";
 import { isoDateTime } from "@/lib/validations/datetime";
+import { medicationBackfillRangeSchema } from "@/lib/validations/medication-backfill";
 
 // Zod 4's `.meta()` returns a NEW instance carrying the id rather than
 // annotating in place, so each annotated schema is bound to a const and the
@@ -87,6 +90,11 @@ import {
   medicationInventoryItemResource,
   medicationSupplySummaryResource,
   medicationIntakeEventResource,
+  recordedIntakeEventResource,
+  resolvedSlotsQuery,
+  resolvedSlotsResponse,
+  medicationBackfillPreviewResponse,
+  medicationBackfillResult,
   medicationCadenceResponse,
   medicationComplianceResponse,
   medicationComplianceSummaryEntry,
@@ -112,6 +120,7 @@ import {
   reminderPhaseConfig,
   medicationSideEffect,
 } from "./schemas";
+import { IMPORT_RATE_LIMIT_DOC } from "@/lib/import/import-rate-limit-policy";
 import { phaseConfigSchema } from "@/lib/validations/phase-config";
 import {
   createSideEffectSchema,
@@ -149,7 +158,9 @@ const bulkIntakeEntry = z
     medicationId: z.string().min(1),
     scheduledFor: isoDateTime()
       .optional()
-      .describe("ISO instant; defaults to `takenAt` then now() when omitted."),
+      .describe(
+        "ISO instant; defaults to `takenAt` then now() when omitted. On a take the same rule as `POST /api/medications/{id}/intake`: A take that names a real slot of the medication counts for it when the slot lies behind the take (however late) or the take sits inside the slot's window, from its early grace on (a 20:00 dose taken at 19:30 counts for 20:00). A slot further ahead does not bind: the take answers the slot its own time falls into, or none. For a dose that is not open yet, send `forceSlotInstant`.",
+      ),
     takenAt: isoDateTime()
       .optional()
       .describe("ISO instant of the take; omit + `skipped:false` = pending."),
@@ -214,17 +225,53 @@ const bulkIntakeEntryResult = z
   .object({
     index: z.number().int().nonnegative(),
     status: z
-      .enum(["inserted", "updated", "duplicate", "skipped"])
+      .enum(["inserted", "updated", "duplicate", "alreadyTaken", "skipped"])
       .describe(
-        "`inserted`/`updated`/`duplicate` — the row landed (advance the cursor). `skipped` — not stored; see `reason`.",
+        "`inserted`/`updated`/`duplicate` — the row landed (advance the cursor); `duplicate` is an idempotent replay of an entry already stored, nothing else. A dose the phone reported deleted through `DELETE /api/medications/intake/by-external-ids` is the other case: posted again, it is back in Apple Health and lands as a new dose (`inserted`). `alreadyTaken` — the slot already holds a take recorded by another writer or another key, and this entry was a take or a skip: nothing was written, no stock consumed or refunded; `intake` is the recorded row, `takenAt` and `takenVia` say when and how it was taken. Advance the cursor and warn before a second dose. `skipped` — not stored; see `reason`. Since v1.49.0 that includes the re-post of an Apple Health dose (`externalId`) the person deleted in HealthLog, `deleted_in_healthlog`: it stays deleted, nothing was written and no stock was taken.",
       ),
     reason: z
       .string()
       .optional()
       .describe(
-        "Why a `skipped` entry was not stored. Among others: `medication_not_found`, `unstable_external_id`, `force_slot_invalid`, `force_slot_occupied`, `injection_site_not_allowed`, and (v1.42.0) `intake_not_tracked` for an entry against a medication kept as a record only (`trackIntake: false`), the per-entry form of `medication.intake.notTracked`. A skip is final: resending the entry gives the same answer.",
+        "Why a `skipped` entry was not stored. Among others: `deleted_in_healthlog` (since v1.49.0) for the re-post of a dose the person deleted in HealthLog, `medication_not_found`, `unstable_external_id`, `force_slot_invalid`, `force_slot_occupied`, `injection_site_not_allowed`, and (v1.42.0) `intake_not_tracked` for an entry against a medication kept as a record only (`trackIntake: false`), the per-entry form of `medication.intake.notTracked`. A skip is final: resending the entry gives the same answer.",
       ),
     id: z.string().optional().describe("The landed row id (absent on skips)."),
+    syncVersion: z
+      .number()
+      .int()
+      .optional()
+      .describe(
+        "The landed row's version after the batch settled (absent on skips). Send it as `expectedSyncVersion` to undo the entry; a row changed since answers 409 `medications.intake.changedSinceSeen`. The `intake` row on `alreadyTaken` carries the same value.",
+      ),
+    intake: medicationIntakeEventResource
+      .optional()
+      .describe("On `alreadyTaken`: the recorded row the slot already holds."),
+    takenAt: isoDateTime()
+      .nullable()
+      .optional()
+      .describe(
+        "On `alreadyTaken`, and since v1.49.0 on a `force_slot_occupied` skip: when the take that holds the slot was recorded (null when a skip holds it).",
+      ),
+    takenVia: z
+      .enum([
+        "WEB",
+        "APP",
+        "INTEGRATION",
+        "TELEGRAM",
+        "APPLE_HEALTH",
+        "IMPORT",
+        "AUTO",
+      ])
+      .nullable()
+      .optional()
+      .describe(
+        "On `alreadyTaken`, and since v1.49.0 on a `force_slot_occupied` skip: where the slot's take came from (null for takes before migration 0515, and when a skip holds the slot).",
+      ),
+    slotInstant: isoDateTime()
+      .nullable()
+      .describe(
+        "Since v1.49.0, on every entry. The canonical slot the entry's row is on, as `POST /api/medications/{id}/intake` answers it: the slot a take or skip bound to (by its window, a named `scheduledFor` or a `forceSlotInstant` pin), and on `alreadyTaken` the slot of the recorded take. Null for a row on no slot (an ad-hoc take, an extra dose) and for an entry that stored nothing; a `force_slot_occupied` skip names the slot it was refused. An entry answered by a row it did not write (`duplicate`) reads the slot off that row. The device that sent the batch gets no silent `MEDICATION_INTAKE_SYNC` for it; this field is its answer.",
+      ),
   })
   .meta({ id: "BulkMedicationIntakeEntryResult" });
 
@@ -268,13 +315,21 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       tags: ["Medications"],
       summary: "Today's doses, or per-day compliance",
       description:
-        "Two reads behind one path, chosen by `scope`. `today` lists every dose slot for the current local day across all medications, ordered by slot. `compliance` returns per-day scheduled-versus-taken buckets over the trailing `days`. The `today` scope WRITES before it reads: it projects the pending intake rows for every active schedule whose window opens today and idempotently backfills the missing ones, because a daily schedule has no row to read until the reminder worker reaches the end of its dose window — so a plain read would return an empty morning. The `compliance` scope is cached per (record, days, timezone). Delegable at READ level over the `medications` section. Not module-gated. Cookie or Bearer auth.",
-      requestParams: { query: intakeAggregateQuerySchema },
+        "Two reads behind one path, chosen by `scope`. `today` lists every dose slot for the current local day across all medications, ordered by slot. `compliance` returns per-day scheduled-versus-taken buckets over the trailing `days`. The `today` scope WRITES before it reads: it projects the pending intake rows for every active schedule whose window opens today and idempotently backfills the missing ones, because a daily schedule has no row to read until the reminder worker reaches the end of its dose window — so a plain read would return an empty morning. The `compliance` scope is cached per (record, days, timezone). v1.49.0: the `today` scope answers with an `ETag`, a hash of the exact body, which changes on any change to the rows (an edit, a new row, a tombstoned row that leaves the list, a dose whose resolved state moved with the clock) and on nothing else; a request whose `If-None-Match` names it answers 304 with no body, so a client confirms its cached rows in one round trip. Delegable at READ level over the `medications` section. Not module-gated. Cookie or Bearer auth.",
+      requestParams: {
+        query: intakeAggregateQuerySchema,
+        header: z.object({
+          "if-none-match": z.string().optional().meta({
+            description:
+              "`scope=today` only: the `ETag` of the rows the client holds. A match answers 304.",
+          }),
+        }),
+      },
       responses: {
         ...recordRefusal(),
         "200": {
           description:
-            "`TodayIntakeEntry[]` for `scope=today`, `MedicationComplianceDayBucket[]` for `scope=compliance`. The array is the whole payload — there is no wrapper object inside `data`.",
+            "`TodayIntakeEntry[]` for `scope=today`, `MedicationComplianceDayBucket[]` for `scope=compliance`. The array is the whole payload — there is no wrapper object inside `data`. `scope=today` carries `ETag`, `HealthLog-As-Of` and `Cache-Control: private, no-cache`.",
           content: {
             "application/json": {
               schema: dataEnvelope(
@@ -284,6 +339,33 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
                 ]),
                 "MedicationIntakeAggregateEnvelope",
               ),
+            },
+          },
+          headers: {
+            ETag: {
+              description:
+                "`scope=today` only: the strong content tag of the body, for `If-None-Match`.",
+              schema: { type: "string" as const },
+            },
+            "HealthLog-As-Of": {
+              description:
+                "v1.49.0, `scope=today` only: the server instant the rows were read at (ISO 8601, UTC, milliseconds). Compare it with `asOf` of a `MEDICATION_INTAKE_RECORDED` push: a push newer than the list holds a change the list does not show yet. A header, not a body field, so it does not move the `ETag`.",
+              schema: { type: "string" as const, format: "date-time" },
+            },
+          },
+        },
+        "304": {
+          description:
+            "`scope=today` only: the rows are unchanged since the `If-None-Match` ETag. No body; the `ETag` is repeated, and `HealthLog-As-Of` names the instant they were confirmed current.",
+          headers: {
+            ETag: {
+              description: "The same tag as the request's `If-None-Match`.",
+              schema: { type: "string" as const },
+            },
+            "HealthLog-As-Of": {
+              description:
+                "The server instant the rows were read and found unchanged (ISO 8601, UTC, milliseconds).",
+              schema: { type: "string" as const, format: "date-time" },
             },
           },
         },
@@ -330,7 +412,7 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
         },
         "422": {
           description:
-            "Body validation failed (multi-issue envelope, breadcrumbed as `medications.intake.update.validation-failed`), or `meta.errorCode` = `medications.intake.injection_site.disallowed` when the site is outside the medication's effective allowed set, or `medications.intake.force_slot.invalid` when `forceSlotInstant` is not a real slot of the medication, or (v1.42.0) `medication.intake.notTracked` when the event is still open and its medication is kept as a record only (`trackIntake: false`): resolving or snoozing it would record a new dose that is counted nowhere. Correcting an event that is already taken or skipped stays open. The coded refusals carry no issue list — branch on the code.",
+            "Body validation failed (multi-issue envelope, breadcrumbed as `medications.intake.update.validation-failed`), or `meta.errorCode` = `medications.intake.injection_site.disallowed` when the site is outside the medication's effective allowed set, or `medications.intake.force_slot.invalid` when `forceSlotInstant` is not a real slot of the medication, or `medications.intake.force_slot.occupied` when a take would move onto a slot that already holds a take (nothing changes; the dose stays on its row), or (v1.42.0) `medication.intake.notTracked` when the event is still open and its medication is kept as a record only (`trackIntake: false`): resolving or snoozing it would record a new dose that is counted nowhere. Correcting an event that is already taken or skipped stays open. The coded refusals carry no issue list — branch on the code.",
           content: { "application/json": { schema: errorEnvelope } },
         },
         "401": stdResponses["401"],
@@ -370,7 +452,7 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       tags: ["Medications"],
       summary: "Record a titration step or a legacy stock correction",
       description:
-        "The body carries exactly one of `doseChange` or `inventory`; carrying both or neither is refused. `doseChange` writes a titration step with its note encrypted at rest and evicts the medication caches so the card's runway reflects the new daily-dose estimate. `inventory` is DEPRECATED: it appends to the legacy running-sum pen ledger, which reads back only while the medication has no per-container inventory items — new callers register containers through the inventory endpoints instead. Rate-limited 30/min keyed on the ACTOR, so a delegate burns their own allowance and cannot collect a fresh one by switching records. Audits both branches as `medication.glp1.update`. Delegable at MANAGE level over the `medications` section: a titration step is record data and the dose is what the server then acts on.",
+        "The body carries exactly one of `doseChange` or `inventory`; carrying both or neither is refused. `doseChange` writes a titration step with its note encrypted at rest and evicts the medication caches so the card's runway reflects the new daily-dose estimate. `inventory` is DEPRECATED: it appends to the legacy running-sum pen ledger, which reads back only while the medication has no per-container inventory items — new callers register containers through the inventory endpoints instead. Rate-limited 30/min keyed on the ACTOR, so a delegate burns their own allowance and cannot collect a fresh one by switching records. Audits both branches as `medication.glp1.update`. Delegable at MANAGE level over the `medications` section: a titration step is record data and the dose is what the server then acts on.\n\n**`doseChange.clientId` (v1.48.0).** Optional; unique per medication. A create whose `clientId` names a stored step returns that step with **200** and writes nothing, whatever else the body says, so a step two devices hold locally is uploaded once. The `Idempotency-Key` still covers a retry from one device; the client id covers the same step from several. Correct or remove a step at `/api/medications/{id}/glp1/dose-changes/{doseChangeId}`.",
       requestParams: { path: z.object({ id: z.string() }) },
       requestBody: {
         required: true,
@@ -379,6 +461,18 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       responses: {
         ...idempotentWrite(),
         ...recordRefusal(),
+        "200": {
+          description:
+            "A step with this `doseChange.clientId` was already stored for the medication; it is returned unchanged and nothing was written.",
+          content: {
+            "application/json": {
+              schema: dataEnvelope(
+                z.object({ doseChange: glp1DoseChange }),
+                "Glp1DoseChangeStoredEnvelope",
+              ),
+            },
+          },
+        },
         "201": {
           description:
             "Created. The body carries `doseChange` OR `inventory` — whichever branch the request took — and never both.",
@@ -396,6 +490,11 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
         },
         "404": {
           description: "Medication not found (or owned by another account).",
+          content: { "application/json": { schema: errorEnvelope } },
+        },
+        "410": {
+          description:
+            "`glp1.doseChange.deleted`: the dose step under this `clientId` was removed, so the upload is refused and nothing is written. A client drops its pending copy of the step.",
           content: { "application/json": { schema: errorEnvelope } },
         },
         ...stdResponses,
@@ -660,6 +759,105 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       },
     },
   },
+  "/api/medications/{id}/glp1/dose-changes": {
+    delete: {
+      tags: ["Medications"],
+      summary: "Remove one GLP-1 titration step by its client id",
+      description:
+        "For a step a device removed before its upload answered: the device knows the `clientId` but not the server id, and not whether the step reached the server. Idempotent: removes the step under this `clientId` when one exists, and spends the client id either way, so a create under it that arrives later answers 410 `glp1.doseChange.deleted` and writes nothing. Answers 204 whether or not a step was found. A create that was already past its own check when this delete ran can still land; a client that sees that create answer 200 or 201 sends this delete once more. Audits `medication.glp1.doseChange.delete` when a step was removed. Rate-limited 30/min keyed on the ACTOR, shared with the step's other writes. Delegable at MANAGE level over the `medications` section. Cookie or Bearer auth.",
+      requestParams: {
+        path: z.object({ id: z.string() }),
+        query: glp1DoseChangeDeleteQuerySchema,
+      },
+      responses: {
+        ...recordRefusal(),
+        "204": {
+          description:
+            "The client id is spent, and the step under it, if there was one, is removed. No body.",
+        },
+        "404": {
+          description: "No such medication for this record.",
+          content: { "application/json": { schema: errorEnvelope } },
+        },
+        ...stdResponses,
+        "422": {
+          description: "`clientId` is missing or malformed.",
+          content: { "application/json": { schema: errorEnvelope } },
+        },
+      },
+    },
+  },
+  "/api/medications/{id}/glp1/dose-changes/{doseChangeId}": {
+    patch: {
+      tags: ["Medications"],
+      summary: "Correct one GLP-1 titration step",
+      description:
+        "Changes the named fields of one titration step and keeps the rest; `note: null` clears the note, and a new note is encrypted at rest. The client id cannot be changed. Evicts the medication caches, so the runway, the Coach snapshot, the timeline and the doctor report read the corrected step. Rate-limited 30/min keyed on the ACTOR. Audited as `medication.glp1.update` with the changed fields and their previous dose, unit and date (the note is named, not copied). Delegable at MANAGE level over the `medications` section, like the create. Body capped at 16 KiB. Cookie or Bearer auth.",
+      requestParams: {
+        path: z.object({ id: z.string(), doseChangeId: z.string() }),
+      },
+      requestBody: {
+        required: true,
+        content: {
+          "application/json": { schema: glp1DoseChangePatchSchema },
+        },
+      },
+      responses: {
+        ...recordRefusal(),
+        "200": {
+          description: "The corrected step.",
+          content: {
+            "application/json": {
+              schema: dataEnvelope(
+                z.object({ doseChange: glp1DoseChange }),
+                "Glp1DoseChangePatchEnvelope",
+              ),
+            },
+          },
+        },
+        "404": {
+          description:
+            "No such step for this medication and this record. An unknown id, another medication's step and another record's step are indistinguishable.",
+          content: { "application/json": { schema: errorEnvelope } },
+        },
+        ...stdResponses,
+        "422": {
+          description:
+            "Validation failed: an empty body, a field out of range, or a field that is not part of the correction (the client id among them). The envelope carries every offending issue.",
+          content: { "application/json": { schema: errorEnvelope } },
+        },
+      },
+    },
+    delete: {
+      tags: ["Medications"],
+      summary: "Remove one GLP-1 titration step",
+      description:
+        "A HARD delete: the step is removed. Its client id is spent with it, so a later create under the same `clientId` answers 410 `glp1.doseChange.deleted` instead of bringing the step back. A step known only by its client id is removed at `DELETE /api/medications/{id}/glp1/dose-changes?clientId=`. The audit row (`medication.glp1.doseChange.delete`) carries the step's dose, unit, date and client id, so the removal is reconstructable from the trail. Rate-limited 30/min keyed on the ACTOR. Delegable at MANAGE level over the `medications` section. Cookie or Bearer auth.",
+      requestParams: {
+        path: z.object({ id: z.string(), doseChangeId: z.string() }),
+      },
+      responses: {
+        ...recordRefusal(),
+        "200": {
+          description: "The step was removed.",
+          content: {
+            "application/json": {
+              schema: dataEnvelope(
+                z.object({ id: z.string(), deleted: z.literal(true) }),
+                "DeleteGlp1DoseChangeEnvelope",
+              ),
+            },
+          },
+        },
+        "404": {
+          description:
+            "No such step for this medication and this record. An unknown id, another medication's step and another record's step are indistinguishable.",
+          content: { "application/json": { schema: errorEnvelope } },
+        },
+        ...stdResponses,
+      },
+    },
+  },
   "/api/medications/{id}/side-effects/{logId}": {
     delete: {
       tags: ["Medications"],
@@ -696,7 +894,7 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       tags: ["Medications"],
       summary: "Correct one dose",
       description:
-        "Edits a single intake event. Whenever `takenAt` or `skipped` changes, slot attribution is re-run and `scheduledFor` snaps to the matched window — or to the take's own time when it falls in none. `forceSlotInstant` overrides that with a named real slot of this medication; an explicit `null` UNPINS and re-attributes by band, resetting the binding provenance to automatic. A correction that lands on a DIFFERENT slot is not an in-place edit: the original row is tombstoned and the dose is re-created on the corrected slot, so the row id in the response can differ from the `eventId` in the path, and the tombstone rides the sync feed. A `takenAt` before the medication's start date is refused. Tombstoned events 404 rather than resurrect. Delegable at MANAGE level over the `medications` section. Body capped at 64 KiB. Cookie or Bearer auth.",
+        "Edits a single intake event. Whenever `takenAt` or `skipped` changes, slot attribution is re-run and `scheduledFor` snaps to the matched window — or to the take's own time when it falls in none. `forceSlotInstant` overrides that with a named real slot of this medication; an explicit `null` UNPINS and re-attributes by band, resetting the binding provenance to automatic. A correction that lands on a DIFFERENT slot is not an in-place edit: the original row is tombstoned and the dose is re-created on the corrected slot, so the row id in the response can differ from the `eventId` in the path, and the tombstone rides the sync feed. A `takenAt` before the medication's start date is refused. Since v1.48.0 `injectionSite` sets or clears the dose's site (a site the medication does not allow, or a site on a dose that is not taken, is refused with 422 `medications.intake.injection_site.disallowed`). Tombstoned events 404 rather than resurrect. Delegable at MANAGE level over the `medications` section. Body capped at 64 KiB. Cookie or Bearer auth.",
       requestParams: {
         path: z.object({ id: z.string(), eventId: z.string() }),
       },
@@ -725,7 +923,7 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
         },
         "422": {
           description:
-            "Body validation failed (multi-issue), or one of three coded refusals: `medications.intake.taken_at.before_start` when the edited take predates the medication's start day in the record's timezone, `medications.intake.force_slot.invalid` when the pinned instant is not a real slot, and `medications.intake.force_slot.occupied` when it is a real slot that another live dose already holds.",
+            "Body validation failed (multi-issue), or one of three coded refusals: `medications.intake.taken_at.before_start` when the edited take predates the medication's start day in the record's timezone, `medications.intake.force_slot.invalid` when the pinned instant is not a real slot, and `medications.intake.force_slot.occupied` when it is a real slot that another live dose already holds (since v1.49.0 with `meta.slotInstant`, `meta.takenAt` and `meta.takenVia` of the dose that holds it), or when the corrected dose would move onto a slot that already holds a take (nothing changes; the dose stays where it was).",
           content: { "application/json": { schema: errorEnvelope } },
         },
         "401": stdResponses["401"],
@@ -736,12 +934,34 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       tags: ["Medications"],
       summary: "Undo one dose",
       description:
-        "A SOFT delete: the row stays, `deletedAt` is stamped and the sync counter bumps, so a client that was offline when it happened receives a tombstone keyed on the server id rather than silently keeping the dose forever. Every today, compliance and list read filters tombstones out, so it is invisible from here on. The inventory stamp is REFUNDED — undoing a dose puts the units back in the container — and the day's compliance rollup is recomputed, dropping the row entirely when the day now holds nothing. Undoing the single live dose of a one-shot medication reactivates that medication so the lists and the worker pick it back up. Re-deleting is harmless. Delegable at MANAGE level over the `medications` section. Cookie or Bearer auth.",
+        "Undo is serialised with every take of the slot and re-reads the row under the slot lock. Send `expectedSyncVersion` (and, for a take recorded with a key, `expectedIdempotencyKey`) so an undo never removes a dose another writer recorded. A SOFT delete: the row stays, `deletedAt` is stamped and the sync counter bumps, so a client that was offline when it happened receives a tombstone keyed on the server id rather than silently keeping the dose forever. Every today, compliance and list read filters tombstones out, so it is invisible from here on. The inventory stamp is REFUNDED — undoing a dose puts the units back in the container — and the day's compliance rollup is recomputed, dropping the row entirely when the day now holds nothing. Undoing the single live dose of a one-shot medication reactivates that medication so the lists and the worker pick it back up. Re-deleting is harmless. Delegable at MANAGE level over the `medications` section. Cookie or Bearer auth.",
       requestParams: {
         path: z.object({ id: z.string(), eventId: z.string() }),
+        query: z.object({
+          expectedSyncVersion: z
+            .string()
+            .regex(/^\d{1,9}$/)
+            .optional()
+            .describe(
+              "The row's `syncVersion` as this client last saw it (the take's response carries it). When the row has changed since, the undo is refused with 409 and nothing is deleted. Sent but not a whole number from 0 (e.g. `-1`, `1.5`, empty): 422 `medications.intake.invalidPrecondition`, nothing deleted.",
+            ),
+          expectedIdempotencyKey: z
+            .string()
+            .min(1)
+            .max(128)
+            .optional()
+            .describe(
+              "The idempotency key of the take this client recorded. When the row carries another key it holds someone else's take (a take that answered `alreadyTaken` keeps the first writer's key), so the undo is refused with 409. Sent but empty or over 128 characters: 422 `medications.intake.invalidPrecondition`, nothing deleted.",
+            ),
+        }),
       },
       responses: {
         ...recordRefusal(),
+        "409": {
+          description:
+            "`medications.intake.changedSinceSeen`: the row changed since the client read it, or holds another writer's take. Nothing was deleted; re-read the slot.",
+          content: { "application/json": { schema: errorEnvelope } },
+        },
         "200": {
           description: "The dose was tombstoned and its inventory refunded.",
           content: {
@@ -759,6 +979,11 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
           content: { "application/json": { schema: errorEnvelope } },
         },
         ...stdResponses,
+        "422": {
+          description:
+            "`medications.intake.invalidPrecondition`: `expectedSyncVersion` or `expectedIdempotencyKey` was sent but is not readable. Nothing was deleted; an absent precondition is allowed, a broken one never skips the check.",
+          content: { "application/json": { schema: errorEnvelope } },
+        },
       },
     },
   },
@@ -1114,7 +1339,7 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       tags: ["Medications"],
       summary: "Read a medication's courses",
       description:
-        "v1.40 (#1024) — the same resolved course fields the list and detail reads carry. Owner-only.",
+        "v1.40 (#1024) — the same resolved course fields the list and detail reads carry. Readable by the record's owner and by any delegate whose grant opens its medications.",
       requestParams: { path: z.object({ id: z.string() }) },
       responses: {
         "200": {
@@ -1137,6 +1362,7 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
           description: "Medication not found (or another user's).",
           content: { "application/json": { schema: errorEnvelope } },
         },
+        ...recordRefusal(),
         ...stdResponses,
       },
     },
@@ -1145,7 +1371,7 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       tags: ["Medications"],
       summary: "Start a course",
       description:
-        "v1.40 (#1024) — adds a course and, in the same transaction, rewrites the medication's `startsOn`/`endsOn` to the latest course, so reminders and `intakeActionable` follow with no further write. Refusals: 422 `medications.course.overlap`, `medications.course.currentOpen`, `medications.course.oneShot`, `medications.course.invalidRange`, `medications.course.invalid` (body). Owner-only.",
+        "v1.40 (#1024) — adds a course and, in the same transaction, rewrites the medication's `startsOn`/`endsOn` to the latest course, so reminders and `intakeActionable` follow with no further write. Refusals: 422 `medications.course.overlap`, `medications.course.currentOpen`, `medications.course.oneShot`, `medications.course.invalidRange`, `medications.course.invalid` (body). The record's owner, or the guardian of a managed profile (#1408); an adult's delegate is refused with 403 at every level.",
       requestParams: { path: z.object({ id: z.string() }) },
       requestBody: {
         required: true,
@@ -1174,6 +1400,7 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
           description: "Medication not found (or another user's).",
           content: { "application/json": { schema: errorEnvelope } },
         },
+        ...recordRefusal(),
         ...stdResponses,
       },
     },
@@ -1223,7 +1450,7 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       tags: ["Medications"],
       summary: "Edit a course",
       description:
-        "v1.40 (#1024) — field by field; the medication's window is re-projected in the same transaction. Same refusals as the create. Owner-only.",
+        "v1.40 (#1024) — field by field; the medication's window is re-projected in the same transaction. Same refusals and the same callers as the create.",
       requestParams: {
         path: z.object({ id: z.string(), courseId: z.string() }),
       },
@@ -1254,6 +1481,7 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
             "Course not found (`medications.course.notFound`), or another user's.",
           content: { "application/json": { schema: errorEnvelope } },
         },
+        ...recordRefusal(),
         ...stdResponses,
       },
     },
@@ -1261,7 +1489,7 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       tags: ["Medications"],
       summary: "Delete a course",
       description:
-        "v1.40 (#1024) — deletes the course and re-projects the medication's window. Deleting the only course makes the medication continuous again (both window columns cleared). Intakes are not touched. Owner-only.",
+        "v1.40 (#1024) — deletes the course and re-projects the medication's window. Deleting the only course makes the medication continuous again (both window columns cleared). Intakes are not touched. Same callers as the create.",
       requestParams: {
         path: z.object({ id: z.string(), courseId: z.string() }),
       },
@@ -1282,6 +1510,7 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
             "Course not found (`medications.course.notFound`), or another user's.",
           content: { "application/json": { schema: errorEnvelope } },
         },
+        ...recordRefusal(),
         ...stdResponses,
       },
     },
@@ -1427,7 +1656,7 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       tags: ["Medications"],
       summary: "Delete a medication",
       description:
-        "Cascades to the medication's schedules, intake events, dose changes, inventory rows, and side-effect logs. Revokes every API token scoped to `medication:<id>:ingest`. Audits as `medication.delete`.",
+        "Cascades to the medication's schedules, intake events, dose changes, inventory rows, and side-effect logs. Revokes every API token scoped to `medication:<id>:ingest`. Audits as `medication.delete`. The owner, or the guardian of a managed profile acting inside it; an adult's delegate is refused at every level.",
       requestParams: {
         path: z.object({ id: z.string() }),
       },
@@ -1457,7 +1686,7 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       tags: ["Medications"],
       summary: "Log an intake event for a medication",
       description:
-        "Records a taken or skipped dose. Idempotent via the `Idempotency-Key` header AND the optional `idempotencyKey` body field (the route walks both paths); a re-post inside the 60 s server-side dedup window returns the original event. Non-skipped intakes auto-decrement pen inventory (best-effort), refresh the per-day compliance rollup, and — for `oneShot:true` medications — flip `active` to false.",
+        "Records a taken or skipped dose. Idempotent via the `Idempotency-Key` header AND the optional `idempotencyKey` body field (the route walks both paths). Without a key, a dose no slot answers that repeats a recorded one within a minute (a take of the same kind with its `takenAt` within 60 s, a skip anchored within 60 s) is answered with that row; the check reads what rows record, so a pending slot, a deleted row or a take at another time never counts. Non-skipped intakes auto-decrement pen inventory (best-effort), refresh the per-day compliance rollup, and — for `oneShot:true` medications — flip `active` to false.",
       requestParams: {
         path: z.object({ id: z.string() }),
       },
@@ -1469,11 +1698,12 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
         ...idempotentWrite(),
         ...recordRefusal(),
         "201": {
-          description: "Intake event created.",
+          description:
+            "Intake event created. A dose no slot answers is stored on its own instant (`scheduledFor = takenAt`); when another live row of the medication holds that exact instant (an extra dose logged on the minute of a slot), it is stored on the next free millisecond, both fields moved together.",
           content: {
             "application/json": {
               schema: dataEnvelope(
-                medicationIntakeEventResource,
+                recordedIntakeEventResource,
                 "CreateMedicationIntakeResponse",
               ),
             },
@@ -1481,11 +1711,11 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
         },
         "200": {
           description:
-            "Idempotent replay — the original event is returned without creating a new row.",
+            "Idempotent replay — the original event is returned without creating a new row (a key replay with `alreadyTaken: false`, a keyless skip within a minute of a recorded skip the same way). A keyless take that no slot answers, within a minute of a recorded take of the same kind on its own instant (an extra dose of an extra dose, a plain take of a plain take), is a double tap: that row with `alreadyTaken: true`, nothing written. Also a repeat: a take that names no slot, for a slot already holding a take recorded within two hours, returns that row with `alreadyTaken: true` and writes nothing (one further away is a dose of its own and answers the nearest open slot, 201). A take or a skip that names a slot already holding a take answers the same way: the first take is never overwritten from here, and a deliberate change of a recorded take goes through the row (`POST /api/medications/intake`, `PUT /api/medications/{id}/intake/{eventId}`).",
           content: {
             "application/json": {
               schema: dataEnvelope(
-                medicationIntakeEventResource,
+                recordedIntakeEventResource,
                 "ReplayMedicationIntakeResponse",
               ),
             },
@@ -1499,7 +1729,7 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
         ...recordWriteRateLimitResponse,
         "422": {
           description:
-            "Body validation failed (multi-issue envelope), or `meta.errorCode` names the refusal: `medications.intake.injection_site.disallowed`, `medications.intake.force_slot.invalid`, or (v1.42.0) `medication.intake.notTracked` when the medication is kept as a record only (`trackIntake: false`). Its stored history stays; a new dose is refused rather than stored and counted nowhere. The check runs after ownership, so a foreign medication is still a 404.",
+            "Body validation failed (multi-issue envelope), or `meta.errorCode` names the refusal: `medications.intake.injection_site.disallowed`, `medications.intake.force_slot.invalid`, `medications.intake.force_slot.occupied` (the pinned slot already holds a recorded take or skip; since v1.49.0 `meta.slotInstant`, `meta.takenAt` and `meta.takenVia` name the slot and the take that holds it, both null when a skip holds it, the way an `alreadyTaken` answer does), or (v1.42.0) `medication.intake.notTracked` when the medication is kept as a record only (`trackIntake: false`). Its stored history stays; a new dose is refused rather than stored and counted nowhere. The check runs after ownership, so a foreign medication is still a 404.",
           content: { "application/json": { schema: errorEnvelope } },
         },
       },
@@ -1839,6 +2069,7 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
           description: "Medication not found (or owned by another user).",
           content: { "application/json": { schema: errorEnvelope } },
         },
+        ...recordRefusal(),
         ...stdResponses,
       },
     },
@@ -1868,6 +2099,7 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
           description: "Medication not found (or owned by another user).",
           content: { "application/json": { schema: errorEnvelope } },
         },
+        ...recordRefusal(),
         ...stdResponses,
       },
     },
@@ -1877,7 +2109,7 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       tags: ["Medications"],
       summary: "Set or clear the efficacy-target override",
       description:
-        "Persists the user's explicit efficacy target for a medication (the only thing the view stores; everything else is derived each read). Pin exactly one of `measurementType` / `biomarkerId`, or pass `clear:true` to revert to the derived target.",
+        "Persists the user's explicit efficacy target for a medication (the only thing the view stores; everything else is derived each read). Pin exactly one of `measurementType` / `biomarkerId`, or pass `clear:true` to revert to the derived target. The record's owner, or the guardian of a managed profile (#1408); an adult's delegate is refused with 403 at every level.",
       requestParams: {
         path: z.object({ id: z.string() }),
       },
@@ -1906,6 +2138,7 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
           description: "Medication or biomarker not found.",
           content: { "application/json": { schema: errorEnvelope } },
         },
+        ...recordRefusal(),
         ...stdResponses,
       },
     },
@@ -1915,7 +2148,7 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       tags: ["Medications"],
       summary: "Per-slot dose-history ledger (Verlauf tab)",
       description:
-        "Returns the full per-slot ledger for the medication over [from, to]: every expected slot with a status (taken on-time / taken late / skipped / missed / upcoming) plus every off-schedule intake tagged ad-hoc. Built from the SAME band minter + `reconstructDoseHistory` the compliance % consumes, so the history view and the rate can never disagree. v1.32.8 (iOS #64) surfaces `intake.source` so a client can label how each dose was recorded. Ownership-scoped; rate-limited 60/min/user; reads only non-deleted rows. Auth via cookie or Bearer.",
+        "Returns the full per-slot ledger for the medication over [from, to]: every expected slot with a status (taken on-time / taken late / skipped / missed / upcoming) plus every off-schedule intake tagged ad-hoc. Built from the SAME band minter + `reconstructDoseHistory` the compliance % consumes, so the history view and the rate can never disagree. v1.32.8 (iOS #64) surfaces `intake.source` so a client can label how each dose was recorded. Ownership-scoped to the record the request resolves (a delegate whose grant opens the medications reads the owner's ledger); rate-limited 60/min per caller; reads only non-deleted rows. Auth via cookie or Bearer.",
       requestParams: {
         path: z.object({ id: z.string() }),
         query: doseHistoryQuery,
@@ -1936,7 +2169,112 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
           description: "Medication not found (or owned by another user).",
           content: { "application/json": { schema: errorEnvelope } },
         },
+        ...recordRefusal(),
         ...stdResponses,
+      },
+    },
+  },
+  "/api/medications/resolved-slots": {
+    get: {
+      tags: ["Medications"],
+      summary: "Resolved slots of every medication over a window",
+      description:
+        "Since v1.49.0. Every scheduled dose of the record's medications that can be due (active, not as-needed, intake tracked) with its slot time in [from, to], each with its resolved state. One request for what a client otherwise reads per medication from `GET /api/medications/{id}/dose-history`: the slots and states come from the same dose ledger and resolver as the dose history, the today list and the medication card, over the same window, so they never disagree. The statement count does not grow with the number of medications. The window is at most 14 days; without `from` and `to` it runs from two days back to eight days ahead. Auth, scope and rate limit as `dose-history`: a read of the `medications` section of the record the request resolves (cookie, or a Bearer token that reads medications), 60 requests a minute per caller, no server cache.",
+      requestParams: { query: resolvedSlotsQuery },
+      responses: {
+        "200": {
+          description: "Resolved slots per medication.",
+          content: {
+            "application/json": {
+              schema: dataEnvelope(
+                resolvedSlotsResponse,
+                "GetResolvedMedicationSlotsResponse",
+              ),
+            },
+          },
+        },
+        ...recordRefusal(),
+        ...stdResponses,
+        "422": {
+          description:
+            "Query validation failed: an instant that is not ISO 8601, `to` before `from`, or a window over 14 days.",
+          content: { "application/json": { schema: errorEnvelope } },
+        },
+      },
+    },
+  },
+  "/api/medications/{id}/intake/backfill": {
+    get: {
+      tags: ["Medications"],
+      summary: "Preview the open doses of a range of days",
+      description:
+        "Since v1.50.0. The scheduled doses of the medication in the local days `from` to `to` (inclusive, in the record owner's zone) that are neither taken nor skipped and whose time has come, and the stock recording them would use. The server resolves the doses from the dose ledger the history and the compliance rate read; a client names days, never doses. The range ends by today and spans at most 90 days. The owner, or the guardian of a managed profile (an adult's delegate is refused), 30 requests a minute per caller.",
+      requestParams: {
+        path: z.object({ id: z.string() }),
+        query: medicationBackfillRangeSchema,
+      },
+      responses: {
+        "200": {
+          description: "The open doses of the range.",
+          content: {
+            "application/json": {
+              schema: dataEnvelope(
+                medicationBackfillPreviewResponse,
+                "GetMedicationBackfillPreviewResponse",
+              ),
+            },
+          },
+        },
+        "404": {
+          description: "Medication not found (or owned by another user).",
+          content: { "application/json": { schema: errorEnvelope } },
+        },
+        ...stdResponses,
+        "422": {
+          description:
+            "A day that is not `YYYY-MM-DD`, `to` before `from` (`backfill.range.order`), a range ending after today (`backfill.range.future`) or longer than 90 days (`backfill.range.too_long`), or a medication whose intake is not tracked.",
+          content: { "application/json": { schema: errorEnvelope } },
+        },
+      },
+    },
+    post: {
+      parameters: [idempotencyKeyParameter],
+      tags: ["Medications"],
+      summary: "Log the open doses of a range of days as taken",
+      description:
+        "Since v1.50.0. Records every dose the preview of the same range lists as taken at its scheduled time, through the same slot write as a single take: stock is used once per dose, and a dose already taken or skipped is not touched, so a repeated request records nothing twice. Past doses send no reminder and no per-dose confirmation push; the other devices get one silent intake sync. One audit row per request (`medication.intake.backfill`). Idempotent via the `Idempotency-Key` header as well.",
+      requestParams: {
+        path: z.object({ id: z.string() }),
+      },
+      requestBody: {
+        required: true,
+        content: {
+          "application/json": { schema: medicationBackfillRangeSchema },
+        },
+      },
+      responses: {
+        ...idempotentWrite(),
+        "200": {
+          description: "What the request recorded.",
+          content: {
+            "application/json": {
+              schema: dataEnvelope(
+                medicationBackfillResult,
+                "PostMedicationBackfillResponse",
+              ),
+            },
+          },
+        },
+        "404": {
+          description: "Medication not found (or owned by another user).",
+          content: { "application/json": { schema: errorEnvelope } },
+        },
+        ...stdResponses,
+        "422": {
+          description:
+            "Body validation failed, or the range is refused as in the preview.",
+          content: { "application/json": { schema: errorEnvelope } },
+        },
       },
     },
   },
@@ -2085,7 +2423,9 @@ export const medicationPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       tags: ["Medications"],
       summary: "Import a dose history exported from another medication tracker",
       description:
-        "Reads a ten-column CSV export covering a whole regimen (multiple medications in one file), matching each row against the caller's existing medications by name — a medication is NEVER created from an import file. `text/csv` carries the actual dose history (`Date`/`Scheduled Date` in separate columns, mapped onto `takenAt`/`scheduledFor`). `application/json` is accepted at the content-type check but the documented JSON export shape always refuses at 422 (`json_carries_no_intake_time`): it has no field for when a dose was actually taken, and inferring one from the scheduled time would manufacture an on-time history the file never claimed. Body capped at 16 MB and 30 000 importable rows. `?dryRun=1` parses, matches, and returns the file verdict WITHOUT writing. A real submission queues the write onto the same background job the per-medication import uses (chunked, heartbeated, resumable) and returns 202 with a `statusUrl` to poll. Shares the 5/hour `import:` rate bucket with every other bulk import surface. Auth via cookie or Bearer.",
+        "Reads a ten-column CSV export covering a whole regimen (multiple medications in one file), matching each row against the caller's existing medications by name — a medication is NEVER created from an import file. `text/csv` carries the actual dose history (`Date`/`Scheduled Date` in separate columns, mapped onto `takenAt`/`scheduledFor`). `application/json` is accepted at the content-type check but the documented JSON export shape always refuses at 422 (`json_carries_no_intake_time`): it has no field for when a dose was actually taken, and inferring one from the scheduled time would manufacture an on-time history the file never claimed. Body capped at 16 MB and 30 000 importable rows. `?dryRun=1` parses, matches, and returns the file verdict WITHOUT writing. A real submission queues the write onto the same background job the per-medication import uses (chunked, heartbeated, resumable) and returns 202 with a `statusUrl` to poll. Shares the `import:` rate bucket with every other bulk import surface, " +
+        IMPORT_RATE_LIMIT_DOC +
+        ". Auth via cookie or Bearer.",
       parameters: [
         {
           name: "dryRun",

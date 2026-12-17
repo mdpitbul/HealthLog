@@ -32,7 +32,7 @@ import { recommendationFeedbackRequestSchema } from "@/lib/validations/recommend
 async function handlePost(request: NextRequest) {
   const { user } = await requireAuth();
 
-  // v1.4.16 (code-review H5 / security M1) — bound
+  // v1.4.16 (code-review / security M1) — bound
   // the per-user write rate. Without this, a single client can
   // distort the daily aggregator's bucket slice by varying
   // recommendationId/text per request (the unique index only catches
@@ -99,7 +99,6 @@ async function handlePost(request: NextRequest) {
       action: { name: "insights.recommendation.feedback" },
       meta: {
         outcome: "created",
-        severity: body.recommendationSeverity,
         helpful: body.helpful,
         providerType: attribution.providerType,
       },

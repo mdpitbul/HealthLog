@@ -82,6 +82,8 @@ import {
   surfaceModulesOfKind,
   type SurfaceKind,
 } from "@/lib/modules/surface";
+import { STALL_SOURCES } from "@/lib/sync-stall/quiet";
+import { PERSON_TASK_IDS } from "@/lib/setup/types";
 
 const SRC = join(process.cwd(), "src");
 
@@ -180,6 +182,20 @@ describe("every surface id names a surface that exists", () => {
   it("timeline-lane: a lane the timeline renders", () => {
     const keys = new Set<string>(TIMELINE_LANE_KEYS);
     for (const id of localIds("timeline-lane")) {
+      expect(keys.has(id), id).toBe(true);
+    }
+  });
+
+  it("stall-source: a source the SYNC_STALLED rule watches", () => {
+    const keys = new Set<string>(STALL_SOURCES);
+    for (const id of localIds("stall-source")) {
+      expect(keys.has(id), id).toBe(true);
+    }
+  });
+
+  it("setup-task: a row of the person's setup card", () => {
+    const keys = new Set<string>(PERSON_TASK_IDS);
+    for (const id of localIds("setup-task")) {
       expect(keys.has(id), id).toBe(true);
     }
   });
@@ -314,7 +330,6 @@ describe("every surface that shows a module's data is owned by it", () => {
     ["overview:breathing", "sleep"],
     ["overview:labs-changes", "labs"],
     ["overview:cycle-summary", "cycle"],
-    ["overview:cycle-ring", "cycle"],
     ["capture:mood", "mood"],
     ["capture:medication", "medications"],
     ["capture:workout", "workouts"],

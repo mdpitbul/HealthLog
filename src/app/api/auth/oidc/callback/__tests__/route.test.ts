@@ -1,5 +1,26 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { NextRequest } from "next/server";
+
+// The browser proved the setup token unless a case says otherwise; the
+// first-account rule itself is pinned in the register route's tests.
+const setupProof = vi.hoisted(() => ({ proven: true }));
+vi.mock("@/lib/auth/setup-token", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/auth/setup-token")>()),
+  isProven: vi.fn(async () => setupProof.proven),
+}));
+
+// The request-scoped cookie store, for the helpers that write through it
+// (the setup proof is spent there once the first account exists).
+const cookieStore = vi.hoisted(() => ({
+  get: vi.fn((): undefined => undefined),
+  set: vi.fn(),
+  delete: vi.fn(),
+}));
+vi.mock("next/headers", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("next/headers")>()),
+  cookies: vi.fn(async () => cookieStore),
+  headers: vi.fn(async () => new Headers()),
+}));
 
 vi.mock("@/lib/api-handler", () => ({
   apiHandler: <T extends (...args: unknown[]) => unknown>(fn: T) => fn,
@@ -19,6 +40,9 @@ vi.mock("@/lib/crypto", () => ({
   encrypt: vi.fn((s: string) => `enc(${s})`),
 }));
 
+vi.mock("@/lib/auth/identity-lookup", () => ({
+  findUserIdByEmail: vi.fn(),
+}));
 vi.mock("@/lib/db", () => ({
   prisma: {
     user: {
@@ -28,7 +52,7 @@ vi.mock("@/lib/db", () => ({
       create: vi.fn(),
       update: vi.fn(),
     },
-    appSettings: { findUnique: vi.fn() },
+    appSettings: { findUnique: vi.fn(), upsert: vi.fn() },
     webauthnMfaCredential: { count: vi.fn() },
     // v1.28.48 — the first-admin provision count+insert now runs inside a
     // transaction-scoped advisory lock. Default `$transaction` to run the
@@ -75,9 +99,10 @@ vi.mock("@/lib/auth/oidc", () => ({
 // The handoff lib is unit-tested separately; here we assert the callback
 // branches into it and redirects to the custom scheme (real
 // `buildNativeCallbackUrl`, mocked `mintNativeHandoff`).
-vi.mock("@/lib/auth/oidc-native-handoff", () => ({
-  buildNativeCallbackUrl: (params: Record<string, string>) =>
-    `healthlog://oidc-callback?${new URLSearchParams(params).toString()}`,
+vi.mock("@/lib/auth/oidc-native-handoff", async (importOriginal) => ({
+  buildNativeCallbackUrl: (
+    await importOriginal<typeof import("@/lib/auth/oidc-native-handoff")>()
+  ).buildNativeCallbackUrl,
   mintNativeHandoff: vi.fn(async () => ({
     code: "hlh_test_code",
     handoffId: "ho-1",
@@ -87,7 +112,9 @@ vi.mock("@/lib/auth/oidc-native-handoff", () => ({
 import { GET } from "../route";
 import { checkAuthSurfaceRateLimit } from "@/lib/rate-limit";
 import { prisma } from "@/lib/db";
+import { findUserIdByEmail } from "@/lib/auth/identity-lookup";
 import { auditLog } from "@/lib/auth/audit";
+import { SETUP_PROOF_COOKIE } from "@/lib/auth/setup-token";
 import {
   createSession,
   validateSessionFromCookieValue,
@@ -131,26 +158,37 @@ function userRow(overrides: Record<string, unknown> = {}) {
 }
 
 /**
- * The callback's `prisma.user.findFirst` calls are distinguishable by
- * their `where` shape: the (issuer, sub) identity lookup, the display-
- * email collision probe (`NOT`), and the link/provision email match.
+ * The callback's account lookups: the (issuer, sub) identity lookup is a
+ * `prisma.user.findFirst`; the e-mail lookups go through the exact, case-blind
+ * `@/lib/auth/identity-lookup` — the display-email collision probe passes
+ * `excludeId`, the link/provision match does not and then reads the row by id.
  */
 function mockUserLookups(opts: {
   byIdentity?: ReturnType<typeof userRow> | null;
   byEmail?: ReturnType<typeof userRow> | null;
   emailTaken?: boolean;
 }) {
-  vi.mocked(prisma.user.findFirst).mockImplementation(((args: {
-    where: Record<string, unknown>;
-  }) => {
+  // One reader for both row reads: the (issuer, sub) lookup and the read by
+  // id of the account the e-mail lookup named.
+  const rows = ((args: { where: Record<string, unknown> }) => {
     if (args.where.oidcIssuer !== undefined) {
       return Promise.resolve(opts.byIdentity ?? null);
     }
-    if (args.where.NOT !== undefined) {
-      return Promise.resolve(opts.emailTaken ? { id: "user-other" } : null);
-    }
-    return Promise.resolve(opts.byEmail ?? null);
-  }) as never);
+    const byEmail = opts.byEmail;
+    return Promise.resolve(
+      byEmail && args.where.id === byEmail.id ? byEmail : null,
+    );
+  }) as never;
+  vi.mocked(prisma.user.findFirst).mockImplementation(rows);
+  vi.mocked(prisma.user.findUnique).mockImplementation(rows);
+  vi.mocked(findUserIdByEmail).mockImplementation(
+    async (_email: string, options: { excludeId?: string } = {}) => {
+      if (options.excludeId !== undefined) {
+        return opts.emailTaken ? "user-other" : null;
+      }
+      return opts.byEmail?.id ?? null;
+    },
+  );
 }
 
 function makeRequest(opts: { query?: string; cookie?: string }): NextRequest {
@@ -480,8 +518,13 @@ describe("GET /api/auth/oidc/callback", () => {
     vi.mocked(prisma.appSettings.findUnique).mockResolvedValue({
       registrationEnabled: true,
     } as never);
+    // No account yet, so the one created is the first: the admin.
     vi.mocked(prisma.user.create).mockResolvedValue(
-      userRow({ id: "user-new", onboardingCompletedAt: null }) as never,
+      userRow({
+        id: "user-new",
+        role: "ADMIN",
+        onboardingCompletedAt: null,
+      }) as never,
     );
 
     await GET(validRequest());
@@ -493,6 +536,33 @@ describe("GET /api/auth/oidc/callback", () => {
     expect(
       vi.mocked(prisma.$queryRaw).mock.invocationCallOrder[0],
     ).toBeLessThan(vi.mocked(prisma.user.create).mock.invocationCallOrder[0]);
+    // As the password registration does: the setup proof is spent and the
+    // claim audited once the first account exists.
+    expect(auditLog).toHaveBeenCalledWith(
+      "auth.setup.claimed",
+      expect.objectContaining({ userId: "user-new" }),
+    );
+    expect(cookieStore.delete).toHaveBeenCalledWith(SETUP_PROOF_COOKIE);
+  });
+
+  it("refuses the first account to a browser that did not prove the setup token", async () => {
+    setupProof.proven = false;
+    mockIdentity({
+      sub: "sub-unproven",
+      email: "first@example.com",
+      emailVerified: true,
+    });
+    mockUserLookups({ byIdentity: null, byEmail: null });
+    vi.mocked(prisma.user.count).mockResolvedValue(0);
+    // No settings row: registration is open, as on a fresh instance.
+    vi.mocked(prisma.appSettings.findUnique).mockResolvedValue(null);
+
+    const res = await GET(validRequest());
+    setupProof.proven = true;
+
+    expect(prisma.user.create).not.toHaveBeenCalled();
+    expect(createSession).not.toHaveBeenCalled();
+    expect(res.headers.get("location")).toContain("error=oidc_setup_required");
   });
 
   it("refuses to auto-provision when registration is closed", async () => {
@@ -798,6 +868,119 @@ describe("GET /api/auth/oidc/callback — native branch", () => {
     expect(res.headers.get("location")).toBe(
       "healthlog://oidc-callback?error=oidc_denied",
     );
+  });
+
+  describe("with the https return chosen at login", () => {
+    beforeEach(() => {
+      vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://healthlog.example.com");
+    });
+    afterEach(() => vi.unstubAllEnvs());
+
+    function httpsRequest(query = "?code=abc&state=STATE"): NextRequest {
+      return makeRequest({
+        query,
+        cookie: nativeStateCookie({ nativeReturn: "https" }),
+      });
+    }
+
+    it("hands the one-time code to the instance's own return page", async () => {
+      mockIdentity();
+      mockUserLookups({
+        byIdentity: userRow({ oidcIssuer: METADATA.issuer, oidcSub: "sub-1" }),
+      });
+      const res = await GET(httpsRequest());
+      expect(res.headers.get("location")).toBe(
+        "https://healthlog.example.com/auth/native-return?code=hlh_test_code",
+      );
+      expect(createSession).not.toHaveBeenCalled();
+      // No session cookie of any kind rides the hop.
+      expect(
+        res.headers
+          .getSetCookie()
+          .some((c) => c.startsWith("healthlog_session=")),
+      ).toBe(false);
+    });
+
+    it("hands the MFA ticket to the return page, never a session", async () => {
+      mockIdentity();
+      mockUserLookups({
+        byIdentity: userRow({
+          oidcIssuer: METADATA.issuer,
+          oidcSub: "sub-1",
+          totpConfirmedAt: new Date(),
+        }),
+      });
+      const res = await GET(httpsRequest());
+      const location = res.headers.get("location")!;
+      expect(
+        location.startsWith(
+          "https://healthlog.example.com/auth/native-return?mfa_ticket=mfa-ticket-1",
+        ),
+      ).toBe(true);
+      expect(mintNativeHandoff).not.toHaveBeenCalled();
+      expect(createSession).not.toHaveBeenCalled();
+    });
+
+    it("delivers errors and purgeAt to the return page", async () => {
+      mockIdentity();
+      mockUserLookups({
+        byIdentity: userRow({ oidcIssuer: METADATA.issuer, oidcSub: "sub-1" }),
+      });
+      vi.mocked(prisma.user.findUnique).mockResolvedValueOnce({
+        deletionRequestedAt: new Date("2026-11-01T10:00:00.000Z"),
+        deletionPurgeAt: new Date("2026-12-01T10:00:00.000Z"),
+      } as PendingRow);
+      const res = await GET(httpsRequest());
+      expect(res.headers.get("location")).toBe(
+        "https://healthlog.example.com/auth/native-return?error=account_deletion_pending&purgeAt=2026-12-01T10%3A00%3A00.000Z",
+      );
+    });
+
+    it("delivers an IdP denial to the return page", async () => {
+      const res = await GET(httpsRequest("?error=access_denied&state=STATE"));
+      expect(res.headers.get("location")).toBe(
+        "https://healthlog.example.com/auth/native-return?error=oidc_denied",
+      );
+    });
+
+    it("never follows the request's own Host for the return address", async () => {
+      mockIdentity();
+      mockUserLookups({
+        byIdentity: userRow({ oidcIssuer: METADATA.issuer, oidcSub: "sub-1" }),
+      });
+      const req = new NextRequest(
+        "https://evil.example/api/auth/oidc/callback?code=abc&state=STATE",
+        {
+          headers: { host: "evil.example", "x-forwarded-host": "evil.example" },
+        },
+      );
+      req.cookies.set(
+        "oidc_auth_state",
+        nativeStateCookie({ nativeReturn: "https" }),
+      );
+      const res = await GET(req);
+      expect(res.headers.get("location")).toMatch(
+        /^https:\/\/healthlog\.example\.com\/auth\/native-return\?/,
+      );
+    });
+
+    it("refuses a blob that names the https return without the native flag", async () => {
+      const res = await GET(
+        makeRequest({
+          query: "?code=abc&state=STATE",
+          cookie: stateCookie({
+            state: "STATE",
+            nonce: "nonce-1",
+            codeVerifier: "verifier-1",
+            next: "/",
+            nativeReturn: "https",
+          }),
+        }),
+      );
+      expect(res.headers.get("location")).toContain(
+        "/auth/login?error=oidc_state",
+      );
+    });
   });
 
   it("falls back to the WEB oidc_state page on a CSRF mismatch (broken flow)", async () => {

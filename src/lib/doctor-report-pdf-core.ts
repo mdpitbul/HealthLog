@@ -12,6 +12,11 @@
  * The text is drawn in embedded Unicode fonts read from disk
  * (`doctor-report-pdf/fonts.ts`), which ties the renderer to Node.
  */
+import {
+  countryHasGroupNumber,
+  displayInsuranceNumber,
+  resolveInsuranceNumberCountry,
+} from "@/lib/validations/insurance-number";
 import { jsPDF } from "jspdf";
 import type { MeasurementType } from "@/generated/prisma/client";
 import {
@@ -39,15 +44,13 @@ import { buildMeasurementsChartsSection } from "./doctor-report-pdf/measurements
 import { buildMedicationMoodWellnessSection } from "./doctor-report-pdf/medication-mood-wellness-section";
 import { buildWorkoutsSection } from "./doctor-report-pdf/activity-effect-sections";
 import { buildClinicalRecordsNotesSection } from "./doctor-report-pdf/clinical-records-notes-section";
+import { buildSeizureSection } from "./doctor-report-pdf/seizure-section";
 import { buildReportFooter } from "./doctor-report-pdf/footer-section";
 import {
   pdfCursorState,
   type DoctorReportPdfRenderContext,
 } from "./doctor-report-pdf/render-context";
-import {
-  registerReportFonts,
-  reportNeedsHangul,
-} from "./doctor-report-pdf/fonts";
+import { registerReportFonts, reportScript } from "./doctor-report-pdf/fonts";
 import { DEFAULT_TIMEZONE } from "@/lib/tz/format";
 
 type T = (key: string, params?: Record<string, string | number>) => string;
@@ -84,12 +87,16 @@ export interface DoctorReportRenderOptions {
   /** The user's date-order preference (AUTO / DMY / MDY / YMD). */
   dateFormat: DateFormatPreference;
   /**
-   * v1.7.0 — decrypted KVNR (German insurance number). Printed on the
-   * cover when present; the column is encrypted at rest, so the route
-   * decrypts it and hands the plaintext in here. Null/undefined omits
-   * the cover line exactly like an unset practice name.
+   * The decrypted insurance number, printed on the cover in its country's
+   * form (`insuranceNumberCountry`, absent or null is DE). The column is
+   * encrypted at rest, so the route decrypts it and hands the plaintext in
+   * here. Null/undefined omits the cover line exactly like an unset
+   * practice name.
    */
   insuranceNumber?: string | null;
+  insuranceNumberCountry?: string | null;
+  /** The US plan's group number, printed beside the member ID. */
+  insuranceGroupNumber?: string | null;
   /**
    * v1.7.0 — embed jsPDF-native trend sparklines per primary vital.
    * Defaults to `true`. Off produces a compact text-only report.
@@ -141,6 +148,8 @@ export function buildDoctorReportPdfDocument(
     timeFormat,
     dateFormat,
     insuranceNumber = null,
+    insuranceNumberCountry = null,
+    insuranceGroupNumber = null,
     includeCharts = true,
   } = options;
   const formatters = makeFormatters(locale, userTz, timeFormat, dateFormat);
@@ -162,7 +171,7 @@ export function buildDoctorReportPdfDocument(
     format: "a4",
     compress: true,
   });
-  registerReportFonts(doc, reportNeedsHangul(locale, data));
+  registerReportFonts(doc, reportScript(locale, data));
   doc.setProperties({
     title: t("doctorReport.title"),
     subject: t("doctorReport.subtitle"),
@@ -194,7 +203,15 @@ export function buildDoctorReportPdfDocument(
     dateShort: formatters.dateShort,
     dateTime: formatters.dateTime,
     now,
-    insuranceNumber,
+    insuranceNumber: displayInsuranceNumber({
+      insuranceNumber,
+      insuranceNumberCountry,
+    }),
+    insuranceGroupNumber: countryHasGroupNumber(
+      resolveInsuranceNumberCountry(insuranceNumberCountry),
+    )
+      ? insuranceGroupNumber
+      : null,
     includeCharts,
     footerTz,
     margin,
@@ -221,6 +238,7 @@ export function buildDoctorReportPdfDocument(
   cursor = buildMeasurementsChartsSection(context, cursor);
   cursor = buildWorkoutsSection(context, cursor);
   cursor = buildMedicationMoodWellnessSection(context, cursor);
+  cursor = buildSeizureSection(context, cursor);
   cursor = buildClinicalRecordsNotesSection(context, cursor);
   buildReportFooter(context, cursor);
   return doc;

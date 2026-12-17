@@ -1,6 +1,17 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { NextRequest } from "next/server";
 
+// The read-merge-write runs under the account's row lock; here the
+// transaction client is the mocked one.
+vi.mock("@/lib/user-row-lock", async () => {
+  const { prisma } = await import("@/lib/db");
+  return {
+    withUserRowLock: (_userId: string, fn: (tx: unknown) => unknown) =>
+      fn(prisma),
+    lockUserRow: async () => {},
+  };
+});
+
 vi.mock("@/lib/db", () => ({
   prisma: {
     user: { findUnique: vi.fn(), update: vi.fn() },
@@ -122,7 +133,11 @@ describe("GET /api/integrations/healthkit", () => {
     const res = await callGet(makeGetReq());
     const body = (await res.json()) as { data: { acceptedTypes: string[] } };
     expect(body.data.acceptedTypes).toEqual(
-      Object.keys(APPLE_HEALTH_TYPE_MAP).sort(),
+      [
+        ...Object.keys(APPLE_HEALTH_TYPE_MAP),
+        "HKScoredAssessmentTypeIdentifierGAD7",
+        "HKScoredAssessmentTypeIdentifierPHQ9",
+      ].sort(),
     );
     expect(body.data.acceptedTypes).toContain(
       "HKCategoryTypeIdentifierSleepAnalysis",
@@ -210,7 +225,14 @@ describe("PATCH /api/integrations/healthkit — 422 multi-issue (v1.4.43 W6)", (
     expect(body.error).toBe("Validation failed");
     expect(body.details.issues.length).toBeGreaterThanOrEqual(2);
     for (const issue of body.details.issues) {
-      expect(Object.keys(issue).sort()).toEqual(["code", "message", "path"]);
+      expect(
+        // The declared bounds of a size issue come from the schema.
+        Object.keys(issue)
+          .filter(
+            (k) => !["minimum", "maximum", "inclusive", "origin"].includes(k),
+          )
+          .sort(),
+      ).toEqual(["code", "message", "path"]);
     }
   });
 
@@ -552,12 +574,22 @@ describe("GET /api/integrations/healthkit — sync health", () => {
       "RESPIRATORY_RATE",
       "PULSE",
     ]);
+    const oldest = ago(400 * DAY);
     mockProbes([
-      { type: "RESPIRATORY_RATE", last_seen: ago(2 * DAY) },
-      { type: "PULSE", last_seen: ago(60 * 60 * 1000) },
+      {
+        type: "RESPIRATORY_RATE",
+        last_seen: ago(2 * DAY),
+        first_seen: oldest,
+      },
+      { type: "PULSE", last_seen: ago(60 * 60 * 1000), first_seen: null },
     ] as never);
+    const workoutAt = ago(DAY);
     vi.mocked(prisma.workout.groupBy).mockResolvedValue([
-      { source: "APPLE_HEALTH", _max: { startedAt: ago(DAY) } },
+      {
+        source: "APPLE_HEALTH",
+        _max: { startedAt: workoutAt },
+        _min: { startedAt: workoutAt },
+      },
     ] as never);
     const receivedAt = ago(3 * 60 * 60 * 1000);
     vi.mocked(prisma.healthKitTypeSync.findMany).mockResolvedValue([
@@ -577,6 +609,12 @@ describe("GET /api/integrations/healthkit — sync health", () => {
       lastReceivedAt: receivedAt.toISOString(),
       lastTrigger: "manual",
       lastNewSampleAt: null,
+      // iOS #191: where the history walk may jump to.
+      oldestSeenAt: oldest.toISOString(),
+    });
+    expect(byType.PULSE).not.toHaveProperty("oldestSeenAt");
+    expect(byType.WORKOUTS).toMatchObject({
+      oldestSeenAt: workoutAt.toISOString(),
     });
     expect(byType.PULSE).toMatchObject({
       lastReceivedAt: null,

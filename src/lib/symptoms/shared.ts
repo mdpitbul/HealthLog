@@ -16,12 +16,23 @@ import { isoDateTime } from "@/lib/validations/datetime";
  */
 
 /**
- * Active definitions per account. The same eight the custom-metric channels
- * are capped at, and for the same reason: every active definition is its own
- * correlation channel, so the cap bounds the discovery matrix as well as the
- * chip row. A hidden definition does not count.
+ * Active definitions per account the person named. It bounds the chip row
+ * and nothing else: someone tracking several conditions needs more symptoms
+ * than the correlations can sensibly pair, so the matrix has its own bound
+ * (`MAX_SYMPTOM_CORRELATION_CHANNELS`). A hidden definition does not count,
+ * and neither does a built-in one (`code` set), which Apple Health creates on
+ * demand.
  */
-export const MAX_ACTIVE_SYMPTOM_DEFINITIONS = 8;
+export const MAX_ACTIVE_SYMPTOM_DEFINITIONS = 30;
+
+/**
+ * Symptom channels the correlation / discovery matrix takes, whatever the mix
+ * of built-in and own ones: the same eight the custom-metric channels are
+ * capped at, and for the same reason, since every channel is paired with
+ * every other one. Which eight is `pickCorrelationSymptoms`: the most logged
+ * in the analysis window.
+ */
+export const MAX_SYMPTOM_CORRELATION_CHANNELS = 8;
 
 /** The intensity scale: 0 none, 10 the worst imaginable (NRS). */
 export const SYMPTOM_INTENSITY_MIN = 0;
@@ -50,6 +61,12 @@ export interface SymptomDefinitionDTO {
   icon: string | null;
   sortOrder: number;
   isActive: boolean;
+  /**
+   * The built-in code an Apple Health symptom lands on (`FEVER`), or null
+   * for a symptom the person named. A built-in one does not count toward
+   * the cap.
+   */
+  code: string | null;
   /** Server-computed over the last 30 days, for the section header line. */
   recent: {
     count30d: number;
@@ -66,8 +83,19 @@ export interface SymptomEventDTO {
   intensity: number;
   note: string | null;
   episodeId: string | null;
+  /** When it ended, for an imported occurrence with a duration; else null. */
+  endAt: string | null;
+  /** `MANUAL` or `APPLE_HEALTH`. */
+  source: string;
+  /** The HealthKit sample UUID of an imported occurrence; else null. */
+  externalId: string | null;
   createdAt: string;
   updatedAt: string;
+  /**
+   * List reads only: the day view's dose offset for this occurrence, absent
+   * when its local day holds no timed dose or medications are not readable.
+   */
+  doseOffset?: { intakeId: string; title: string; minutes: number };
 }
 
 /**
@@ -79,7 +107,8 @@ export interface SymptomEventDTO {
  * names it.
  *
  * The one rule. The server checks it before writing a new link
- * (`isLinkableEpisode`), and the entry and edit sheets offer exactly the
+ * (`isLinkableEpisode`) and before moving the time of a linked occurrence,
+ * and the entry and edit sheets offer exactly the
  * episodes it admits, so the selector never offers what the server refuses.
  */
 export function isEpisodeLinkableAt(

@@ -56,6 +56,17 @@ vi.mock("@/lib/db", () => ({
 
 vi.mock("@/lib/measurements/reconcile-external-measurement", () => ({
   reconcileExternalMeasurement: reconcileMock,
+  // The batch form, entry by entry through the same mock.
+  reconcileExternalMeasurements: async (
+    tx: unknown,
+    batch: unknown[],
+    options: unknown,
+  ) => {
+    const out = [];
+    for (const entry of batch)
+      out.push(await reconcileMock(tx, entry, options));
+    return out;
+  },
   MeasurementReconciliationError: class extends Error {},
 }));
 
@@ -285,7 +296,10 @@ describe("syncUserPolar", () => {
       "sleep:2026-06-10:sleep_in_bed",
     ]);
     // Soft delete only.
-    expect(arg.data).toEqual({ deletedAt: expect.any(Date) });
+    expect(arg.data).toEqual({
+      deletedAt: expect.any(Date),
+      syncVersion: { increment: 1 },
+    });
 
     // A legacy indexed row for this night falls inside the sweep.
     const legacyId = "sleep:2026-06-10:seg:sleep_core:0";

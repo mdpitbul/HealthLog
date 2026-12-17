@@ -3,6 +3,9 @@
  * become, or to the per-entry refusal that keeps it out. Nothing is written
  * here; hourly sums are validated and set aside for their own write.
  */
+import { prisma } from "@/lib/db";
+import { isStorableTimeZone } from "@/lib/tz/reading-zone";
+import { zonesKnownToPostgres } from "@/lib/tz/reading-zone-sql";
 import { EXTERNAL_SOURCE } from "@/lib/measurements/external-source";
 import {
   isAggregatedBucketExternalId,
@@ -24,8 +27,13 @@ import {
   type UnstableExternalIdShape,
 } from "@/lib/validations/external-id";
 import { validateMeasurementRange } from "@/lib/validations/measurement";
+import {
+  scoredAssessmentInstrument,
+  type AppleHealthAssessmentEntry,
+} from "@/lib/mental-health/apple-health-assessment";
 
 import {
+  isStatsExternalId,
   outOfRangeResult,
   type BatchIngestEntry,
   type BatchIngestInput,
@@ -41,6 +49,12 @@ export interface PreparedBatch {
   hourWrites: HourBucketEntry[];
   /** The zone the hours are cut in, resolved when the batch carried one. */
   accountTz: string | undefined;
+  /**
+   * PHQ-9 / GAD-7 scored assessments. A screener is an administration, not a
+   * measurement, so it is written to the screener history after the
+   * measurements (`writeAppleHealthAssessments`).
+   */
+  assessments: AppleHealthAssessmentEntry[];
 }
 
 export async function prepareBatch(
@@ -57,8 +71,10 @@ export async function prepareBatch(
     unstableShapes: [],
     hourWrites: [],
     accountTz: undefined,
+    assessments: [],
   };
   const batchNow = new Date();
+  const storableZones = await resolveStorableZones(entries);
 
   for (let index = 0; index < entries.length; index++) {
     const entry = entries[index];
@@ -78,6 +94,20 @@ export async function prepareBatch(
         status: "skipped",
         reason: UNSTABLE_EXTERNAL_ID_REASON,
       };
+      continue;
+    }
+
+    const instrument = scoredAssessmentInstrument(entry.hkIdentifier);
+    if (instrument) {
+      batch.assessments.push({
+        index,
+        instrument,
+        value: entry.value,
+        startDate: entry.startDate,
+        externalId: entry.externalId,
+        answers: entry.assessmentAnswers,
+        source: entry.source,
+      });
       continue;
     }
 
@@ -104,11 +134,30 @@ export async function prepareBatch(
       user.id,
       scoped,
       ingestTokenId,
+      storableZones,
     );
     if ("row" in prepared) batch.prepared.push(prepared);
     else batch.results[index] = prepared;
   }
   return batch;
+}
+
+/**
+ * The per-entry zones of this batch the server can store: a well-formed IANA
+ * name the runtime knows AND the database's tz data knows, because the SQL
+ * readers read a row's wall clock `AT TIME ZONE` its zone. One query for the
+ * distinct names of the batch; usually one or two.
+ */
+async function resolveStorableZones(
+  entries: readonly BatchIngestEntry[],
+): Promise<Set<string>> {
+  const named = new Set<string>();
+  for (const e of entries) {
+    if (e.timeZone !== undefined && isStorableTimeZone(e.timeZone)) {
+      named.add(e.timeZone);
+    }
+  }
+  return zonesKnownToPostgres(prisma, [...named]);
 }
 
 /** Validate one hourly sum and set it aside, or record why it is refused. */
@@ -194,6 +243,7 @@ function prepareMeasurementEntry(
   userId: string,
   scoped: boolean,
   ingestTokenId: string | null,
+  storableZones: ReadonlySet<string>,
 ): PreparedEntry | EntryResult {
   const mapped = mapAppleHealthEntry({
     hkIdentifier: entry.hkIdentifier,
@@ -309,6 +359,16 @@ function prepareMeasurementEntry(
       measuredAt: mapped.takenAt,
       externalId: entry.externalId,
       externalSourceVersion: entry.externalSourceVersion ?? null,
+      // A `stats:` total carries when it was computed, and a write without
+      // one clears it: the stored value then no longer has a known time.
+      ...(isStatsExternalId(entry.externalId)
+        ? {
+            statsComputedAt:
+              entry.computedAt === undefined
+                ? null
+                : new Date(entry.computedAt),
+          }
+        : {}),
       sleepStage: mapped.sleepStage ?? null,
       // Categorical events: the device's own verdict / severity for an EVENT
       // row; null for every continuous reading.
@@ -318,6 +378,12 @@ function prepareMeasurementEntry(
       // `unknown` so legacy ingest keeps working without a server-side
       // default.
       deviceType: entry.deviceType ?? null,
+      // The reading's own zone, when the client sent one the server can read
+      // (`storableZones`, resolved for the whole batch before this runs).
+      timeZone:
+        entry.timeZone !== undefined && storableZones.has(entry.timeZone)
+          ? entry.timeZone
+          : null,
     },
   };
 }

@@ -1,6 +1,6 @@
 /**
- * The documents vault, the Coach and the metric pages load no schema library
- * in the browser.
+ * The documents vault, the Coach, the metric pages, the emergency card and
+ * the admin sections load no schema library in the browser.
  *
  * Both routes reached zod through a constant: the list of document kinds, the
  * bulk limit, the attachment cap, the Coach data clusters, a conversation
@@ -118,6 +118,36 @@ function clientZodImports(entry: string): { file: string; path: string[] }[] {
   });
 }
 
+/** Every module `entry` reaches through value-level static imports. */
+function staticClosure(entry: string): Set<string> {
+  const seen = new Set<string>();
+  const stack = [join(ROOT, entry)];
+  while (stack.length > 0) {
+    const file = stack.pop()!;
+    if (seen.has(file)) continue;
+    seen.add(file);
+    for (const spec of staticImports(readSourceText(file), file)) {
+      const next = resolve(spec, file);
+      if (next) stack.push(next);
+    }
+  }
+  return new Set([...seen].map((f) => f.slice(ROOT.length + 1)));
+}
+
+const SUB_PAGE_TABLE = "src/lib/insights/sub-page-metric.ts";
+
+describe("the app shell", () => {
+  // The shell is in the first load of every page. It reads page paths only;
+  // reaching the link registry (`hrefs.ts`) put the metric sub-page table and
+  // the Coach source map into every page, about 7 KB raw. Page paths live in
+  // the import-free `src/lib/links/pages.ts`.
+  it("does not reach the metric sub-page table", () => {
+    const closure = staticClosure("src/components/layout/auth-shell.tsx");
+    expect(closure.has("src/components/layout/full-bleed.ts")).toBe(true);
+    expect([...closure].filter((f) => f === SUB_PAGE_TABLE)).toEqual([]);
+  });
+});
+
 describe("client routes without the schema library", () => {
   for (const route of [
     "src/app/documents/page.tsx",
@@ -128,6 +158,15 @@ describe("client routes without the schema library", () => {
     // checks its segment against the type label map.
     "src/app/insights/pulse/page.tsx",
     "src/app/insights/values/[type]/page.tsx",
+    // The emergency card read its field list from the schema module of its
+    // link and Wallet routes (about 30 KB gzip of zod on the card's first
+    // load); the list is in `src/lib/emergency-card/field-constants.ts` now.
+    "src/app/emergency-card/page.tsx",
+    // The admin route loads its sections lazily; its own frame stays
+    // zod-free, and the audit log writes its CSV through `src/lib/csv.ts`
+    // rather than the export formatters.
+    "src/app/admin/[section]/renderer.tsx",
+    "src/components/admin/login-overview-section.tsx",
   ]) {
     it(`${route} ships no zod in its static client graph`, () => {
       const hits = clientZodImports(route);
@@ -139,6 +178,9 @@ describe("client routes without the schema library", () => {
   }
 
   it("sees a zod import where one is", () => {
+    expect(staticClosure("src/lib/links/hrefs.ts").has(SUB_PAGE_TABLE)).toBe(
+      true,
+    );
     // The schema module is zod by definition; walked as a client entry it
     // must be reported, or the walk above proves nothing.
     const probe = join(ROOT, "src/lib/validations/inbound-documents.ts");

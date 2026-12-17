@@ -5,6 +5,7 @@
  * Schemas come from `src/lib/validations/*` where shared with the
  * runtime request parsing, so the wire contract stays single-source.
  */
+import { leafletSearchResource, leafletUrlResourceField } from "./leaflet";
 import { relatedList } from "../relation-links";
 import { medicationIngredient } from "./ingredients";
 import { z } from "zod/v4";
@@ -15,10 +16,13 @@ import {
   MEDICATION_TREATMENT_CLASS_VALUES,
   doseWindowEntrySchema,
   injectionSiteEnum,
+  medicationCategoryOrderSchema,
 } from "@/lib/validations/medication";
 import { medicationExtractionSchema } from "@/lib/ai/coach/medication-extract-prompt";
 import {
   MEDICATION_LIST_VIEWS,
+  MEDICATION_GROUP_BYS,
+  MEDICATION_GROUPS_OPEN,
   MEDICATION_ORDER_ID_MAX_LENGTH,
   MEDICATION_ORDER_MAX_ENTRIES,
 } from "@/lib/medication-list-layout";
@@ -110,7 +114,7 @@ const medicationCourseFields = {
   canStartCourse: z
     .boolean()
     .describe(
-      "v1.40 — whether `POST /api/medications/{id}/courses` may start a new course now: the medication is active, not one-time, has a course and every course's last day is before today (a course ended today with `POST /api/medications/{id}/courses/end` is over, but a course starting today would share its last day, so the start is offered from the next day), and the caller is the record's owner (starting a course is not delegable, so a delegate always reads false).",
+      "v1.40 — whether `POST /api/medications/{id}/courses` may start a new course now: the medication is active, not one-time, has a course and every course's last day is before today (a course ended today with `POST /api/medications/{id}/courses/end` is over, but a course starting today would share its last day, so the start is offered from the next day), and the caller may start one: the record's owner or the guardian of a managed profile (#1408). Any other delegate always reads false.",
     ),
 };
 
@@ -270,6 +274,12 @@ export const medicationResource = z
       .array(injectionSiteEnum)
       .optional()
       .describe("The sites the rotation offers; empty means every site."),
+    offeredInjectionSites: z
+      .array(injectionSiteEnum)
+      .optional()
+      .describe(
+        "The sites a site picker offers for this medication, resolved by the server: `allowedInjectionSites` (every site when it is empty) minus the account's `globalExcludedInjectionSites`, in canonical order. Empty when the medication is not an `INJECTION` or does not track its sites. Clients render this list and do not re-derive it.",
+      ),
     externalSource: z
       .literal("APPLE_HEALTH")
       .nullable()
@@ -317,12 +327,16 @@ export const medicationResource = z
       .describe(
         "v1.17.0 — optional per-medication reorder lead time in days (0–60). The low-stock alert widens its trigger by this lead plus one dose-interval so a refill arrives before the last dose. null = inherit the user-level notificationPrefs.medication.reorderLeadDays default (10).",
       ),
-    active: z.boolean(),
+    active: z
+      .boolean()
+      .describe(
+        "The person's switch: false once the medication is paused or archived. It does not end with the course. #1952 — a medication counts as active when this is true AND `courseStatus` is not ENDED (on the read paths); a course whose end date has passed reads as ended whatever this says. Clients split active from inactive by that rule and keep this switch for the pause control.",
+      ),
     notificationsEnabled: z.boolean(),
     liveActivityEnabled: z
       .boolean()
       .describe(
-        "v1.7.0 iOS Live Activity opt-in for this medication's reminders. Default false. The iOS client owns the ActivityKit lifecycle; the server only stores + echoes the flag.",
+        "v1.7.0 iOS Live Activity opt-in for this medication's reminders. Default false. The iOS client plans its own Activities by it; a server start over the push relay requires it, and a server-started Activity ends once it is off.",
       ),
     criticalAlarmEnabled: z
       .boolean()
@@ -347,6 +361,7 @@ export const medicationResource = z
       .describe(
         '#1371 — the person\'s own note on the medication, for directions such as "30 to 60 minutes before food". Free text, at most 500 characters, decrypted on the way out (encrypted at rest). NULL = no note. Show it with the medication and wherever a dose is logged. Set or cleared through `note` on the create and update bodies.',
       ),
+    leafletUrl: leafletUrlResourceField,
     pausedAt: isoDateTime().nullable(),
     snoozedUntil: isoDateTime().nullable(),
     remindersActive: z
@@ -359,13 +374,13 @@ export const medicationResource = z
       .nullable()
       .optional()
       .describe(
-        "Present on the READ paths only — the list and single GET compute it; the create / update responses return the stored row and omit it. v1.7.0 server-computed next due instant across all the medication's schedules (earliest `nextOccurrenceAfter`). Read-only — computed, not stored. NULL when no schedule has an upcoming slot (paused, one-shot in the past, `endsOn` crossed, every schedule PRN). v1.16.4 — when an unresolved slot's anchor has passed but the catch-up band is still open (`anchor < now <= overdueEnd`, current schedule era), this carries THAT slot (a past instant) with `nextDueOverdue: true` instead of jumping to the next future slot. The list GET is cached 60 s, so a 60 s staleness is accepted.",
+        "Present on the READ paths only — the list and single GET compute it; the create / update responses return the stored row and omit it. v1.7.0 server-computed next due instant across all the medication's schedules (earliest `nextOccurrenceAfter`). Read-only — computed, not stored. NULL when no schedule has an upcoming slot (paused, one-shot in the past, `endsOn` crossed, every schedule PRN). v1.16.4 — when an unresolved slot's anchor has passed but the catch-up band is still open (`anchor < now <= overdueEnd`, current schedule era), this carries THAT slot (a past instant) instead of jumping to the next future slot; `nextDueOverdue` says whether it is still `due` or already `overdue`. The list GET is cached 60 s, so a 60 s staleness is accepted.",
       ),
     nextDueOverdue: z
       .boolean()
       .optional()
       .describe(
-        "Present on the READ paths only, alongside `nextDueAt`. v1.16.4 — true when `nextDueAt` is an OPEN overdue slot: its anchor has passed, `now` is still inside the slot's catch-up band, and no taken / skipped / auto-missed row resolves it. False for a regular future next-due (and when `nextDueAt` is null). Read-only — computed, not stored.",
+        "Present on the READ paths only, alongside `nextDueAt`. True when the dose at `nextDueAt` is `overdue` by the dose resolver: past its on-time window (`currentDose.overdueSince`), before its miss cutoff, with no taken / skipped / auto-missed row on it. The same rule as `currentDose.state`, the today rows and the dashboard's `medsToday.nextDueOverdue`. Since v1.50.0 it stays false while the slot is inside its on-time window even after its anchor has passed (that dose reads `due` everywhere); it used to turn true at the anchor. False for a future next-due and when `nextDueAt` is null. Read-only — computed, not stored.",
       ),
     startsOn: isoDateTime()
       .nullable()
@@ -503,12 +518,21 @@ export const medicationListEntry = medicationResource
       .describe(
         "v1.37.19 — projected whole days the usable stock covers under the slot-aware burn rate (the same math the low-stock notification engine runs, so the wire and the push can never disagree). NULL = inventory tracking off or no consuming cadence derivable; 0 = tracking on, supply ran out. Read-only — computed, not stored.",
       ),
+    lowStockTriggerDays: z
+      .number()
+      .int()
+      .nullable()
+      .optional()
+      .describe(
+        "v1.50.0 — the runway in whole days at or below which the medication is low on stock: `max(lowStockRunwayDays, reorderLeadDays + one dose-interval)`, with the medication's own `reorderLeadDays` over the account default, exactly as the low-stock notification decides. A client shows the notice when `runwayDays <= lowStockTriggerDays` and does not re-derive it. NULL when the account switched the low-stock alert off or the schedules consume nothing on a cadence (as needed, intake not tracked). Absent on older servers (feature key `medication.low-stock-trigger`). Read-only — computed, not stored.",
+      ),
     hasIngredients: z
       .boolean()
       .optional()
       .describe(
         "v1.43 — whether a composition per unit is stored (`GET /api/medications/{id}` carries it as `ingredients`). Absent on older servers.",
       ),
+    leafletSearch: leafletSearchResource,
   })
   .meta({
     id: "MedicationListEntry",
@@ -562,6 +586,14 @@ export const medicationDetailEntry = medicationResource
       .describe(
         "v1.37.19 — projected whole days the usable stock covers under the slot-aware burn rate; NULL = tracking off or no consuming cadence.",
       ),
+    lowStockTriggerDays: z
+      .number()
+      .int()
+      .nullable()
+      .optional()
+      .describe(
+        "v1.50.0 — the runway in whole days at or below which the medication is low on stock, mirroring the list entry's field. Absent on older servers (feature key `medication.low-stock-trigger`).",
+      ),
     ingredients: z
       .array(medicationIngredient)
       .optional()
@@ -569,6 +601,7 @@ export const medicationDetailEntry = medicationResource
         "v1.43 — the composition per unit, empty when none is stored. Absent on older servers.",
       ),
     related: relatedList,
+    leafletSearch: leafletSearchResource,
   })
   .meta({
     id: "MedicationDetail",
@@ -700,6 +733,20 @@ export const medicationIntakeEventResource = z
         "How the row bound to its schedule slot: AUTO = the write path's nearest-slot resolution; USER_PIN = the user explicitly pinned the slot (the dedup converge keeps the pinned row).",
       ),
     source: z.enum(["WEB", "API", "REMINDER", "IMPORT", "APPLE_HEALTH"]),
+    takenVia: z
+      .enum([
+        "WEB",
+        "APP",
+        "INTEGRATION",
+        "TELEGRAM",
+        "APPLE_HEALTH",
+        "IMPORT",
+        "AUTO",
+      ])
+      .nullable()
+      .describe(
+        "Where the take on this row came from, whatever wrote the row (`source` keeps the writer that created it, `REMINDER` for a projected slot). Null until a take reaches the row, and on takes recorded before migration 0515.",
+      ),
     idempotencyKey: z.string().nullable(),
     createdAt: isoDateTime(),
     updatedAt: isoDateTime(),
@@ -746,6 +793,12 @@ export const medicationIntakeEventResource = z
       .nullable()
       .describe(
         "Soft-delete tombstone. Non-null rows are excluded from every list/aggregate read; sync readers use it to propagate deletions.",
+      ),
+    appleHealthDeletedAt: isoDateTime()
+      .nullable()
+      .optional()
+      .describe(
+        "Since v1.49.0: who deleted a tombstone. Equal to `deletedAt` when the phone reported the dose deleted through `DELETE /api/medications/intake/by-external-ids`; null, or different, when it was deleted in HealthLog. A re-post of a dose deleted in HealthLog is refused (`skipped`, reason `deleted_in_healthlog`), one the phone reported is written again. Null on every live row; do not show it.",
       ),
   })
   .meta({
@@ -998,7 +1051,30 @@ export const complianceDisplay = z
         targetAt: isoDateTime()
           .nullable()
           .describe(
-            "Target instant of the open dose. Null when no dose is open.",
+            "Target instant of the open dose: the earliest slot still due or overdue, before any upcoming one, so a dose whose clock time has passed stays the current dose until it is recorded or missed. Null when no dose is open.",
+          ),
+        state: z
+          .enum(["upcoming", "due", "overdue", "taken", "skipped", "missed"])
+          .nullable()
+          .describe(
+            "The open dose's resolved state, the same vocabulary as the today list's `state`. Null when no dose is open. `status` above is the same state in the older vocabulary.",
+          ),
+        takenLate: z
+          .boolean()
+          .describe("With `state: taken`: taken after the on-time window."),
+        dueAt: isoDateTime()
+          .nullable()
+          .describe("When the open dose's window opens."),
+        overdueSince: isoDateTime()
+          .nullable()
+          .describe("End of its on-time window; past it the dose is overdue."),
+        missedAfter: isoDateTime()
+          .nullable()
+          .describe("Its miss cutoff; past it an unanswered dose is missed."),
+        lateTakeCounts: z
+          .boolean()
+          .describe(
+            "A take recorded for this dose now still counts for it (late after `overdueSince`).",
           ),
       })
       .describe(
@@ -1211,6 +1287,17 @@ const doseHistoryRow = z
       "upcoming",
       "ad_hoc",
     ]),
+    state: z
+      .enum(["upcoming", "due", "overdue", "taken", "skipped", "missed"])
+      .nullable()
+      .describe(
+        "The slot's resolved dose state, the same vocabulary as the today rows and `complianceDisplay.currentDose`: an open slot (`status: upcoming`) reads `upcoming`, `due` or `overdue`. Null on an ad-hoc row.",
+      ),
+    takenLate: z
+      .boolean()
+      .describe(
+        "True when the take came after the on-time window; `state` is then `taken`.",
+      ),
     pinned: z
       .boolean()
       .optional()
@@ -1275,6 +1362,159 @@ export const doseHistoryResponse = z
       "Per-slot dose ledger over [from, to]: every expected slot with a status plus every off-schedule intake tagged ad-hoc. Built from the same band minter + `reconstructDoseHistory` the compliance % consumes, so the history view and the rate never contradict each other.",
   });
 
+// `GET /api/medications/resolved-slots` (v1.49.0, iOS #191): every scheduled
+// dose of the record's active medications over a window of at most 14 days,
+// from the same ledger and resolver as the dose history and the today list.
+export const resolvedSlotsQuery = z.object({
+  from: isoDateTime()
+    .optional()
+    .describe(
+      "Window start (inclusive). Defaults to two days before now, or to ten days before `to` when only `to` is given.",
+    ),
+  to: isoDateTime()
+    .optional()
+    .describe(
+      "Window end (inclusive). Defaults to eight days after now, or to ten days after `from` when only `from` is given. Must be ≥ `from` and at most 14 days after it, else 422.",
+    ),
+});
+
+const resolvedSlot = z
+  .object({
+    slotInstant: isoDateTime().describe(
+      "The slot's scheduled time: the same instant as `at` in the dose history and `slotInstant` on the today rows, and what a take of this dose answers as `slotInstant`.",
+    ),
+    state: z
+      .enum(["upcoming", "due", "overdue", "taken", "skipped", "missed"])
+      .describe(
+        "The resolved dose state, the vocabulary of the today rows and the dose history's `state`: `upcoming` before `dueAt`, `due` from `dueAt`, `overdue` past `overdueSince`, `missed` past `missedAfter` with nothing recorded (or closed by the auto-miss pass), `taken` (see `takenLate`), `skipped`.",
+      ),
+    takenLate: z
+      .boolean()
+      .describe("With `state: taken`: taken after the on-time window."),
+    dueAt: isoDateTime().describe("When the dose window opens."),
+    overdueSince: isoDateTime().describe(
+      "The end of the on-time window; past it an open dose is `overdue`. Always present here, unlike the today rows.",
+    ),
+    missedAfter: isoDateTime().describe(
+      "The miss cutoff; past it an unanswered dose is `missed`.",
+    ),
+    lateTakeCounts: z
+      .boolean()
+      .describe(
+        "A take recorded for this dose now still counts for it: true while `due`, `overdue` and `missed`.",
+      ),
+    takenAt: isoDateTime()
+      .nullable()
+      .describe("When the dose was taken; null unless `state` is `taken`."),
+    takenVia: z
+      .enum([
+        "WEB",
+        "APP",
+        "INTEGRATION",
+        "TELEGRAM",
+        "APPLE_HEALTH",
+        "IMPORT",
+        "AUTO",
+      ])
+      .nullable()
+      .describe(
+        "How the take was recorded (as on the today rows); null while not taken and for takes recorded before the field existed.",
+      ),
+    intakeId: z
+      .string()
+      .nullable()
+      .describe(
+        "The intake row on the slot, when one exists (a projected pending row included); null for a slot no row holds yet.",
+      ),
+    pinned: z
+      .boolean()
+      .describe("True when a deliberate user pin serves the slot."),
+  })
+  .meta({ id: "ResolvedMedicationSlot" });
+
+export const resolvedSlotsResponse = z
+  .object({
+    from: isoDateTime().describe("The window start the slots were read over."),
+    to: isoDateTime().describe("The window end the slots were read over."),
+    medications: z.array(
+      z.object({
+        medicationId: z.string(),
+        family: z
+          .enum(["daily", "weekly", "one_shot", "none"])
+          .describe("Cadence family the window's slots were minted under."),
+        slots: z
+          .array(resolvedSlot)
+          .describe(
+            "Every scheduled dose of the medication with its slot time in the window, oldest first. Off-schedule takes are not slots and are not listed; the dose history has them.",
+          ),
+      }),
+    ),
+  })
+  .meta({
+    id: "ResolvedMedicationSlotsResponse",
+    description:
+      "Every active medication of the record that can be due (active, not as-needed, intake tracked), each with its resolved slots over the window.",
+  });
+
+// `GET` / `POST /api/medications/{id}/intake/backfill` (v1.50.0): the open
+// scheduled doses of a range of days, and recording them as taken.
+export const medicationBackfillPreviewResponse = z
+  .object({
+    from: z.string().describe("First local day of the range, as sent."),
+    to: z.string().describe("Last local day of the range, as sent."),
+    count: z
+      .number()
+      .int()
+      .describe("How many open doses the range holds (the length of `slots`)."),
+    stockUnits: z
+      .number()
+      .nullable()
+      .describe(
+        "Units recording them would take from stock, capped at the stock on hand; null when there is no stock or nothing open.",
+      ),
+    slots: z
+      .array(
+        z.object({
+          slotInstant: isoDateTime().describe(
+            "The dose's scheduled time, the instant it is recorded at.",
+          ),
+          dayKey: z
+            .string()
+            .describe(
+              "The local day the dose belongs to in the record owner's zone, `YYYY-MM-DD`, for grouping.",
+            ),
+        }),
+      )
+      .describe("The open doses, oldest first."),
+  })
+  .meta({
+    id: "MedicationBackfillPreview",
+    description:
+      "The scheduled doses of the range that are neither taken nor skipped and whose time has come, from the same dose ledger and resolver as the dose history and the compliance rate: weekdays, interval and cyclic weeks, courses and schedule eras honoured, pause eras left out.",
+  });
+
+export const medicationBackfillResult = z
+  .object({
+    from: z.string(),
+    to: z.string(),
+    recorded: z
+      .number()
+      .int()
+      .describe(
+        "Doses this request recorded as taken at their scheduled time.",
+      ),
+    alreadyTaken: z
+      .number()
+      .int()
+      .describe(
+        "Open doses another write recorded first; nothing was stored for them.",
+      ),
+    slots: z
+      .array(isoDateTime())
+      .describe("The scheduled times this request recorded, oldest first."),
+  })
+  .meta({ id: "MedicationBackfillResult" });
+
 // Zod 4's `.meta()` returns a NEW instance carrying the id rather than
 // annotating in place, so the annotated clone is exported and the path table
 // references it — a bare call would register nothing.
@@ -1303,11 +1543,26 @@ export const medicationListLayoutSchema = z
       .describe(
         "User-defined manual medication order (medication ids, first = top), shared by both views. Display-only — unknown / deleted ids are ignored at render time, never 422. Optional on PUT (preserve-when-absent); always present on responses.",
       ),
+    groupBy: z
+      .enum(MEDICATION_GROUP_BYS)
+      .optional()
+      .describe('Grouping mode ("none" or "category"). Default "none".'),
+    groupsOpen: z
+      .enum(MEDICATION_GROUPS_OPEN)
+      .optional()
+      .describe(
+        'Which groups open by default ("expanded", "flagged", "collapsed"). Default "expanded".',
+      ),
+    categoryOrder: medicationCategoryOrderSchema
+      .optional()
+      .describe(
+        "The category order of the grouped list, first = top: built-in category values and `custom:<uuid>` keys, at most 64. A malformed key is a 422; a well-formed custom key the account does not have is dropped on write. Categories not listed follow in the default order, OTHER last. Optional on PUT (preserve-when-absent); always present on responses.",
+      ),
   })
   .meta({
     id: "MedicationListLayout",
     description:
-      "Per-user /medications presentation: the card/table view choice plus the manual medication order shared by both views. Mirrors the dashboard-widgets / insights-layout contract.",
+      "Per-user /medications presentation: the card/table view choice plus the manual medication order, category grouping and ordering. Mirrors the dashboard-widgets / insights-layout contract.",
   });
 
 // v1.32.21 — the PUT body additionally carries the optional
@@ -1326,7 +1581,7 @@ export const medicationListLayoutResult = medicationListLayoutSchema
     updatedAt: isoDateTime()
       .optional()
       .describe(
-        "Optimistic-concurrency token: the stored row's `updatedAt` at read/write time. Echo it back as `baseUpdatedAt` on the next write. Opaque.",
+        "Optimistic-concurrency token: this resource's own revision at read/write time, which moves only when this resource changes, never on another write to the account. Echo it back as `baseUpdatedAt` on the next write. Opaque.",
       ),
   })
   .meta({
@@ -1606,6 +1861,35 @@ export const medicationDoseHistoryImportFatalReasonEnum = z
 // to. Never registered until now: `openapi:check` compares the registry
 // against the YAML and never the route tree against the registry.
 
+/**
+ * The 200 of a dose POST: a replay, or a take of a slot that already holds a
+ * take recorded within two hours of it (`alreadyTaken: true`).
+ */
+export const repeatedIntakeEventResource = medicationIntakeEventResource
+  .extend({
+    alreadyTaken: z
+      .boolean()
+      .describe(
+        "True when this POST reported a dose already recorded, or skipped one: the slot it binds to already holds a take. Nothing was written and no stock was consumed; the body is the recorded row, so `takenAt` and `takenVia` say when and how. False on a fresh dose (201) and on an idempotency replay (200).",
+      ),
+  })
+  .meta({ id: "RepeatedMedicationIntakeEvent" });
+
+/**
+ * The answer of `POST /api/medications/{id}/intake`: the row, and the slot it
+ * is on, so the device that recorded the dose lines its own slot up without
+ * reading the history again.
+ */
+export const recordedIntakeEventResource = repeatedIntakeEventResource
+  .extend({
+    slotInstant: isoDateTime()
+      .nullable()
+      .describe(
+        "Since v1.49.0. The canonical slot the dose is on: the slot the take or skip bound to (by its window, the nearest open slot, a named `scheduledFor` or a `forceSlotInstant` pin), equal to `scheduledFor` then. Null for a dose on no slot (an ad-hoc take or an extra dose, stored on its own instant). On `alreadyTaken` the slot of the recorded take. The device that recorded the dose gets no silent `MEDICATION_INTAKE_SYNC` for it: this field is its answer, and the sync goes to the account's other devices only.",
+      ),
+  })
+  .meta({ id: "RecordedMedicationIntakeEvent" });
+
 export const todayIntakeEntry = z
   .object({
     id: z.string().describe("Intake-event id."),
@@ -1614,15 +1898,74 @@ export const todayIntakeEntry = z
       "The slot the dose belongs to — the event's `scheduledFor`, renamed on this wire only.",
     ),
     takenAt: isoDateTime().nullable(),
+    syncVersion: z
+      .number()
+      .int()
+      .describe(
+        "The row's current version. Send it as `expectedSyncVersion` on `DELETE /api/medications/{id}/intake/{eventId}` to undo this dose only if nothing changed it since; a changed row answers 409 `medications.intake.changedSinceSeen`.",
+      ),
+    source: z
+      .enum(["WEB", "API", "REMINDER", "IMPORT", "APPLE_HEALTH"])
+      .describe(
+        "Which writer created the row. A take that converges onto a projected or reminder slot keeps `REMINDER` here; read `takenVia` for where the take came from. Values: `WEB` the web app, `API` a Bearer client (the iOS app, the ingest hook a pill box or home automation posts to), `REMINDER` a Telegram reminder button (or the server's own projection while the slot is still open), `IMPORT` a file import, `APPLE_HEALTH` the Apple Health medication sync. Read it with `takenAt` to warn before a second take of the same slot.",
+      ),
+    takenVia: z
+      .enum([
+        "WEB",
+        "APP",
+        "INTEGRATION",
+        "TELEGRAM",
+        "APPLE_HEALTH",
+        "IMPORT",
+        "AUTO",
+      ])
+      .nullable()
+      .describe(
+        'How the take on this slot was recorded, whatever wrote the row: `WEB` the web app, `APP` a Bearer client such as the iOS app, `INTEGRATION` the ingest hook (a pill box, home automation), `TELEGRAM` a Telegram button, `APPLE_HEALTH` the Apple Health medication sync, `IMPORT` a file import, `AUTO` the server\'s auto-take. Null while the slot is not taken, and on takes recorded before this field existed. Show it with `takenAt` before offering a second take: "already taken at 07:12 via an integration".',
+      ),
     status: z
       .enum(["skipped", "taken", "missed", "pending", "snoozed"])
       .describe(
-        "Resolved in that precedence order. `missed` is TERMINAL — the nightly cron closed a never-acted slot — and is not a `pending` that can still be answered. `snoozed` is not a property of this event at all: it reflects the MEDICATION's deferral stamp still lying in the future, so every pending dose of that medication reads snoozed at once.",
+        "Resolved in that precedence order. `missed` is TERMINAL — the nightly cron closed a never-acted slot — and is not a `pending` that can still be answered. `snoozed` means the medication's running deferral holds THIS slot: the slot whose reminder window was open when the snooze was set, or, set while none was open, the next slot to open. It is the same rule the reminder worker applies, so another slot of the same medication stays `pending` and is still reminded.",
       ),
     snoozedUntil: isoDateTime()
       .nullable()
       .describe(
-        "The medication's deferral stamp, repeated on each of its events. Null when the medication is not deferred.",
+        "When the snooze holding this slot ends. Null when no running snooze holds this slot, including other slots of a snoozed medication.",
+      ),
+    state: z
+      .enum(["upcoming", "due", "overdue", "taken", "skipped", "missed"])
+      .nullable()
+      .describe(
+        "The resolved state of this dose, computed once on the server from the same bands the dose history, the adherence rate and the reminders use (the medication's stored dose windows included). `upcoming` before `dueAt`; `due` from `dueAt`; `overdue` past the on-time window (see `overdueSince`) until `missedAfter`; `missed` after that with nothing recorded (or closed by the auto-miss pass); `taken` (see `takenLate`); `skipped`. Render from this instead of fixed thresholds. Null only for a row on no slot that records nothing. Distinct from the older `status` field above.",
+      ),
+    takenLate: z
+      .boolean()
+      .describe(
+        "With `state: taken`: taken after the on-time window (it still counts, late). False otherwise.",
+      ),
+    slotInstant: isoDateTime()
+      .nullable()
+      .describe(
+        "The slot's scheduled time. Null for a take on no slot (ad hoc).",
+      ),
+    dueAt: isoDateTime()
+      .nullable()
+      .describe("When the dose window opens; the dose is `due` from here."),
+    overdueSince: isoDateTime()
+      .nullable()
+      .describe(
+        "Since when the dose is overdue (the end of its on-time window). Null unless `state` is `overdue`.",
+      ),
+    missedAfter: isoDateTime()
+      .nullable()
+      .describe(
+        "The miss cutoff; past it an unanswered dose is `missed`. Schedule a client-side state change at `dueAt`, `overdueSince` and `missedAfter` instead of polling.",
+      ),
+    lateTakeCounts: z
+      .boolean()
+      .describe(
+        "A take recorded for this dose now still counts for it (as `taken_late` after the on-time window): true while `due`, `overdue` and `missed`. A client that shows `missed` with a take action says that a late take still counts.",
       ),
   })
   .meta({
@@ -1661,6 +2004,12 @@ export const glp1DoseChange = z
       .nullable()
       .describe(
         "Titration note, decrypted on read. Null when none was recorded.",
+      ),
+    clientId: z
+      .string()
+      .nullable()
+      .describe(
+        "v1.48.0 — the client's own id for the step, as sent on create; null when none was. Unique per medication.",
       ),
   })
   .meta({

@@ -3,13 +3,13 @@
  *
  * A v1.4.16 bug report showed the dashboard tile rendering 0 %
  * despite multiple BP readings clearly inside the well-controlled
- * range. v1.4.15 A4 had restructured the calculation but kept the
+ * range. v1.4.15 had restructured the calculation but kept the
  * ESH 2023 narrow-band semantics (`sysLow <= sys <= sysHigh AND diaLow
  * <= dia <= diaHigh`) — which collapses to 0 % for any user whose
  * readings sit BELOW the goal band, which is the most common case for
  * normotensive HealthLog users.
  *
- * v1.4.16 A2 changes semantics to a one-sided "at or below ceiling
+ * v1.4.16 changes semantics to a one-sided "at or below ceiling
  * with a hypotension floor" check. This test seeds a representative
  * mix of readings against the real Postgres testcontainer + Prisma
  * client and asserts the helper produces the expected percentage,
@@ -132,7 +132,7 @@ describe("BP-in-target % — production data shape", () => {
       select: { measuredAt: true, value: true },
     });
 
-    const targets = getBpTargets(user.dateOfBirth);
+    const targets = getBpTargets(user.dateOfBirth, user.timezone);
     expect(targets).not.toBeNull();
     const result = computeBpInTargetPct(sysData, diaData, targets!);
     expect(result).not.toBeNull();
@@ -163,7 +163,7 @@ describe("BP-in-target % — production data shape", () => {
       select: { measuredAt: true, value: true },
     });
 
-    const targets = getBpTargets(user.dateOfBirth);
+    const targets = getBpTargets(user.dateOfBirth, user.timezone);
     expect(computeBpInTargetPct(sysData, diaData, targets!)).toBeNull();
   });
 
@@ -203,7 +203,7 @@ describe("BP-in-target % — production data shape", () => {
       select: { measuredAt: true, value: true },
     });
 
-    const targets = getBpTargets(user.dateOfBirth);
+    const targets = getBpTargets(user.dateOfBirth, user.timezone);
     expect(computeBpInTargetPct(sysData, diaData, targets!)).toBeNull();
   });
 
@@ -260,7 +260,7 @@ describe("BP-in-target % — production data shape", () => {
       select: { measuredAt: true, value: true },
     });
 
-    const targets = getBpTargets(user.dateOfBirth);
+    const targets = getBpTargets(user.dateOfBirth, user.timezone);
     const result = computeBpInTargetPct(sysData, diaData, targets!);
     expect(result).toEqual({ pct: 50, pairs: 2 });
   });
@@ -268,7 +268,7 @@ describe("BP-in-target % — production data shape", () => {
 
 describe("BP-in-target % — windowed (7-day + 30-day) — production data shape", () => {
   /**
-   * v1.4.18 A1 regression — the BD-Zielbereich tile rendered the
+   * v1.4.18 regression — the BD-Zielbereich tile rendered the
    * 30-day headline (50 %) but `7T: —` and `30T: —` placeholders even
    * though the user had paired BP readings in both windows. Root cause was
    * that the API only returned a single `bpInTargetPct`; the tile got
@@ -352,7 +352,7 @@ describe("BP-in-target % — windowed (7-day + 30-day) — production data shape
       where: { userId: user.id, type: "BLOOD_PRESSURE_DIA" },
       select: { measuredAt: true, value: true },
     });
-    const targets = getBpTargets(user.dateOfBirth);
+    const targets = getBpTargets(user.dateOfBirth, user.timezone);
     expect(targets).not.toBeNull();
 
     const windows = computeBpInTargetWindows(sysData, diaData, targets!, now);
@@ -373,7 +373,7 @@ describe("BP-in-target % — windowed (7-day + 30-day) — production data shape
   });
 
   /**
-   * v1.4.19 A1 regression — a bug report showed the tile rendering
+   * v1.4.19 regression — a bug report showed the tile rendering
    * EXACTLY 50 % on 7T, 30T, AND the headline ("total"). With a long
    * reading history (hundreds of paired readings over several years,
    * recent 30d ≈ 50 %, all-time far lower) the headline cannot
@@ -449,7 +449,7 @@ describe("BP-in-target % — windowed (7-day + 30-day) — production data shape
       where: { userId: user.id, type: "BLOOD_PRESSURE_DIA" },
       select: { measuredAt: true, value: true },
     });
-    const targets = getBpTargets(user.dateOfBirth);
+    const targets = getBpTargets(user.dateOfBirth, user.timezone);
     expect(targets).not.toBeNull();
     const windows = computeBpInTargetWindows(sysData, diaData, targets!, now);
 
@@ -516,7 +516,7 @@ describe("BP-in-target % — windowed (7-day + 30-day) — production data shape
       where: { userId: user.id, type: "BLOOD_PRESSURE_DIA" },
       select: { measuredAt: true, value: true },
     });
-    const targets = getBpTargets(user.dateOfBirth);
+    const targets = getBpTargets(user.dateOfBirth, user.timezone);
     const windows = computeBpInTargetWindows(sysData, diaData, targets!, now);
 
     expect(windows.last7Days).toBeNull();

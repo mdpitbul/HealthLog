@@ -1,6 +1,5 @@
 "use client";
 
-import { DayLinkStated } from "@/components/day/day-link";
 import { useRecordCapabilities } from "@/hooks/use-record-capabilities";
 import { useMemo, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
@@ -9,6 +8,7 @@ import { toast } from "sonner";
 import { showErrorToast } from "@/lib/errors/error-toast";
 
 import { DeleteButton, SortableHead } from "@/components/data-list";
+import { ActionPair } from "@/components/ui/action-pair";
 import { Button } from "@/components/ui/button";
 import { DateTimeField } from "@/components/ui/date-time-field";
 import { Input } from "@/components/ui/input";
@@ -38,6 +38,7 @@ import { useTranslations } from "@/lib/i18n/context";
 import { invalidateKeys, labDependentKeys, queryKeys } from "@/lib/query-keys";
 
 import { ReferenceRangeBadge } from "./reference-range-badge";
+import { LabSourceLine, labSourceLabel } from "./lab-source-line";
 import { LabReferenceRangeBar } from "./lab-reference-range-bar";
 import { SourceRangeNote } from "./source-range-note";
 import {
@@ -45,7 +46,7 @@ import {
   LabResultRelatedLinks,
 } from "./lab-result-related-links";
 import type { LabResultDto } from "./types";
-import { useLabDate, useLabNumber } from "./use-lab-format";
+import { LabDayLink, useLabDate, useLabNumber } from "./use-lab-format";
 import { labUnitText } from "@/lib/labs/dimensionless";
 
 const NOTE_MAX_LENGTH = 2000;
@@ -79,7 +80,7 @@ function parseDecimal(raw: string): number | null {
 
 /**
  * v1.18.1 — reverse-chronological reading history for one biomarker, with
- * full edit + delete (L5). Edit opens a sheet that loads the decrypted note
+ * full edit + delete. Edit opens a sheet that loads the decrypted note
  * from the single-resource GET; delete soft-deletes with an Undo toast that
  * restores via `/api/labs/restore` (the measurement pattern). An edit
  * overwrites in place — there is no append-only amendment trail.
@@ -375,7 +376,7 @@ export function LabHistoryList({ readings }: { readings: LabResultDto[] }) {
         domain="labs"
         onConfirm={() => deleteMutation.mutate(r.id)}
         title={t("labs.deleteConfirmTitle")}
-        description={t("labs.deleteConfirmDescription")}
+        description={deleteDescription(r, t)}
         confirmLabel={t("labs.deleteReading")}
         className="size-11 sm:size-9"
         iconClassName="h-4 w-4"
@@ -410,13 +411,13 @@ export function LabHistoryList({ readings }: { readings: LabResultDto[] }) {
                 unit={r.unit}
               />
               <div className="text-muted-foreground flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
-                <DayLinkStated
-                  at={r.takenAt}
+                <LabDayLink
+                  takenAt={r.takenAt}
                   focus={labDayFocus(r)}
                   className="whitespace-nowrap"
                 >
                   {labDate(r.takenAt)}
-                </DayLinkStated>
+                </LabDayLink>
                 <ReferenceRangeBadge status={r.rangeStatus} />
                 {r.hasNote ? (
                   <span className="text-xs">{t("labs.hasNote")}</span>
@@ -424,8 +425,9 @@ export function LabHistoryList({ readings }: { readings: LabResultDto[] }) {
               </div>
               <SourceRangeNote
                 reading={r}
-                className="text-muted-foreground text-xs"
+                className="text-muted-foreground block text-xs"
               />
+              <LabSourceLine source={r.source} />
             </div>
             {renderActions(r)}
           </li>
@@ -463,6 +465,7 @@ export function LabHistoryList({ readings }: { readings: LabResultDto[] }) {
                 currentDir={sortDir}
                 onSort={toggleSort}
               />
+              <TableHead>{t("dataList.sourceLabel")}</TableHead>
               <TableHead className="w-20 pr-4 text-right">
                 <span className="sr-only">{t("labs.editReading")}</span>
               </TableHead>
@@ -489,9 +492,9 @@ export function LabHistoryList({ readings }: { readings: LabResultDto[] }) {
                 <TableCell className="text-muted-foreground text-sm whitespace-nowrap">
                   {/* v1.42 — the draw date opens the day; the row keeps its
                       edit and delete. A draw day is often a visit day. */}
-                  <DayLinkStated at={r.takenAt} focus={labDayFocus(r)}>
+                  <LabDayLink takenAt={r.takenAt} focus={labDayFocus(r)}>
                     {labDate(r.takenAt)}
-                  </DayLinkStated>
+                  </LabDayLink>
                 </TableCell>
                 <TableCell>
                   <div className="flex flex-col items-start gap-1">
@@ -504,6 +507,9 @@ export function LabHistoryList({ readings }: { readings: LabResultDto[] }) {
                 </TableCell>
                 <TableCell className="text-muted-foreground text-sm">
                   {r.hasNote ? t("labs.hasNote") : ""}
+                </TableCell>
+                <TableCell className="text-muted-foreground text-sm whitespace-nowrap">
+                  {labSourceLabel(r.source, t)}
                 </TableCell>
                 <TableCell className="pr-4 text-right">
                   {renderActions(r)}
@@ -523,7 +529,7 @@ export function LabHistoryList({ readings }: { readings: LabResultDto[] }) {
         description={t("labs.editDescription")}
       >
         <form onSubmit={submitEdit} className="space-y-4">
-          <div className="grid gap-4 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-4">
             <div className="space-y-1.5">
               <Label htmlFor="lab-edit-value">
                 {editIsQualitative
@@ -552,6 +558,7 @@ export function LabHistoryList({ readings }: { readings: LabResultDto[] }) {
               <Label htmlFor="lab-edit-takenAt">{t("labs.form.takenAt")}</Label>
               <DateTimeField
                 id="lab-edit-takenAt"
+                range="past"
                 value={editTakenAt}
                 onChange={setEditTakenAt}
                 required
@@ -579,10 +586,10 @@ export function LabHistoryList({ readings }: { readings: LabResultDto[] }) {
               {editError}
             </p>
           ) : null}
-          <div className="flex justify-end gap-2">
+          <ActionPair>
             <Button
               type="button"
-              variant="ghost"
+              variant="outline"
               onClick={closeEdit}
               disabled={updateMutation.isPending}
             >
@@ -594,7 +601,7 @@ export function LabHistoryList({ readings }: { readings: LabResultDto[] }) {
               ) : null}
               {t("common.save")}
             </Button>
-          </div>
+          </ActionPair>
         </form>
         {editingId ? (
           <LabResultRelatedLinks
@@ -610,4 +617,19 @@ export function LabHistoryList({ readings }: { readings: LabResultDto[] }) {
       />
     </>
   );
+}
+
+/**
+ * The delete question. A reading from Apple Health's Health Records stays
+ * deleted (the next import recognises it and leaves it out), so its question
+ * says so: nothing on the row will bring it back.
+ */
+function deleteDescription(
+  reading: LabResultDto,
+  t: (key: string) => string,
+): string {
+  const base = t("labs.deleteConfirmDescription");
+  return reading.source === "APPLE_HEALTH"
+    ? `${base} ${t("labs.deleteAppleHealthNote")}`
+    : base;
 }

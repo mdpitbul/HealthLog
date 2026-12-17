@@ -24,7 +24,7 @@ import pLimit from "p-limit";
 import type { MeasurementType } from "@/generated/prisma/client";
 import {
   resolveBpTargetOverride,
-  resolveWeightTargetOverride,
+  resolvePulseTargetOverride,
   type ThresholdOverridesJson,
 } from "@/lib/analytics/effective-range";
 import { resolveGlucoseUnit } from "@/lib/glucose";
@@ -33,13 +33,11 @@ import {
   ensureUserMoodRollupsFresh,
   readMoodDayRollups,
 } from "@/lib/rollups/mood-rollups";
+import { foldMoodEntriesToDays } from "@/lib/rollups/mood-day-fold";
 import { readRestingPulseProxy } from "@/lib/analytics/resting-pulse-read";
-import { readSevenDayMeans } from "@/lib/analytics/summaries-slice";
+import { readSevenDayMeans } from "@/lib/analytics/seven-day-means";
 import { readLatestEver } from "@/lib/dashboard/summary-reads";
-import {
-  summarizeSleepNights,
-  type SleepStageRow,
-} from "@/lib/analytics/sleep-night";
+import { summarizeSleepNights } from "@/lib/analytics/sleep-night";
 import { buildGlucoseTargets } from "./glucose-builder";
 import { readGlucoseTargetSummaries } from "./glucose-read";
 import { buildMedicationTarget } from "./medication-builder";
@@ -47,7 +45,8 @@ import { buildMoodTargets } from "./mood-builder";
 import { buildSleepTarget } from "./sleep-builder";
 import { buildTargetPageSummary } from "./summary-builder";
 import { buildVitalTargets } from "./vitals-builder";
-import type { TargetItem, TargetMoodEntry, TargetValueByType } from "./types";
+import { weightTargetFor } from "@/lib/cycle/pregnancy-context";
+import type { TargetItem, TargetMoodRollup, TargetValueByType } from "./types";
 import {
   resolveTrendVerdict,
   trendSentimentOfTrend,
@@ -151,8 +150,10 @@ export async function buildTargetsResponse(user: AuthedUser) {
           value: true,
           measuredAt: true,
           sleepStage: true,
+          externalId: true,
           source: true,
           deviceType: true,
+          ingestTokenId: true,
         },
       }),
     ),
@@ -227,21 +228,10 @@ export async function buildTargetsResponse(user: AuthedUser) {
     limit(() => readSevenDayMeans(userId)),
   ]);
 
-  // Rollup coverage fallback stays an explicit repository read here rather
-  // than hiding persistence inside the pure mood section builder.
-  let recentRawMood: TargetMoodEntry[] | null = null;
-  if (moodRollups.length === 0 && latestMoodEntry !== null) {
-    const thirtyDaysAgoMood = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
-    recentRawMood = await prisma.moodEntry.findMany({
-      where: {
-        userId,
-        deletedAt: null,
-        moodLoggedAt: { gte: thirtyDaysAgoMood },
-      },
-      orderBy: { moodLoggedAt: "asc" },
-      select: { score: true, moodLoggedAt: true },
-    });
-  }
+  const moodDays =
+    moodRollups.length === 0 && latestMoodEntry !== null
+      ? await readMoodDaysLive(userId, moodSince)
+      : moodRollups;
 
   const now = new Date();
 
@@ -268,6 +258,7 @@ export async function buildTargetsResponse(user: AuthedUser) {
         : null;
   }
 
+  const framed = await weightTargetFor(prisma, userId, { ...dbUser, timezone });
   const vitalSection = buildVitalTargets({
     recentMeasurements,
     restingPulseProxy,
@@ -276,24 +267,15 @@ export async function buildTargetsResponse(user: AuthedUser) {
     heightCm,
     age,
     adultBands: age != null ? age >= 18 : dbUser?.managedProfileAt == null,
+    pregnancy: framed.pregnancy,
     gender,
     timezone,
     now,
-    // v1.34 — the weight card grades against the user's OWN target when they
-    // set one, so the reference panel and the weight chart above it name the
-    // same band.
-    weightTargetOverride: resolveWeightTargetOverride(dbUser?.thresholdsJson),
-    // The blood-pressure card likewise names the user's own band when they
-    // set one. The insights page draws its chart zones from this same range,
-    // so the chart and the card below it cannot disagree.
-    bpTargetOverride: resolveBpTargetOverride(
-      {
-        heightCm,
-        dateOfBirth: dbUser?.dateOfBirth ?? null,
-        gender: dbUser?.gender ?? null,
-      },
-      dbUser?.thresholdsJson,
-    ),
+    // The weight card grades against the user's own target, none in a pregnancy.
+    weightTargetOverride: framed.target,
+    // The blood-pressure and resting-pulse cards likewise name the user's own
+    // band; the BP chart zones come from the same range, so they agree.
+    ...ownVitalTargets(dbUser, heightCm, timezone),
   });
   const sleepTarget = buildSleepTarget({
     sleepStageRows,
@@ -320,8 +302,7 @@ export async function buildTargetsResponse(user: AuthedUser) {
 
   targets.push(
     ...buildMoodTargets({
-      moodRollups,
-      recentRawMood,
+      moodDays,
       latestMoodEntry,
       timezone,
       now,
@@ -351,6 +332,7 @@ export async function buildTargetsResponse(user: AuthedUser) {
   const verdictTargets = withTargetVerdicts(
     targets,
     {
+      pregnancy: framed.pregnancy,
       profile: {
         heightCm,
         dateOfBirth: dbUser?.dateOfBirth ?? null,
@@ -362,7 +344,7 @@ export async function buildTargetsResponse(user: AuthedUser) {
       // Sleep the way the dashboard summarises it: per night, from the
       // same stage rows and source ladder.
       SLEEP_DURATION: summarizeSleepNights(
-        sleepStageRows as SleepStageRow[],
+        sleepStageRows,
         timezone,
         dbUser?.sourcePriorityJson ?? null,
       ).summary,
@@ -402,6 +384,31 @@ export async function buildTargetsResponse(user: AuthedUser) {
   };
 }
 
+/** The user's own blood-pressure and resting-pulse bands, `null` when unset. */
+function ownVitalTargets(
+  dbUser: {
+    dateOfBirth: Date | null;
+    gender: string | null;
+    thresholdsJson: unknown;
+  } | null,
+  heightCm: number | null,
+  timezone: string,
+) {
+  const profile = {
+    heightCm,
+    dateOfBirth: dbUser?.dateOfBirth ?? null,
+    gender: dbUser?.gender ?? null,
+    timezone,
+  };
+  return {
+    bpTargetOverride: resolveBpTargetOverride(profile, dbUser?.thresholdsJson),
+    pulseTargetOverride: resolvePulseTargetOverride(
+      profile,
+      dbUser?.thresholdsJson,
+    ),
+  };
+}
+
 /**
  * The dashboard summary each target item's verdict is placed with: the key
  * its dashboard tile reads its direction under. Blood pressure is judged by
@@ -409,6 +416,24 @@ export async function buildTargetsResponse(user: AuthedUser) {
  * pulse by the resting heart rate where the account records one (the tile
  * shows that series then).
  */
+/**
+ * Rollup coverage fallback, an explicit repository read rather than
+ * persistence hidden inside the pure mood section builder. It walks the
+ * window the tier read covers and folds the entries into the rows the tier
+ * would hold, so the cards read the same whichever path answered.
+ */
+async function readMoodDaysLive(
+  userId: string,
+  since: Date,
+): Promise<TargetMoodRollup[]> {
+  const entries = await prisma.moodEntry.findMany({
+    where: { userId, deletedAt: null, moodLoggedAt: { gte: since } },
+    orderBy: { moodLoggedAt: "asc" },
+    select: { score: true, date: true },
+  });
+  return foldMoodEntriesToDays(entries);
+}
+
 function summaryKeysFor(type: string): string[] {
   switch (type) {
     case "BLOOD_PRESSURE":

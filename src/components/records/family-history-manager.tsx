@@ -81,7 +81,7 @@ export function FamilyHistoryManager() {
         : null,
     ]
       .filter(Boolean)
-      .join(" · ");
+      .join(", ");
     return (
       <li
         key={row.id}
@@ -131,7 +131,6 @@ export function FamilyHistoryManager() {
         <EmptyState
           icon={<Users className="size-6" />}
           title={t("records.family.emptyTitle")}
-          description={t("records.family.emptyDescription")}
           action={
             <Button onClick={openNew}>{t("records.family.addFirst")}</Button>
           }
@@ -148,7 +147,7 @@ export function FamilyHistoryManager() {
           button. */}
       {!isLoading && !isError && rows.length > 0 ? (
         <SettingsCardActions>
-          <Button size="sm" onClick={openNew} className="min-h-11 sm:min-h-9">
+          <Button size="sm" onClick={openNew}>
             <Plus className="h-4 w-4" />
             {t("records.family.add")}
           </Button>
@@ -161,7 +160,7 @@ export function FamilyHistoryManager() {
         title={
           editing ? t("records.family.editTitle") : t("records.family.addTitle")
         }
-        description={t("records.family.formDescription")}
+        note={t("records.family.formDescription")}
         footer={
           <div
             ref={setFormFooterEl}

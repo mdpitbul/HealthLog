@@ -28,7 +28,7 @@
  * (12:00:00Z) so the row's instant lands inside the local day for every
  * user timezone in the [-11, +12] range — a row tagged 2026-05-12 always
  * day-keys to 2026-05-12 whether the reader sits in Honolulu, Berlin or
- * Tokyo. Anchoring at 23:59:59Z (the v1.4.25 W17b shape) was wrong for
+ * Tokyo. Anchoring at 23:59:59Z (the v1.4.25 shape) was wrong for
  * positive-offset users: a row from `date=2026-05-12` arrived as a
  * 2026-05-13 reading in Tokyo, off-by-one for every dashboard tile that
  * reads the row in user-local time.
@@ -204,7 +204,7 @@ export async function fetchWithingsActivity(
 /**
  * Sync activity data for a single user. Writes one Measurement row
  * per (date, metric) where the corresponding Withings field is
- * present and finite. Returns the number of upserted rows.
+ * present and finite. Returns the number of rows inserted or changed.
  *
  * Parks at `error_reauth` short-circuit identical to
  * `syncUserMeasurements` — the user has to redo OAuth before the next
@@ -481,21 +481,20 @@ export async function syncUserActivity(
           bySlot.get(slotKey(p.type, p.measuredAt)) ??
           bySlot.get(slotKey(p.type, p.legacyMeasuredAt));
         if (existing) {
-          // Only write when something moved — a re-sync of an unchanged LIVE
-          // day is then a pure no-op on the write path. A TOMBSTONED row
-          // always writes: the update is what resurrects it (`deletedAt:
-          // null`) — Withings is the source of truth for its own rows
-          // (mirrors Google / Fitbit).
+          // Only write when something moved: an unchanged LIVE day is a pure
+          // no-op, nothing to refold or count. A TOMBSTONED row always writes,
+          // to resurrect it; Withings owns its rows (mirrors Google / Fitbit).
           const moved =
             existing.measuredAt.getTime() !== p.measuredAt.getTime();
           if (
-            existing.value !== p.value ||
-            existing.deletedAt !== null ||
-            moved ||
-            existing.externalId !== p.externalId
+            existing.value === p.value &&
+            existing.deletedAt === null &&
+            !moved &&
+            existing.externalId === p.externalId
           ) {
-            toUpdate.push({ id: existing.id, p });
+            continue;
           }
+          toUpdate.push({ id: existing.id, p });
           // The day the row leaves needs its rollup refolded too.
           if (moved) {
             touched.push({ type: p.type, measuredAt: existing.measuredAt });

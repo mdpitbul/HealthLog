@@ -11,6 +11,7 @@ import {
   WITHINGS_MEASTYPES,
   type WithingsMeasure,
 } from "./client";
+import { measureReadWindow } from "./measure-window";
 import {
   isPlanGatedError,
   isPlanReprobeDue,
@@ -46,7 +47,7 @@ import { withingsTokenDescriptor } from "./oauth-descriptor";
 /**
  * Build the callback URL handed to Withings at `Notify.subscribe` time.
  *
- * v1.4.25 W17a moved the shared secret from `?secret=…` (query
+ * v1.4.25 moved the shared secret from `?secret=…` (query
  * parameter, captured by every reverse-proxy access log) to a path
  * segment (`/api/withings/webhook/<secret>`). Withings has no
  * mechanism for setting custom HTTP headers on outgoing notifications
@@ -122,16 +123,9 @@ export async function getValidToken(
 }
 
 /**
- * Incremental overlap window (ms). Withings backdates some readings (a scale
- * step syncs to the cloud minutes after the reading's timestamp), and
- * `lastSyncedAt` advances on every success — including a healthy 200-with-0
- * cycle (F-SYNC-1). A too-tight overlap let a reading that landed just before
- * the next cycle's `now()` slip through the gap. 10 minutes is comfortably wider
- * than the observed backdating skew while staying far short of a full re-scan;
- * the upserts are idempotent, so a wider overlap only re-touches a handful of
- * rows. (Still narrower than Google's 24h / Oura's 7-day because Withings is
- * webhook-primary — this overlap is the poll-catch-up safety net, not the main
- * path.)
+ * Incremental overlap (ms) under `lastSyncedAt`, our clock when the last good
+ * run began its read, not its end (advances even on a 200-with-0). It absorbs
+ * the skew to Withings' clock and a group committed while that run read.
  */
 export const WITHINGS_INCREMENTAL_OVERLAP_MS = 10 * 60 * 1000;
 
@@ -179,13 +173,11 @@ export async function syncUserMeasurements(
   // No connection row is not a failure — there is nothing to sync.
   if (!connection) return { imported: 0, failed: false };
 
-  const startDate = opts.fullSync
-    ? undefined
-    : connection.lastSyncedAt
-      ? new Date(
-          connection.lastSyncedAt.getTime() - WITHINGS_INCREMENTAL_OVERLAP_MS,
-        )
-      : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000); // 30 days back
+  const { startDate, updatedSince } = measureReadWindow(
+    connection.lastSyncedAt,
+    WITHINGS_INCREMENTAL_OVERLAP_MS,
+    opts.fullSync,
+  );
 
   // Withings API plans (2026-10-12): a request naming one meastype outside the
   // account's plan is refused whole with 277. Leave out what the plan refused
@@ -207,6 +199,7 @@ export async function syncUserMeasurements(
       fetch: (measTypes) =>
         fetchMeasurements(tokenInfo.accessToken, startDate, undefined, {
           measTypes,
+          updatedSince,
         }),
     });
   } catch (err) {
@@ -296,8 +289,8 @@ export async function syncUserMeasurements(
     measuredAt: Date;
   }> = [];
 
-  // v1.28.39 — hold-watermark-on-hard-failure (mirrors google-health /
-  // fitbit's `hardFailStorage` verdict). A per-row write that HARD-fails
+  // v1.28.39 — hold-watermark-on-hard-failure (mirrors google-health's
+  // `hardFailStorage` verdict). A per-row write that HARD-fails
   // (anything but a benign P2002 idempotent-write collision) must not let
   // `lastSyncedAt` advance past the unpersisted reading — the 10-min overlap
   // window would otherwise never re-cover it and the reading is stranded
@@ -360,10 +353,8 @@ export async function syncUserMeasurements(
       toCreate.push(m);
       continue;
     }
-    if (existing.value === m.value && existing.deletedAt === null) {
-      imported++;
-      continue;
-    }
+    // Unchanged and live: nothing written, nothing counted.
+    if (existing.value === m.value && existing.deletedAt === null) continue;
     try {
       await prisma.measurement.update({
         where: { id: existing.id },
@@ -475,7 +466,7 @@ export async function syncUserMeasurements(
   } else {
     await prisma.withingsConnection.update({
       where: { userId },
-      data: { lastSyncedAt: new Date() },
+      data: { lastSyncedAt: now },
     });
   }
 

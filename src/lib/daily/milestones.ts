@@ -29,6 +29,7 @@
  */
 import type { MeasurementType } from "@/generated/prisma/client";
 import type { ServerTranslator } from "@/lib/i18n/server-translator";
+import { metricHref, pageHref } from "@/lib/links/hrefs";
 import { MIN_IN_RUN, type StreakResult } from "@/lib/insights/streak-detector";
 import { shiftDateKey } from "@/lib/tz/format";
 
@@ -83,31 +84,9 @@ const METRIC_NAME_KEY: Partial<Record<MeasurementType, string>> = {
   WEIGHT: "daily.milestone.metric.weight",
 };
 
-const METRIC_HREF: Partial<Record<MeasurementType, string>> = {
-  RESTING_HEART_RATE: "/insights/resting-pulse",
-  HEART_RATE_VARIABILITY: "/insights/hrv",
-  RESPIRATORY_RATE: "/insights/respiratory-rate",
-  WEIGHT: "/insights/weight",
-};
-
-/** The insight surface a milestone's action deep-links to. */
+/** The insight surface a milestone's action deep-links to: its metric's page. */
 export function milestoneHref(milestone: Milestone): string {
-  return METRIC_HREF[milestone.metricType] ?? "/insights";
-}
-
-// ── pure UTC day-key arithmetic ─────────────────────────────────────────────
-function dayKeyToSerial(key: string): number {
-  const [year, month, day] = key.split("-").map(Number);
-  return Date.UTC(year, month - 1, day) / 86_400_000;
-}
-
-function serialToDayKey(serial: number): string {
-  return shiftDateKey("1970-01-01", serial);
-}
-
-/** Shift a UTC-ISO day key by a whole number of days. */
-function shiftDayKey(key: string, deltaDays: number): string {
-  return serialToDayKey(dayKeyToSerial(key) + deltaDays);
+  return metricHref(milestone.metricType) ?? pageHref("insights");
 }
 
 /**
@@ -133,7 +112,7 @@ export function milestonesFromStreak(
   const out: Milestone[] = [];
 
   if (result.returnEvent) {
-    const reachedDay = shiftDayKey(
+    const reachedDay = shiftDateKey(
       latestDayKey,
       -(result.returnEvent.daysInside - MIN_IN_RUN),
     );
@@ -149,7 +128,10 @@ export function milestonesFromStreak(
     for (const weeks of SUSTAINED_WEEK_THRESHOLDS) {
       const days = weeks * 7;
       if (result.streakDays < days) continue;
-      const reachedDay = shiftDayKey(latestDayKey, -(result.streakDays - days));
+      const reachedDay = shiftDateKey(
+        latestDayKey,
+        -(result.streakDays - days),
+      );
       out.push({
         kind: "sustained_in_range",
         metricType,

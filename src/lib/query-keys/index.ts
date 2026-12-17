@@ -21,6 +21,7 @@ import { authKeys } from "./auth";
 import { coachKeys } from "./coach";
 import { familyHistoryKeys } from "./family-history";
 import { customMetrics } from "./custom-metrics";
+import { chartContextKeys } from "./chart-context";
 import { cycleKeys } from "./cycle";
 import { dailyKeys } from "./daily";
 import { dashboardKeys } from "./dashboard";
@@ -46,6 +47,8 @@ import { timelineKeys } from "./timeline";
 import { searchKeys } from "./search";
 import { sharingKeys } from "./sharing";
 import { vaccinationKeys } from "./vaccinations";
+import { seizureKeys } from "./seizures";
+import { imagingKeys } from "./imaging";
 import { workoutKeys } from "./workouts";
 import { activityKeys } from "./activity";
 import { provenanceKeys } from "./provenance";
@@ -66,6 +69,7 @@ export const queryKeys = {
   ...provenanceKeys,
   ...settingsKeys,
   ...cycleKeys,
+  ...chartContextKeys,
   ...measurementReminderKeys,
   ...labKeys,
   ...illnessKeys,
@@ -82,6 +86,8 @@ export const queryKeys = {
   ...profileKeys,
   ...sharingKeys,
   ...vaccinationKeys,
+  ...seizureKeys,
+  ...imagingKeys,
   ...aiRunKeys,
   ...dayKeys,
   ...timelineKeys,
@@ -124,7 +130,7 @@ export const grantDependentKeys = [
  * prefix matches every key returned from `queryKeys.chartData(…)` via
  * TanStack's hierarchical-prefix semantics — adding a measurement now
  * refreshes the tile strip *and* the chart row in lockstep instead of
- * leaving the chart row 60 s stale (audit C2).
+ * leaving the chart row 60 s stale.
  *
  * v1.18.9 — `dashboardSnapshot` joins the bundle, mirroring the
  * v1.16.11 medication fix. The dashboard hero band, score ring, and
@@ -208,7 +214,7 @@ export const moodDependentKeys = [
  * rides the factory under `dashboardMedicationCompliance`. The prefix
  * `["dashboard-medication-compliance"]` lands in the bundle so an
  * intake POST refreshes the chart immediately rather than waiting for
- * `staleTime` (audit L4).
+ * `staleTime`.
  *
  * v1.5.5 D-3 §10 invariant 20 (was C-E2-1 / H-cluster-G) — the
  * per-medication inline compliance chart used to mount under
@@ -242,6 +248,7 @@ export const moodDependentKeys = [
  */
 export const medicationDependentKeys = [
   queryKeys.medications(),
+  queryKeys.navCounts(),
   queryKeys.analytics(),
   queryKeys.insightsRoot(),
   queryKeys.insightsTargets(),
@@ -272,6 +279,30 @@ export const cycleDependentKeys = [
   queryKeys.insightsRoot(),
   // v1.42 — an open day and the timeline read every record table, so a
   // write to this one evicts both roots.
+  queryKeys.dayRoot(),
+  queryKeys.timelineRoot(),
+];
+
+/**
+ * Keys invalidated by a write to one day of the cycle record: a day-log
+ * capture, edit or delete, and a period start or end. It is
+ * `cycleDependentKeys` without the reads such a write cannot change: the
+ * profile (goal, typical lengths, pregnancy state; only the prefs route writes
+ * them), the prefs read, and the custom-symptom list (its own create and
+ * delete routes write it). Evicting those as well refetched them after every
+ * save, and each answer repainted the page once more while the sheet closed.
+ * Everything a day write does change is here: every calendar window (the
+ * grid, the ring's verdict, the forecast), the history stats, the insights,
+ * the per-date day logs, the calendar feed's status, and the roots outside
+ * the vertical.
+ */
+export const cycleDayWriteKeys = [
+  queryKeys.cycleCalendarRoot(),
+  queryKeys.cycleHistoryRoot(),
+  queryKeys.cycleInsightsRoot(),
+  queryKeys.cycleDayLogRoot(),
+  queryKeys.cycleFeedSubscription(),
+  queryKeys.insightsRoot(),
   queryKeys.dayRoot(),
   queryKeys.timelineRoot(),
 ];
@@ -349,6 +380,7 @@ export const encounterDependentKeys = [
 export const vaccinationDependentKeys = [
   queryKeys.vaccinations(),
   queryKeys.measurementReminders(),
+  queryKeys.navCounts(),
   // A dose's form links and unlinks documents, and the document's sheet
   // seeds its replace-set dose picker from its own cached links: left stale,
   // the next tap there would delete the link just made.
@@ -547,3 +579,27 @@ export async function invalidateMedicationReads(
   await invalidateKeys(queryClient, medicationDependentKeys);
   await refetchInactiveDailyReads(queryClient);
 }
+
+/**
+ * Keys invalidated by any seizure-diary write (#1368).
+ *
+ * A rescue dose also writes an intake on its as-needed medication, so the
+ * medication reads evict with the diary; and an open day or the timeline
+ * would otherwise keep showing the write's old state.
+ */
+export const seizureDependentKeys = [
+  queryKeys.seizures(),
+  queryKeys.medications(),
+  queryKeys.dayRoot(),
+  queryKeys.timelineRoot(),
+];
+
+/**
+ * Keys invalidated by any imaging-exam write (#1672). An exam files vault
+ * documents, and a new upload from the exam lands in the vault, so the
+ * document reads evict with it.
+ */
+export const imagingDependentKeys = [
+  queryKeys.imaging(),
+  queryKeys.documents(),
+];

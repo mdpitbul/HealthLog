@@ -7,11 +7,13 @@
  * descriptive only and is forbidden from diagnosing (interpretation boundary
  * G7).
  *
- * `mode=text` stays transient (P2-D4) — a transcription is a read-through of the
- * user's own file and there is nothing to keep. `mode=summary` PERSISTS onto the
- * document row since v1.30.31: the user asked for it explicitly, it is the same
- * artefact the background job stores, and keeping it means a second open shows
- * the paragraph instead of buying it again. Beyond that the old rule holds —
+ * `mode=text` stays transient — a transcription is a read-through of the
+ * user's own file and there is nothing to keep. `mode=summary` with
+ * `persist=true` stores the paragraph on the document row (since v1.30.31;
+ * `replace=true` overwrites a stored one): it is the same artefact the
+ * background job stores, and keeping it means a second open shows the
+ * paragraph instead of buying it again. The web sheet asks for it on every
+ * summary; without `persist` the summary is returned and not kept. Beyond that the old rule holds —
  * nothing reaches coach memory, snapshots, the structured stores, or the search
  * index; a summary the safety screen blocked is never stored as text.
  *
@@ -32,7 +34,7 @@ import { Buffer } from "node:buffer";
 
 import { NextRequest } from "next/server";
 
-import { apiHandler, requireAuth } from "@/lib/api-handler";
+import { apiHandler, requireRecordAuth } from "@/lib/api-handler";
 import {
   apiError,
   apiSuccess,
@@ -127,7 +129,7 @@ function budgetFor(mode: DocumentSummaryMode): number {
 
 export const POST = apiHandler(
   async (request: NextRequest, { params }: RouteParams) => {
-    const { user } = await requireAuth();
+    const { user } = await requireRecordAuth("guardian", "documents");
 
     const gate = await requireModuleEnabled(user.id, "inboundDocuments");
     if (!gate.enabled) return gate.response;

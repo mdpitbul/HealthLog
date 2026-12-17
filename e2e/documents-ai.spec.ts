@@ -27,6 +27,7 @@ import {
   AI_PROBE_DOC_ID,
   CONTENT_DOC_ID,
   CONTENT_BODY_WORD,
+  openDocumentMenu,
 } from "./setup/vault-fixture";
 
 /** The vault usage DTO the UI reads before offering upload + AI affordances. */
@@ -182,7 +183,8 @@ test.describe("document vault — AI assist + content search", () => {
     const sheet = page.getByRole("dialog");
     await expect(sheet).toBeVisible();
 
-    const suggest = sheet.locator('[data-slot="assist-suggest"]');
+    const menu = await openDocumentMenu(page, sheet);
+    const suggest = menu.locator('[data-slot="assist-suggest"]');
     await expect(suggest).toBeEnabled();
     await suggest.click();
 
@@ -207,18 +209,25 @@ test.describe("document vault — AI assist + content search", () => {
     expect(patchCount).toBe(1);
   });
 
-  // ── (b) Session-only summary: transient, note present, closing discards ──
+  // ── (b) "Summarise" stores; the extracted text stays session-only ──
 
-  test("summary panel is transient and discards on close", async ({ page }) => {
+  test("Summarise stores the summary; extracted text is transient and discards on close", async ({
+    page,
+  }) => {
     await mockAiEnabled(page, { mode: "vision" });
     const summaryText = "A chest imaging report issued by a radiology clinic.";
-    let summaryCalls = 0;
+    const transcript = "RADIOLOGY REPORT chest imaging";
+    const asked: URL[] = [];
     await page.route(
       `**/api/documents/inbound/${AI_PROBE_DOC_ID}/summary**`,
       (route) => {
-        summaryCalls += 1;
+        const url = new URL(route.request().url());
+        asked.push(url);
         return fulfilJson(route, {
-          data: { summary: summaryText },
+          data:
+            url.searchParams.get("mode") === "text"
+              ? { text: transcript }
+              : { summary: summaryText, persistence: "stored" },
           error: null,
         });
       },
@@ -228,13 +237,28 @@ test.describe("document vault — AI assist + content search", () => {
     const sheet = page.getByRole("dialog");
     await expect(sheet).toBeVisible();
 
-    await sheet.getByRole("button", { name: "Summarise" }).click();
+    // The menu's summary is the document's own: it asks to store it, and no
+    // session-only copy opens beside it.
+    await (
+      await openDocumentMenu(page, sheet)
+    )
+      .getByRole("menuitem", { name: "Summarize" })
+      .click();
+    await expect.poll(() => asked.length).toBe(1);
+    expect(asked[0].searchParams.get("mode")).toBe("summary");
+    expect(asked[0].searchParams.get("persist")).toBe("true");
     const panel = sheet.locator('[data-slot="document-summary-panel"]');
-    await expect(panel).toBeVisible();
-    await expect(panel.getByText(summaryText)).toBeVisible();
-    expect(summaryCalls).toBe(1);
+    await expect(panel).not.toBeVisible();
 
-    // Closing discards — the panel is gone and nothing lingers.
+    // The extracted text is shown here only, and closing discards it.
+    await (
+      await openDocumentMenu(page, sheet)
+    )
+      .getByRole("menuitem", { name: "Show extracted text" })
+      .click();
+    await expect(panel).toBeVisible();
+    await expect(panel.getByText(transcript)).toBeVisible();
+    expect(asked[1].searchParams.get("persist")).toBeNull();
     await panel.getByRole("button", { name: "Hide" }).click();
     await expect(panel).not.toBeVisible();
   });
@@ -297,13 +321,13 @@ test.describe("document vault — AI assist + content search", () => {
         request.method() === "POST" &&
         new URL(request.url()).pathname === "/api/documents/inbound/reindex",
     );
-    await Promise.all([
-      reindexRequest,
-      expect(
-        page.getByText("Indexing 5 document(s) in the background."),
-      ).toBeVisible(),
-      indexAll.click(),
-    ]);
+    await Promise.all([reindexRequest, indexAll.click()]);
+    // The queued toast is addressed by its type, not its copy: the count is
+    // an ICU plural and its wording is the bundle's. The enqueued count still
+    // has to reach it.
+    const queued = page.locator('[data-sonner-toast][data-type="success"]');
+    await expect(queued).toBeVisible();
+    await expect(queued).toContainText("5");
     expect(reindexCalls).toBe(1);
   });
 
@@ -323,12 +347,14 @@ test.describe("document vault — AI assist + content search", () => {
     await expect(
       sheet.getByRole("link", { name: "Open AI settings" }),
     ).toBeVisible();
-    // The action button is absent — the endpoint would 422, so the UI never
-    // offers it.
-    await expect(sheet.locator('[data-slot="assist-suggest"]')).toHaveCount(0);
+    // The menu offers no AI read: the endpoint would 422, so the UI never
+    // offers one.
+    const menu = await openDocumentMenu(page, sheet);
+    await expect(menu.locator('[data-slot="assist-suggest"]')).toHaveCount(0);
+    await expect(menu.locator('[data-slot="document-read-ai"]')).toHaveCount(0);
   });
 
-  // ── (g) "Read with AI": the prominent action maps to the index endpoint ──
+  // ── (g) "Read with AI": the menu entry maps to the index endpoint ──
 
   test('the "Read with AI" action reads a document and confirms', async ({
     page,
@@ -356,8 +382,9 @@ test.describe("document vault — AI assist + content search", () => {
     const sheet = page.getByRole("dialog");
     await expect(sheet).toBeVisible();
 
-    // The prominent action is present and labelled for a first read.
-    const read = sheet.locator('[data-slot="document-read-ai"]');
+    // The entry is present and labelled for a first read.
+    const menu = await openDocumentMenu(page, sheet);
+    const read = menu.locator('[data-slot="document-read-ai"]');
     await expect(read).toBeVisible();
     await expect(read).toHaveText(/Read with AI/);
 
@@ -420,7 +447,8 @@ test.describe("document vault — AI assist + content search", () => {
     const sheet = page.getByRole("dialog");
     await expect(sheet).toBeVisible();
 
-    const suggest = sheet.locator('[data-slot="assist-suggest"]');
+    const menu = await openDocumentMenu(page, sheet);
+    const suggest = menu.locator('[data-slot="assist-suggest"]');
     await expect(suggest).toBeEnabled();
     await suggest.click();
 

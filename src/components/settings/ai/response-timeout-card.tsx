@@ -11,9 +11,10 @@
  * Empty = each surface's own default (60 s for most, longer for the briefing).
  * ──────────────────────────────────────────────────────────────── */
 
+import { CONFIRMS_INLINE } from "@/lib/api/mutation-feedback";
 import { useRef, useState, type FormEvent } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Loader2, Save, Timer } from "lucide-react";
+import { Loader2, Timer } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { SettingsCard } from "@/components/settings/settings-card";
@@ -69,6 +70,8 @@ export function ResponseTimeoutCard({
   }
 
   const saveMutation = useMutation({
+    // Confirms in place: the saved line under the field.
+    meta: CONFIRMS_INLINE,
     mutationFn: async (responseTimeoutSeconds: number | null) => {
       await apiPatch("/api/user/ai-provider", { responseTimeoutSeconds });
     },
@@ -128,17 +131,8 @@ export function ResponseTimeoutCard({
             "settings.ai.responseTimeoutPlaceholder",
             RESPONSE_TIMEOUT_COPY_PARAMS,
           )}
-          aria-describedby="ai-response-timeout-hint"
           className="sm:max-w-xs"
         />
-        {/* The explainer is several sentences, so it rides under the field it
-            explains rather than in the one-sentence header slot. */}
-        <p
-          id="ai-response-timeout-hint"
-          className="text-muted-foreground text-xs"
-        >
-          {t("settings.ai.responseTimeoutBody", RESPONSE_TIMEOUT_COPY_PARAMS)}
-        </p>
       </div>
       {msg && (
         <p className={`text-xs ${ok ? "text-success" : "text-destructive"}`}>
@@ -149,15 +143,12 @@ export function ResponseTimeoutCard({
         <Button
           type="submit"
           size="sm"
-          className="min-h-11 sm:min-h-9"
           aria-busy={saveMutation.isPending || undefined}
           disabled={saveMutation.isPending}
         >
           {saveMutation.isPending ? (
             <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" />
-          ) : (
-            <Save className="h-4 w-4" />
-          )}
+          ) : null}
           {t("settings.ai.saveCta")}
         </Button>
       </SettingsCardActions>

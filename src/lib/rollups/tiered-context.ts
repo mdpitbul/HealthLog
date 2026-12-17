@@ -38,8 +38,8 @@ import {
   ensureUserRollupsFresh,
   readRollupBuckets,
 } from "./measurement-rollups";
-import { probeRollupCoverage } from "./measurement-coverage";
 import { readDayAggregates } from "@/lib/measurements/day-aggregates";
+import { loadUserSourcePriority } from "@/lib/rollups/measurement-read";
 import { dayWeightedRowsSql, windowMeanSql } from "@/lib/measurements/day-mean";
 import { usesHourlyMeanDay } from "@/lib/measurements/day-statistic";
 import { Prisma } from "@/generated/prisma/client";
@@ -263,6 +263,7 @@ async function readRecentDaily(
   type: MeasurementType,
   now: number,
   tz: string,
+  userPriorityJson: unknown,
 ): Promise<TieredRawPoint[]> {
   const since = new Date(now - TIERED_BANDS.rawDays * DAY_MS);
   // Folded per local day in SQL: one row per day however densely the type
@@ -272,6 +273,10 @@ async function readRecentDaily(
     type,
     since,
     timeZone: tz,
+    sourcePriority:
+      userPriorityJson !== undefined
+        ? userPriorityJson
+        : await loadUserSourcePriority(userId),
   });
   // A pulse day is the mean of its local hours' means (`dayMean`, see
   // `day-mean.ts`); every other type's day is the mean of its readings.
@@ -548,7 +553,13 @@ export async function buildTieredSeries(
     await Promise.all([
       options.skipRecentDaily || coarseOnly
         ? Promise.resolve<TieredRawPoint[]>([])
-        : readRecentDaily(userId, type, now, options.tz),
+        : readRecentDaily(
+            userId,
+            type,
+            now,
+            options.tz,
+            options.userPriorityJson,
+          ),
       coarseOnly
         ? emptyBand
         : readBand(
@@ -621,33 +632,4 @@ export async function buildTieredSeries(
     anomalies,
     windowStats: stats,
   };
-}
-
-/**
- * Convenience batch — build tiered series for several metrics, probing
- * coverage once and recomputing freshness once for the whole set. Types with
- * no rollup coverage AND no raw rows simply come back with empty bands.
- */
-export async function buildTieredSeriesForTypes(
-  userId: string,
-  types: MeasurementType[],
-  options: BuildTieredSeriesOptions,
-): Promise<TieredSeries[]> {
-  const now = options.now ?? Date.now();
-  if (!options.skipEnsureFresh) {
-    await ensureUserRollupsFresh(userId);
-  }
-  // Probe coverage once so the caller can reason about which bands are
-  // rollup-backed vs raw-only; the per-type builder still falls back on miss.
-  const coverage = await probeRollupCoverage(userId);
-  const present = types.filter((t) => coverage.has(t));
-  return Promise.all(
-    present.map((type) =>
-      buildTieredSeries(userId, type, {
-        ...options,
-        now,
-        skipEnsureFresh: true,
-      }),
-    ),
-  );
 }

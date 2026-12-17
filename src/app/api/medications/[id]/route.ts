@@ -4,6 +4,7 @@ import { parseJsonBody } from "@/lib/api/body";
 import { updateMedicationSchema } from "@/lib/validations/medication";
 import { assertMedicationOwnership } from "@/lib/medications/route-guards";
 import { readMedication } from "@/lib/medications/read-medication";
+import { resolveMedicineRegistry } from "@/lib/medications/medicine-registry";
 import { findMedicationForEdit } from "@/lib/medications/update-medication/preflight";
 import { updateMedication } from "@/lib/medications/update-medication/update-medication";
 import {
@@ -11,15 +12,25 @@ import {
   findMedicationForDelete,
 } from "@/lib/medications/delete-medication";
 import { NextRequest } from "next/server";
+import { enqueueWalletRefresh } from "@/lib/emergency-card/wallet-pass/queues";
 
 type RouteParams = { params: Promise<{ id: string }> };
 
 export const GET = apiHandler(
   async (_request: NextRequest, { params }: RouteParams) => {
-    const { user, grantId } = await requireRecordAuth("read", "medications");
+    const { user, actor, grantId } = await requireRecordAuth(
+      "read",
+      "medications",
+    );
 
     const { id } = await params;
-    const body = await readMedication({ user, grantId, id });
+    const body = await readMedication({
+      user,
+      grantId,
+      id,
+      // The caller's own registry (#1430): the person who opens the link.
+      leafletRegistry: resolveMedicineRegistry(actor),
+    });
     if (!body) {
       return apiError("Medication not found", 404);
     }
@@ -35,8 +46,8 @@ export const PUT = apiHandler(
     // it destroys is scheduling anchors, not history — the tombstone `where`
     // excludes every actioned row — and the previous cadence is the one
     // genuinely unrecoverable part, which is what C7 puts in the audit row.
-    // The DELETE beside it stays refused.
-    const { user, authMethod, grantId } = await requireRecordAuth(
+    // The DELETE beside it is the owner's and a managed profile's guardian's.
+    const { user, actor, authMethod, grantId } = await requireRecordAuth(
       "manage",
       "medications",
     );
@@ -66,17 +77,25 @@ export const PUT = apiHandler(
       existing,
       data: parsed.data,
       ipAddress: getClientIp(request),
+      leafletRegistry: resolveMedicineRegistry(actor),
     });
     if (!outcome.ok) {
       return apiError(outcome.message, outcome.status, outcome.meta);
     }
 
+    await enqueueWalletRefresh(user.id);
     return apiSuccess(outcome.body);
   },
 );
 
 export const DELETE = apiHandler(
   async (request: NextRequest, { params }: RouteParams) => {
+    // The owner rule: the owner, or the guardian of a managed profile
+    // (#1615), since a profile has nobody else who could remove a medication
+    // entered on it by mistake. An adult's delegate stays refused at every
+    // level, MANAGE included, because the delete takes the dose history and
+    // the ingest tokens with it. The audit row names the guardian as the
+    // actor.
     const { user } = await requireAuth();
 
     const { id } = await params;
@@ -96,6 +115,7 @@ export const DELETE = apiHandler(
       ipAddress: getClientIp(request),
     });
 
+    await enqueueWalletRefresh(user.id);
     return apiSuccess({ deleted: true });
   },
 );

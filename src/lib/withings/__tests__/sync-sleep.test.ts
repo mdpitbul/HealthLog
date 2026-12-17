@@ -31,6 +31,17 @@ vi.mock("@/lib/db", () => ({
 
 vi.mock("@/lib/measurements/reconcile-external-measurement", () => ({
   reconcileExternalMeasurement: reconcileMock,
+  // The batch form, entry by entry through the same mock.
+  reconcileExternalMeasurements: async (
+    tx: unknown,
+    batch: unknown[],
+    options: unknown,
+  ) => {
+    const out = [];
+    for (const entry of batch)
+      out.push(await reconcileMock(tx, entry, options));
+    return out;
+  },
   MeasurementReconciliationError: class extends Error {},
 }));
 
@@ -500,7 +511,10 @@ describe("syncUserSleep — segment writes + idempotency", () => {
         ],
       },
     });
-    expect(arg.data).toEqual({ deletedAt: expect.any(Date) });
+    expect(arg.data).toEqual({
+      deletedAt: expect.any(Date),
+      syncVersion: { increment: 1 },
+    });
 
     // A legacy running-index row for this session falls inside the sweep:
     // under the session prefix, never in the fresh start-keyed set.

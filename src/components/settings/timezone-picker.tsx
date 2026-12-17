@@ -1,7 +1,7 @@
 "use client";
 
 /**
- * Per-user timezone picker (v1.4.25 W7).
+ * Per-user timezone picker.
  *
  * Renders a native `<select>` over `Intl.supportedValuesOf('timeZone')`.
  * The control is uncontrolled w.r.t. its parent — the parent passes in
@@ -23,8 +23,8 @@
  */
 import { useMemo } from "react";
 
+import { FieldGroup } from "@/components/ui/field-group";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { NativeSelect } from "@/components/ui/native-select";
 import { listSupportedTimezones, DEFAULT_TIMEZONE } from "@/lib/tz/format";
 import { useTranslations } from "@/lib/i18n/context";
@@ -41,28 +41,22 @@ export interface TimezonePickerProps {
   onChange: (next: string) => void;
   /** Render-only id for the label association. */
   id?: string;
-  /** Optional override of the hint copy under the picker. */
-  hint?: string;
 }
 
 export function TimezonePicker({
   value,
   onChange,
   id = "timezone",
-  hint,
 }: TimezonePickerProps) {
   const { t } = useTranslations();
   // `listSupportedTimezones()` is engine-side; memoise so the list
   // isn't reconstructed on every render.
   const zones = useMemo(() => listSupportedTimezones(), []);
 
-  const labelHint = hint ?? t("settings.timezoneHint");
-
   if (zones.length === 0) {
     // Older engine — free-text fallback.
     return (
-      <div className="space-y-2">
-        <Label htmlFor={id}>{t("settings.timezone")}</Label>
+      <FieldGroup htmlFor={id} label={t("settings.timezone")}>
         <Input
           id={id}
           value={value}
@@ -70,14 +64,12 @@ export function TimezonePicker({
           placeholder={DEFAULT_TIMEZONE}
           autoComplete="off"
         />
-        <p className="text-muted-foreground text-xs">{labelHint}</p>
-      </div>
+      </FieldGroup>
     );
   }
 
   return (
-    <div className="space-y-2">
-      <Label htmlFor={id}>{t("settings.timezone")}</Label>
+    <FieldGroup htmlFor={id} label={t("settings.timezone")}>
       <NativeSelect
         id={id}
         value={value}
@@ -95,7 +87,6 @@ export function TimezonePicker({
           </option>
         ))}
       </NativeSelect>
-      <p className="text-muted-foreground text-xs">{labelHint}</p>
-    </div>
+    </FieldGroup>
   );
 }

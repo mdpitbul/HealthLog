@@ -15,12 +15,11 @@
  *
  * Pure data assembly — no auth, no rate limit, no audit. Idempotent.
  */
-import {
-  courseStatusOn,
-  dayKeyOfDate,
-  medicationWindow,
-} from "@/lib/medications/course-window";
+import { loadImagingExams } from "@/lib/doctor-report/imaging";
+import { recoveryLadder } from "@/lib/insights/derived/recovery-resolve";
+import { medicationWindow } from "@/lib/medications/course-window";
 import { prisma } from "@/lib/db";
+import { countLiveReadingsPerType } from "@/lib/measurements/newest-per-type";
 import {
   getEffectiveRange,
   type ThresholdOverridesJson,
@@ -33,16 +32,9 @@ import {
 } from "@/lib/glucose";
 import { computeGlucoseClinicalMetrics } from "@/lib/analytics/glucose-metrics";
 import type { MeasurementType } from "@/generated/prisma/client";
-import {
-  reconstructSleepNights,
-  type SleepStageRow,
-} from "@/lib/analytics/sleep-night";
-import { buildCycleExportSummary } from "@/lib/cycle/export-data";
+import { reconstructSleepNights } from "@/lib/analytics/sleep-night";
+import { buildCycleReportSummary } from "@/lib/cycle/export-data";
 import { resolveModuleMap } from "@/lib/modules/gate";
-import {
-  COURSES_COMPLIANCE_SELECT,
-  SCHEDULE_COMPLIANCE_SELECT,
-} from "@/lib/analytics/compliance";
 import { MEASUREMENT_LEAF_IDS } from "@/lib/report-selection/catalogue";
 import type { ReportSelection } from "@/lib/report-selection/selection";
 import {
@@ -58,6 +50,7 @@ import {
   minMaxOf,
   sanitisePracticeName,
   summariseWellnessScores,
+  withoutRecovery,
 } from "@/lib/doctor-report-helpers";
 import {
   excludedMeasurementTypes,
@@ -80,13 +73,24 @@ import {
   loadIllnessEpisodes,
   loadImmunizations,
   loadVisits,
+  loadTreatmentSeriesReport,
   loadSurgicalHistory,
   loadLabResults,
 } from "./clinical-records";
+import { loadSeizureReport } from "@/lib/seizures/report";
 import { dateOfBirthKey, dayKeyAsUtcMidnight } from "@/lib/tz/date-only";
+import { pauseErasInCourse } from "@/lib/medications/medication-active";
 import { PATIENT_NAME_SELECT, patientName } from "@/lib/account-name";
 import { readingsMean } from "@/lib/measurements/day-mean";
 import { loadScreenerUnvalidatedTranslations } from "./screener-translations";
+import { bmiOf } from "@/lib/analytics/classifications";
+import { pregnancyContextActive } from "@/lib/cycle/pregnancy-context";
+import {
+  findReportIntakeEvents,
+  findReportMedications,
+  toReportMedicationRows,
+} from "./collect-medications";
+import { SLEEP_STAGE_ROW_SELECT } from "@/lib/sleep/stage-row-select";
 
 const DENSE_REPORT_RAW_WINDOW_DAYS = 90;
 
@@ -203,25 +207,20 @@ export async function collectDoctorReportData(
   const includedDenseStatTypes = DENSE_STAT_TYPES.filter(
     (type) => !excluded.includes(type),
   );
-  // Inside the raw window, one grouped count decides each type on its own:
+  // Inside the raw window, one count per type decides each type on its own:
   // a watch's minute-by-minute heart rate folds while a few blood-oxygen
-  // readings a night beside it stay raw.
+  // readings a night beside it stay raw. Each count stops one past the cap,
+  // which is all the decision needs; a full count read every reading of the
+  // dense stream it was deciding to fold.
   const denseStatCounts =
     aggregateDenseTypes || includedDenseStatTypes.length === 0
       ? null
-      : new Map(
-          (
-            await prisma.measurement.groupBy({
-              by: ["type"],
-              where: {
-                userId,
-                type: { in: [...includedDenseStatTypes] },
-                measuredAt: { gte: start, lte: end },
-                deletedAt: null,
-              },
-              _count: { _all: true },
-            })
-          ).map((row) => [row.type, row._count._all]),
+      : await countLiveReadingsPerType(
+          userId,
+          includedDenseStatTypes,
+          DENSE_REPORT_RAW_ROW_CAP + 1,
+          start,
+          end,
         );
   const denseTypes: MeasurementType[] = includedDenseStatTypes.filter(
     (type) =>
@@ -253,126 +252,16 @@ export async function collectDoctorReportData(
         // Narrow select: the full-width read pulled every column, encrypted
         // notes included, across up to 730 days of rows.
         select: {
+          ...SLEEP_STAGE_ROW_SELECT,
           type: true,
-          value: true,
-          measuredAt: true,
-          source: true,
-          deviceType: true,
-          sleepStage: true,
           glucoseContext: true,
         },
       }),
       wantsMedications
-        ? prisma.medication.findMany({
-            // The report describes its window, and a link can pin that window
-            // in the past: a medication whose course had not begun by the
-            // window's end, or had ended before it began, is not part of it.
-            // One with a dose scheduled inside the window was taken then,
-            // whenever it was entered. Dose history and the last intake stop
-            // at the window's end too, so a report for March does not show a
-            // dose set in June.
-            //
-            // v1.40 (#1024) — a medication taken in courses is part of the
-            // window when one of its courses overlaps it; the row's own
-            // window is only the latest course. One without courses keeps
-            // the rule above.
-            where: {
-              userId,
-              active: true,
-              OR: [
-                {
-                  courses: {
-                    some: {
-                      startsOn: { lte: lastDay },
-                      OR: [{ endsOn: null }, { endsOn: { gte: firstDay } }],
-                    },
-                  },
-                },
-                {
-                  // A dose logged inside the window outside every course (the
-                  // person knows better than the window) still places it.
-                  courses: { some: {} },
-                  intakeEvents: {
-                    some: {
-                      deletedAt: null,
-                      scheduledFor: { gte: start, lte: end },
-                    },
-                  },
-                },
-                {
-                  courses: { none: {} },
-                  AND: [
-                    {
-                      OR: [
-                        { startsOn: { lte: lastDay } },
-                        { startsOn: null, createdAt: { lte: end } },
-                        {
-                          intakeEvents: {
-                            some: {
-                              deletedAt: null,
-                              scheduledFor: { gte: start, lte: end },
-                            },
-                          },
-                        },
-                      ],
-                    },
-                    { OR: [{ endsOn: null }, { endsOn: { gte: firstDay } }] },
-                  ],
-                },
-              ],
-            },
-            include: {
-              schedules: {
-                select: { ...SCHEDULE_COMPLIANCE_SELECT, label: true },
-              },
-              scheduleRevisions: {
-                orderBy: [{ validFrom: "asc" }, { id: "asc" }],
-                select: {
-                  id: true,
-                  validFrom: true,
-                  validUntil: true,
-                  payload: true,
-                  supersededByRevisionId: true,
-                },
-              },
-              pauseEras: { select: { pausedAt: true, resumedAt: true } },
-              // v1.40 (#1024) — the courses, so a gap between two expects nothing.
-              courses: COURSES_COMPLIANCE_SELECT,
-              doseChanges: {
-                where: { effectiveFrom: { lte: end } },
-                orderBy: [{ effectiveFrom: "asc" }, { id: "asc" }],
-              },
-              intakeEvents: {
-                where: { takenAt: { not: null, lte: end } },
-                orderBy: [{ takenAt: "desc" }, { id: "desc" }],
-                take: 1,
-                select: { takenAt: true, injectionSite: true },
-              },
-            },
-          })
+        ? findReportMedications(userId, { start, end, firstDay, lastDay })
         : Promise.resolve([]),
       wantsIntakeEvents
-        ? prisma.medicationIntakeEvent.findMany({
-            where: {
-              userId,
-              deletedAt: null,
-              scheduledFor: { gte: start, lte: end },
-            },
-            include: {
-              medication: {
-                select: {
-                  id: true,
-                  name: true,
-                  dose: true,
-                  atcCode: true,
-                  rxNormCode: true,
-                  deliveryForm: true,
-                  asNeeded: true,
-                },
-              },
-            },
-            orderBy: [{ scheduledFor: "asc" }, { id: "asc" }],
-          })
+        ? findReportIntakeEvents(userId, start, end)
         : Promise.resolve([]),
       // Zero DB read when the mood leaf was not chosen: the payload reflects
       // "mood was never fetched", not "mood was fetched and then dropped".
@@ -435,9 +324,7 @@ export async function collectDoctorReportData(
   // SLEEP_DURATION enters `byType` as RAW per-stage rows. Every other sleep
   // surface shows the per-night reconstructed asleep total, so route the
   // report's sleep value through the same engine — one number, one surface.
-  const sleepRows = measurements.filter(
-    (m) => m.type === "SLEEP_DURATION",
-  ) as unknown as SleepStageRow[];
+  const sleepRows = measurements.filter((m) => m.type === "SLEEP_DURATION");
   if (sleepRows.length > 0) {
     const nights = reconstructSleepNights(
       sleepRows,
@@ -493,7 +380,7 @@ export async function collectDoctorReportData(
       createdAt: m.createdAt,
       schedules: m.schedules,
       scheduleRevisions: m.scheduleRevisions,
-      pauseEras: m.pauseEras,
+      pauseEras: pauseErasInCourse(m.pauseEras, m, reportTz),
       courses: m.courses,
     })),
     intakeEvents.map((e) => ({
@@ -530,13 +417,13 @@ export async function collectDoctorReportData(
         }
       : null;
 
-  // BMI from the latest weight and the profile height. Gated by its own leaf,
-  // which is also the leaf that gates any recorded BODY_MASS_INDEX rows — one
-  // control for the figure and the series alike.
+  // BMI from the latest weight and the profile height, gated by the leaf that
+  // gates the BODY_MASS_INDEX rows too; none at the end of a pregnancy period.
   const weightStats = stats.WEIGHT;
+  const pregnant = await pregnancyContextActive(prisma, userId, reportTz, end);
   const bmiRaw =
-    weightStats && userProfile?.heightCm
-      ? weightStats.latest / (userProfile.heightCm / 100) ** 2
+    weightStats && userProfile?.heightCm && !pregnant
+      ? bmiOf(weightStats.latest, userProfile.heightCm)
       : null;
   const bmi = bmiRaw !== null ? Math.round(bmiRaw * 10) / 10 : null;
 
@@ -556,6 +443,7 @@ export async function collectDoctorReportData(
     heightCm: userProfile?.heightCm ?? null,
     dateOfBirth: userProfile?.dateOfBirth ?? null,
     gender: userProfile?.gender ?? null,
+    timezone: reportTz,
   };
   if (glucosePanelOn) {
     // #943 — the untagged bucket is a bucket. A report built from a meter
@@ -611,8 +499,8 @@ export async function collectDoctorReportData(
   const practiceName = sanitisePracticeName(options.practiceName);
 
   // The output half of the query gate, reading the same gate object.
-  const filteredByType = filterMeasurementKeys(byType, gate);
-  const filteredStats = filterMeasurementKeys(stats, gate);
+  const filteredByType = withoutRecovery(filterMeasurementKeys(byType, gate));
+  const filteredStats = withoutRecovery(filterMeasurementKeys(stats, gate));
 
   const glp1 = gate.admits("GLP1_THERAPY")
     ? buildGlp1Block({
@@ -630,6 +518,7 @@ export async function collectDoctorReportData(
     byType,
     measurements,
     timezone: reportTz,
+    recoveryLadder: recoveryLadder(userProfile?.sourcePriorityJson ?? null),
   });
   // Screener totals answered in an unvalidated translation, per score type.
   const screenerUnvalidatedTranslations =
@@ -647,9 +536,12 @@ export async function collectDoctorReportData(
     cycle,
     labResults,
     illnessEpisodes,
+    seizureDiary,
     visits,
+    treatmentSeries,
     surgicalHistory,
     immunizations,
+    imagingExams,
     allergies,
     familyHistory,
     anamnesis,
@@ -680,7 +572,7 @@ export async function collectDoctorReportData(
         })
       : Promise.resolve(null),
     gate.admits("CYCLE")
-      ? buildCycleExportSummary(userId, userDayKey(end, reportTz))
+      ? buildCycleReportSummary(userId, start, end, reportTz)
       : Promise.resolve(null),
     gate.admits("LAB_RESULTS")
       ? loadLabResults(userId, start, end)
@@ -688,8 +580,20 @@ export async function collectDoctorReportData(
     gate.admits("ILLNESS_EPISODES")
       ? loadIllnessEpisodes(userId, start, end)
       : Promise.resolve(null),
+    gate.admits("SEIZURES")
+      ? loadSeizureReport(userId, start, end, reportTz, {
+          missedDose: gate.admits("MEDICATION_COMPLIANCE"),
+          cycle: gate.admits("CYCLE"),
+          sleep: gate.admits("SLEEP_DURATION"),
+          illness: gate.admits("ILLNESS_EPISODES"),
+        })
+      : Promise.resolve(null),
     gate.admits("VISITS")
       ? loadVisits(userId, start, end)
+      : Promise.resolve(null),
+    // A series is visits, so it rides the same leaf.
+    gate.admits("VISITS")
+      ? loadTreatmentSeriesReport(userId, start, end, reportTz)
       : Promise.resolve(null),
     // Reference data, not windowed, like the immunization history below.
     gate.admits("SURGICAL_HISTORY")
@@ -699,6 +603,10 @@ export async function collectDoctorReportData(
     // document, so the whole live set rides when the leaf and module admit it.
     gate.admits("IMMUNIZATIONS")
       ? loadImmunizations(userId)
+      : Promise.resolve(null),
+    // Reference data, not windowed, like the surgical history.
+    gate.admits("IMAGING_EXAMS")
+      ? loadImagingExams(userId)
       : Promise.resolve(null),
     gate.admits("ALLERGIES") ? loadAllergies(userId) : Promise.resolve(null),
     gate.admits("FAMILY_HISTORY")
@@ -743,30 +651,7 @@ export async function collectDoctorReportData(
     bmi: gate.admits("BODY_MASS_INDEX") ? bmi : null,
     compliance: gate.admits("MEDICATION_COMPLIANCE") ? compliance : {},
     medications: gate.admits("MEDICATION_LIST")
-      ? medications.map((m) => ({
-          id: m.id,
-          name: m.name,
-          dose: m.dose,
-          atcCode: m.atcCode,
-          rxNormCode: m.rxNormCode,
-          schedules: m.schedules.map((s) => ({
-            windowStart: s.windowStart,
-            windowEnd: s.windowEnd,
-            label: s.label,
-          })),
-          // v1.40 (#1024) — the courses inside the window, one line each.
-          courses: m.courses
-            .filter(
-              (c) =>
-                c.startsOn.getTime() <= lastDay.getTime() &&
-                (c.endsOn === null || c.endsOn.getTime() >= firstDay.getTime()),
-            )
-            .map((c) => ({
-              startsOn: dayKeyOfDate(c.startsOn),
-              endsOn: c.endsOn ? dayKeyOfDate(c.endsOn) : null,
-              status: courseStatusOn(c, dayKeyOfDate(lastDay)),
-            })),
-        }))
+      ? toReportMedicationRows(medications, firstDay, lastDay)
       : [],
     medicationAdministrations: gate.admits("MEDICATION_ADMINISTRATIONS")
       ? ledger.administrations
@@ -783,9 +668,12 @@ export async function collectDoctorReportData(
     cycle,
     labResults,
     illnessEpisodes,
+    seizureDiary,
     visits,
+    treatmentSeries,
     surgicalHistory,
     immunizations,
+    imagingExams,
     allergies,
     familyHistory,
     anamnesis,

@@ -1,5 +1,5 @@
 /**
- * OpenAPI route module — the unified daily digest (P3).
+ * OpenAPI route module — the unified daily digest.
  *
  * GET /api/daily/digest returns the `DailyDigest` DTO the Today surface, the
  * daily push, and a future iOS widget all consume. It is a pure read of
@@ -13,25 +13,40 @@ import type { ZodOpenApiObject } from "zod-openapi";
 
 import { ARRIVAL_KINDS } from "@/lib/arrivals/types";
 import { PRIORITY_ITEM_KINDS } from "@/lib/daily/priority-item";
+import { DAILY_ASK_KINDS, DAILY_ASK_TIERS } from "@/lib/daily/asks";
 import {
   MAX_TODAY_FACTS,
   MAX_TODAY_FACTS_NARROW,
   TODAY_FACT_KINDS,
   TODAY_LEAD_SOURCES,
 } from "@/lib/daily/today-overview";
+import {
+  MAX_CARD_LINES,
+  MORNING_CARD_KINDS,
+  MORNING_CARD_TITLE_KEYS,
+  MORNING_LEAD_KEYS,
+} from "@/lib/daily/morning";
 import { dismissPriorityItemSchema } from "@/lib/validations/daily";
 import { dataEnvelope, recordRefusal, stdResponses } from "./shared";
-import { healthScoreBasis } from "./insights/schemas";
+import {
+  HEALTH_SCORE_BAND_DESCRIPTION,
+  HEALTH_SCORE_NUMBER_BAND_DESCRIPTION,
+  healthScoreBasis,
+} from "./insights/schemas";
 import { aiCapabilityState } from "./profile";
 
 const priorityItemSchema = z
   .object({
-    kind: z.enum([...PRIORITY_ITEM_KINDS]).describe("Closed rail-item kind."),
+    kind: z
+      .enum([...PRIORITY_ITEM_KINDS])
+      .describe(
+        "Closed rail-item kind. `sync_issue` covers a connection that needs a reconnect or a resume (action intent `sync.reconnect`) and, since 1.50, a source that has gone quiet by the SYNC_STALLED rule (one line in `title`, no `body`, action intent `sync.reconnect` with labelKey `daily.action.openSource` and href `/settings/integrations#<source>`). Both lines share the intent on purpose: it is the token every shipped app routes to the integrations screen, so an older build that does not know the label key still gets a working button under its generic label. Tell the two apart by `status` (`warning` for a reconnect, `info` for a quiet source) or by `labelKey`, never by the intent.",
+      ),
     itemKey: z
       .string()
       .optional()
       .describe(
-        "Stable dismiss identity, namespaced `<kind>:...`. Present only on the observational kinds (milestone / ecg_new_recording / tension_window) — absent on the actionable kinds, which are never dismissible.",
+        "Stable identity of the row, namespaced `<kind>:...`. Since v1.49.1 every row carries one (a dose row `dose_window:<medicationId>:<dueAt>`, so two dose rows that read alike stay apart); key rows on it, never on kind and title. Only the observational kinds (milestone / ecg_new_recording / tension_window / same_time_baseline) can be dismissed with it; offer dismiss by kind, not by the key's presence. Optional in the schema because rows from a release before v1.49.1 lack it on the actionable kinds.",
       ),
     title: z.string().describe("Localised headline (resolved server-side)."),
     body: z
@@ -60,7 +75,71 @@ const priorityItemSchema = z
   .meta({
     id: "DailyPriorityItem",
     description:
-      "One 'worth a look' rail item. The single model every daily-value consumer renders through PriorityCard.",
+      "One 'worth a look' rail item. The single model every daily-value consumer reads; the start page renders the rows `asks` selects.",
+  });
+
+const dailyAskSchema = z
+  .object({
+    kind: z
+      .enum([...DAILY_ASK_KINDS])
+      .describe(
+        "What is asked. `dose_window`, `coach_checkin`, `preventive_care`, `upcoming_visit` and `sync_issue` (a reconnect only, never a quiet source) are the rail's own kinds; `source_stalled` is a source the SYNC_STALLED rule holds quiet now, one per source (`itemKey` `source_stalled:<source>`), never beside a reconnect ask for the same source (feature `daily.asks-source-stalled`); `emergency_wallet` offers the reader's emergency card for Apple Wallet once (`itemKey` `emergency_wallet:offer`, follows the `feature_offer` switch, feature `daily.ask-emergency-wallet`); `push_relay` and `server_setup` are the admin question the admin start page asks (only on a browser session on the admin's own record, never on a Bearer request).",
+      ),
+    tier: z
+      .enum([...DAILY_ASK_TIERS])
+      .describe(
+        "Why it is asked, in the order asks are ranked: `safety` (a dose past its on-time window), `decision` (a question only the reader can answer: the admin question, a coach check-in), `due` (a dose takeable now, check-ups due now, a visit today or tomorrow, a source whose sign-in expired or was refused and that has delivered nothing for a day, a source that went quiet, and last a feature offer such as `emergency_wallet`).",
+      ),
+    itemKey: z
+      .string()
+      .describe(
+        "Stable identity, namespaced `<kind>:...`; the rail item's own key for the rail kinds.",
+      ),
+    title: z
+      .string()
+      .describe(
+        "The thing asked about, one line: a medication's name, a check-up, who a visit is with, a source, the coach plan's text, or the admin question (`Push relay?`, `This server`). Localised on the server; what the server words itself is at most 14 characters. A name the person typed can be longer; a client cuts only the title, with an ellipsis, and keeps the full text as its accessible name.",
+      ),
+    body: z
+      .string()
+      .nullable()
+      .describe(
+        "The title's state, one short line, never a sentence: `Overdue 8:00 AM` (a dose past its time, `tier: safety`), `Due 8:00 AM`, `Check-up due`, `Visit today` / `Visit tomorrow`, `Disconnected` (a sign-in to renew), `3 days quiet` (a quiet source, local days since its last delivery), `Check-in due`, `Not set up`, `Encrypted` (the relay question). Times are on the reader's own clock and hour cycle; a time that would break the budget is left out (`Overdue`). At most 16 characters in every language, so it fits one line beside the icon and the button pair on a 360 px phone; a client shows it on one line and never wraps or cuts it. Null only from an older server.",
+      ),
+    subject: z
+      .string()
+      .nullable()
+      .describe(
+        "The name of what is asked about (a dose's medication), for an action's confirmation; null otherwise.",
+      ),
+    actions: z
+      .array(
+        z.object({
+          labelKey: z.string().describe("i18n key, resolved client-side."),
+          intent: z
+            .string()
+            .describe(
+              "Stable action token. Beside the rail's tokens: `dose.snooze:<medicationId>` (the medication's own snooze, `POST /api/medications/intake` with status `snoozed`), `relay.yes` / `relay.no` (the relay question), `admin.setup.open` (with `href`), `ask.later:<dismissKey>` (sets the ask aside until the next local day: `POST /api/daily/digest/dismiss` with that key, `ask-later:<YYYY-MM-DD>:<itemKey>`; for `emergency_wallet` the key is `emergency_wallet:offer`, which names no day and sets the offer aside for good), `emergency_wallet.add` (with `href` the card's Wallet section: the web opens the card's Wallet section, the app its own add flow). Labels are the short verbs under `daily.action.*`. A consent row (`push_relay`) carries exactly No and Yes, never a later.",
+            ),
+          href: z.string().optional().describe("Deep-link when navigational."),
+        }),
+      )
+      .length(2)
+      .describe("Exactly two actions; the first is the primary one."),
+    learnMore: z
+      .object({
+        labelKey: z.string().describe("i18n key, resolved client-side."),
+        href: z.string().describe("Documentation page."),
+      })
+      .nullable()
+      .describe(
+        "A link set at the end of `body`, or null. Null on every ask since the compact layout (`daily.asks-compact`): the line has no room for it.",
+      ),
+  })
+  .meta({
+    id: "DailyAsk",
+    description:
+      "One row of the start page's ask card. The policy is the server's (`resolveDailyAsks`): only what needs an action today and is time-relevant, never an observation; a running snooze, a dismissed notice and Rest mode (check-ups, coach check-in) hold it back; ranked safety, then decision, then due, in the digest's order inside a tier.",
   });
 
 const todayFactSchema = z
@@ -92,7 +171,11 @@ export const dailyDigestResponse = z
     score: z
       .object({
         value: z.number(),
-        band: z.string(),
+        band: z.string().describe(HEALTH_SCORE_BAND_DESCRIPTION),
+        numberBand: z
+          .string()
+          .optional()
+          .describe(HEALTH_SCORE_NUMBER_BAND_DESCRIPTION),
         delta: z.number().nullable(),
         configured: z
           .boolean()
@@ -141,6 +224,33 @@ export const dailyDigestResponse = z
           .describe(
             'True when the run reaches back past everything the read covered (120 days): `steadyWeeks` is then a lower bound, said as "at least", and the run\'s start is unknown. Absent on older cached digests.',
           ),
+        bandSetter: z
+          .string()
+          .nullable()
+          .optional()
+          .describe(
+            "The counted pillar whose band is worse than the number's own (`numberBand`), null when none is. Exactly then `band` is worse than `numberBand`.",
+          ),
+        bandSetterBand: z
+          .enum(["yellow", "red"])
+          .nullable()
+          .optional()
+          .describe(
+            "That pillar's own band. A sentence about the day uses the worse of this and `numberBand`, which is `band`.",
+          ),
+        bandSetterLine: z
+          .string()
+          .nullable()
+          .optional()
+          .describe(
+            "The line naming that pillar, worded in the response language. Shown under the score wherever the score is shown; null when there is no setter.",
+          ),
+        shortLabel: z
+          .string()
+          .optional()
+          .describe(
+            'The score\'s short name for a tile, from the score registry and worded in the response language ("Gesundheit", "Health"). Render it as is. Absent on older cached digests. Feature key `daily.scores-short-labels`.',
+          ),
       })
       .nullable()
       .describe(
@@ -172,6 +282,12 @@ export const dailyDigestResponse = z
           .describe(
             "`reaction` and `briefing` are cached model text; `signal` is the deterministic sentence about the day's strongest signal.",
           ),
+        language: z
+          .string()
+          .nullable()
+          .describe(
+            "v1.48.0 — the language `text` is in (a shipped locale code such as `en` or `pt-BR`), or null when the stored text predates the tag. A `reaction` lead is never in another language than `languages.response`.",
+          ),
       })
       .nullable()
       .describe(
@@ -189,6 +305,12 @@ export const dailyDigestResponse = z
           .string()
           .nullable()
           .describe("The top signal's delta, when it has one."),
+        language: z
+          .string()
+          .nullable()
+          .describe(
+            "v1.48.0 — the briefing's language, as `languages.briefing`.",
+          ),
       })
       .nullable()
       .describe(
@@ -198,7 +320,7 @@ export const dailyDigestResponse = z
       .array(todayFactSchema)
       .max(MAX_TODAY_FACTS)
       .describe(
-        `The Today overview: up to ${MAX_TODAY_FACTS} statements about the day in priority order (Rest Mode, medications taken today, an appointment today or tomorrow that is not already on the rail, last night's sleep, vitals against their personal range, cycle day), never padded. A fact about a switched-off module is absent. A narrow surface shows the first ${MAX_TODAY_FACTS_NARROW}. Additive since v1.40.`,
+        `The Today overview: up to ${MAX_TODAY_FACTS} statements about the day in priority order (Rest Mode, medications taken today counted against every dose scheduled for the local day (since v1.48.2; v1.48.0 and v1.48.1 counted only the doses due so far), or, before the first is due with nothing taken, when the next dose is (since v1.48.0), an appointment today or tomorrow that is not already on the rail, last night's sleep, vitals against their personal range, cycle day), never padded. A fact about a switched-off module is absent. A narrow surface shows the first ${MAX_TODAY_FACTS_NARROW}. Additive since v1.40.`,
       ),
     restMode: z
       .object({
@@ -220,6 +342,11 @@ export const dailyDigestResponse = z
     worthALook: z
       .array(priorityItemSchema)
       .describe("Bounded 0–3 rail items, never padded."),
+    asks: z
+      .array(dailyAskSchema)
+      .describe(
+        `What the start page asks today, in order, never padded. The rules keep it short and empty on most days, and then no ask card is shown. Render every row as delivered; do not re-rank, fold, drop or add rows. Every row has exactly two actions, the primary first. Additive since 1.50.`,
+      ),
     justIn: z
       .object({
         kind: z
@@ -250,11 +377,205 @@ export const dailyDigestResponse = z
       .describe(
         "The three AI capabilities the digest carries text or a card for: `briefing` (the lead and top signal), `coach` (the Coach check-in card, which opens the Coach) and `reactionLines` (the reaction line). Everything else in the digest is data.",
       ),
+    languages: z
+      .object({
+        response: z
+          .string()
+          .describe(
+            "The language of every text the server words itself on this request: `today`, `worthALook`, a `signal` lead and a deterministic `line`. On a Bearer request it is the app's `Accept-Language` when that names a shipped language, otherwise the account's language; in a browser, the locale cookie or the account's language.",
+          ),
+        briefing: z
+          .string()
+          .nullable()
+          .describe(
+            "The language of the stored briefing texts (`briefingLead`, `topSignal`, `signalLine`, a `briefing` lead). A briefing written in another language than `response` is not served at all; null when none is served or it predates the tag.",
+          ),
+        reaction: z
+          .string()
+          .nullable()
+          .describe(
+            "The language `reactionLine` is written in: the account's language, which it was generated in. When it differs from `response`, the lead does not use it; the app may show its own wording instead.",
+          ),
+      })
+      .describe(
+        "v1.48.0 — which language each text is in, so a client can tell stored model text in another language from text worded for this request. Model text is generated once per account, not per request.",
+      ),
   })
   .meta({
     id: "DailyDigest",
     description:
       "The one data spine of the daily-value system — composed from already-cached data, never a fresh AI call. Consumed by the Today surface, the daily push, and a future iOS widget.",
+  });
+
+/** A device's own score, under its vendor's name and on its vendor's scale. */
+export const deviceSourceValueSchema = z
+  .object({
+    source: z
+      .string()
+      .describe("The row's `MeasurementSource` (WHOOP, OURA, POLAR, ...)."),
+    label: z
+      .string()
+      .describe(
+        'The vendor\'s own name for the score, resolved server-side ("WHOOP Recovery", "Polar Nightly Recharge", "Oura sleep score").',
+      ),
+    value: z.number().describe("The value on the vendor's own scale."),
+    scaleMax: z
+      .number()
+      .describe(
+        "The top of that scale: 100, or 6 for Polar Nightly Recharge, which is stored rescaled and shown back on its own 1 to 6 scale.",
+      ),
+    measuredAt: z.string().describe("ISO-8601 instant of the row."),
+  })
+  .meta({
+    id: "DeviceSourceValue",
+    description:
+      "A score a device computed, shown under its own name. It carries no HealthLog band: the vendor's thresholds are not ours to colour.",
+  });
+
+const morningRingSchema = z
+  .object({
+    score: z
+      .number()
+      .int()
+      .nullable()
+      .describe("0 to 100; null when the value is not fresh."),
+    band: z
+      .enum(["green", "yellow", "red"])
+      .nullable()
+      .describe("Null when not fresh, and in Rest mode."),
+    fresh: z
+      .boolean()
+      .describe(
+        "Every counted input is from the reader's local today and the night is last night. Not fresh means no number, no band and no sentence about the score.",
+      ),
+    asOfDay: z
+      .string()
+      .nullable()
+      .describe("The local day (YYYY-MM-DD) the value rests on."),
+  })
+  .meta({ id: "DailyMorningRing" });
+
+const morningScoreSchema = z
+  .object({
+    shortLabel: z
+      .string()
+      .describe(
+        'The score\'s short name for the tile, from the score registry and worded in the response language ("Schlafscore", "Bereitschaft"). Render it as is. Feature key `daily.scores-short-labels`.',
+      ),
+    ring: morningRingSchema.describe(
+      "The ring as the cards carry it: no number when not fresh.",
+    ),
+    line: z
+      .string()
+      .nullable()
+      .describe(
+        "One line beside the ring, worded on the server: the night's time asleep, the heaviest pull on readiness, or when the last value was.",
+      ),
+    href: z.string().describe("The score's own page."),
+  })
+  .meta({ id: "DailyMorningScore" });
+
+const morningCardTitleKey = z
+  .enum(Object.values(MORNING_CARD_TITLE_KEYS))
+  .describe(
+    "Closed set of title message keys: `daily.morningCard.title.night` (Last night), `daily.morningCard.title.todayDifferent` (Different today), `daily.morningCard.title.toDo` (To do today). Glossary terms.",
+  );
+
+const morningCardSchema = z
+  .object({
+    kind: z
+      .enum([...MORNING_CARD_KINDS])
+      .describe(
+        "`night`: last night (sleep score ring only for last night, duration against the usual, the device's own sleep score). `today_different`: readiness, or the values outside their usual range today when there are any, never a reading the lead sentence already states (the lead wins; with nothing else outside, the card shows readiness).",
+      ),
+    titleKey: morningCardTitleKey,
+    title: z
+      .string()
+      .describe("The title worded in the response language (`lead.language`)."),
+    ring: morningRingSchema
+      .nullable()
+      .describe(
+        "The card's score ring; null when the card shows values instead.",
+      ),
+    lines: z
+      .array(
+        z.object({
+          text: z.string().describe("Localised, resolved server-side."),
+          href: z
+            .string()
+            .nullable()
+            .describe(
+              "The page of the metric the line names (a vital, the sleep score, readiness, a readiness contributor), or the Insights page when that metric has no page of its own. Null when the line names no metric (the night not in yet).",
+            ),
+        }),
+      )
+      .max(MAX_CARD_LINES)
+      .describe(`Up to ${MAX_CARD_LINES} short lines, never padded.`),
+    sourceValues: z
+      .array(deviceSourceValueSchema)
+      .describe("Device scores of the local today, newest per source."),
+    href: z.string().describe("Where the card leads."),
+  })
+  .meta({ id: "DailyMorningCard" });
+
+export const dailyMorningResponse = z
+  .object({
+    lead: z
+      .object({
+        rank: z
+          .number()
+          .int()
+          .min(0)
+          .max(MORNING_LEAD_KEYS.length - 1)
+          .describe(
+            "The rule that chose the sentence; 0 wins over 1 and so on.",
+          ),
+        key: z
+          .enum([...MORNING_LEAD_KEYS])
+          .describe(
+            "The rule by name: floor (a confirmed safety floor in the last 24 hours), rest_mode, coincident (two or more independent signals outside their usual range: blood pressure counts once, resting heart rate and pulse once, weight and glucose never), vital_outside, sleep_pending, source_quiet (first and second quiet day only), readiness (fresh, yellow or red), night_notable, in_range (today's values counted and all in range, or an ordinary night; while the Health score flags a pillar, its `band` below green, that pillar is named instead and the day is never called in range), planned, nothing.",
+          ),
+        text: z
+          .string()
+          .describe(
+            "One sentence, a finding and never advice, worded on the server from the day's own readings. No model text.",
+          ),
+        language: z.string().describe("The language `text` is in."),
+      })
+      .describe("The morning sentence."),
+    cards: z
+      .array(morningCardSchema)
+      .max(MORNING_CARD_KINDS.length)
+      .describe(
+        "Night first, then what is different today; a card without content is absent. The third card of the morning ('to do today') is `DailyDigest.worthALook` as delivered, with the digest's medications and cycle facts from `today`.",
+      ),
+    scores: z
+      .object({
+        sleep: morningScoreSchema
+          .nullable()
+          .describe(
+            "Last night's sleep score: fresh only for last night. Null when the sleep module is off or no sleep reaches this record.",
+          ),
+        readiness: morningScoreSchema
+          .nullable()
+          .describe(
+            "Today's readiness: fresh only when every input is from today. Null when the recovery module is off or there is none.",
+          ),
+      })
+      .describe(
+        "The start page's score tiles beside the Health score (`DailyDigest.score`). A tile whose score is null is not shown. Additive since 1.50.",
+      ),
+    toDo: z
+      .object({ titleKey: morningCardTitleKey, title: z.string() })
+      .describe(
+        "The title of the third card, which the morning does not carry: clients build it from the digest's rows.",
+      ),
+    generatedAt: z.string().describe("ISO-8601 instant the morning was read."),
+  })
+  .meta({
+    id: "DailyMorning",
+    description:
+      "The morning read on the start page: one true sentence chosen by fixed rules and up to two cards. Data, never model text; no module or AI gate. The third card, 'To do today', is built by the client from `GET /api/daily/digest`: the medications fact and the cycle day from `today`, and the rows of `worthALook`. It replaces the separate 'Worth a look' list wherever the morning is shown, so those rows are never rendered twice. Every text is worded on the server in one language: on a Bearer request the `Accept-Language` when it names a shipped language, otherwise the account's language; in a browser, the locale cookie or the account's language. `lead.language` names it.",
   });
 
 export const dailyPaths: NonNullable<ZodOpenApiObject["paths"]> = {
@@ -270,6 +591,29 @@ export const dailyPaths: NonNullable<ZodOpenApiObject["paths"]> = {
           content: {
             "application/json": {
               schema: dataEnvelope(dailyDigestResponse, "DailyDigestEnvelope"),
+            },
+          },
+        },
+        ...recordRefusal(),
+        ...stdResponses,
+      },
+    },
+  },
+  "/api/daily/morning": {
+    get: {
+      tags: ["Insights"],
+      summary: "The morning read",
+      description:
+        "One sentence about the day, chosen by fixed rules from the day's own readings, and up to two cards (last night, what is different today). Readiness and the sleep score appear only when fresh: a value resting on older readings carries no number, no band and no sentence. Device scores carry their vendor's name and scale and no band. No provider call, no module gate, no AI gate. Same scope as `/api/daily/digest`. Cookie or Bearer auth; a Bearer request's `Accept-Language` words the texts.",
+      responses: {
+        "200": {
+          description: "The morning read.",
+          content: {
+            "application/json": {
+              schema: dataEnvelope(
+                dailyMorningResponse,
+                "DailyMorningEnvelope",
+              ),
             },
           },
         },

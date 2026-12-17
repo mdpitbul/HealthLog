@@ -11,7 +11,8 @@
  * `range` always names its own (the query schema requires both ends). The
  * notable days of an `all` window are computed over its last three years at
  * most: an extreme is "the highest for at least three months", and older
- * history is what the comparison reads, not what it marks.
+ * history is what the comparison reads, not what it marks. A run of
+ * extremes (a value that keeps falling) is sent once, at its peak.
  */
 import { MeasurementType as MeasurementTypes } from "@/generated/prisma/enums";
 import type { MeasurementType } from "@/generated/prisma/enums";
@@ -28,7 +29,7 @@ import {
   type TimelineResponse,
   type TimelineZoom,
 } from "@/lib/day/contract";
-import { loadNotableRange } from "@/lib/day/notable";
+import { extremeRunPeaks, loadNotableRange } from "@/lib/day/notable";
 import { measurementTypeVisible } from "@/lib/day/sections";
 import { prisma } from "@/lib/db";
 import { listLiveMeasurementTypes } from "@/lib/measurements/live-types";
@@ -50,7 +51,10 @@ import {
   loadSymptomSeries,
 } from "@/lib/timeline/symptom-series";
 import { daysBetweenDateKeys, shiftDateKey, userDayKey } from "@/lib/tz/format";
-import { EVENT_MEASUREMENT_TYPES } from "@/lib/validations/measurement";
+import {
+  EVENT_MEASUREMENT_TYPES,
+  STATE_MEASUREMENT_TYPES,
+} from "@/lib/validations/measurement";
 
 /** The series sent when the request names none. */
 export const DEFAULT_TIMELINE_SERIES: readonly MeasurementType[] = [
@@ -202,6 +206,7 @@ export async function loadAvailableSeries(args: {
     ...types.filter(
       (type) =>
         !EVENT_MEASUREMENT_TYPES.has(type) &&
+        !STATE_MEASUREMENT_TYPES.has(type) &&
         measurementTypeVisible(type, access.modules),
     ),
     ...(mood ? [MOOD_SERIES_KEY] : []),
@@ -369,6 +374,7 @@ export async function loadTimeline(args: {
     availableLabs,
     symptomSeries,
     availableSymptoms,
-    notable: notable.map(({ date, kind }) => ({ date, kind })),
+    // One line per run of extremes, at its peak (`extremeRunPeaks`).
+    notable: extremeRunPeaks(notable).map(({ date, kind }) => ({ date, kind })),
   };
 }

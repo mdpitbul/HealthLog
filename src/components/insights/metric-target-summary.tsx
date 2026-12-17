@@ -97,8 +97,13 @@ interface TargetsResponse {
 /**
  * Map each insights category slug to the target `type` the route emits.
  * Slugs without a numeric target (HRV, oxygen saturation, body
- * temperature, active energy, workouts, resting HR) are absent — the
+ * temperature, active energy, workouts, raw pulse) are absent — the
  * component renders nothing for them, so the sub-page collapses cleanly.
+ *
+ * The `PULSE` card carries the resting pulse (its label says so and its
+ * band is the CDC/NCHS resting percentile), so it belongs to the resting
+ * pulse page. On the raw pulse page, which charts every reading including
+ * workouts, its current value is a different number from the page's own.
  *
  * Blood glucose is the one slug that fans out to several target types:
  * the route emits one card per logged context, so the summary renders a
@@ -108,7 +113,7 @@ const SLUG_TO_TARGET_TYPE: Record<string, string> = {
   "blood-pressure": "BLOOD_PRESSURE",
   weight: "WEIGHT",
   bmi: "BMI",
-  pulse: "PULSE",
+  "resting-pulse": "PULSE",
   sleep: "SLEEP_DURATION",
   mood: "MOOD_SCORE",
   medications: "MEDICATION_COMPLIANCE",
@@ -132,7 +137,6 @@ interface MetricTargetSummaryProps {
 }
 
 export function MetricTargetSummary({ slug }: MetricTargetSummaryProps) {
-  const { t } = useTranslations();
   const { isAuthenticated } = useAuth();
 
   const isGlucose = slug === "blood-glucose";
@@ -150,8 +154,8 @@ export function MetricTargetSummary({ slug }: MetricTargetSummaryProps) {
   if ((!targetType && !isGlucose) || !data) return null;
 
   // Glucose: one panel per logged context, converting the canonical
-  // mg/dL values to the user's display unit. The route's per-context
-  // labels are i18n keys, so resolve them.
+  // mg/dL values to the user's display unit. The route words each label
+  // in the reader's language.
   if (isGlucose) {
     // The payload stays canonical mg/dL here; each panel converts through
     // the shared target adapter, which owns the glucose unit as it owns
@@ -159,11 +163,9 @@ export function MetricTargetSummary({ slug }: MetricTargetSummaryProps) {
     const glucoseUnit = resolveGlucoseUnit(data.profile?.glucoseUnit ?? null);
     const panels = GLUCOSE_TARGET_TYPES.map((type) =>
       data.targets.find((entry) => entry.type === type),
-    )
-      .filter(
-        (entry): entry is TargetItem => entry != null && entry.range != null,
-      )
-      .map((entry) => ({ ...entry, label: t(entry.label) }));
+    ).filter(
+      (entry): entry is TargetItem => entry != null && entry.range != null,
+    );
 
     if (panels.length === 0) return null;
 
@@ -361,9 +363,7 @@ function TargetReferencePanel({
           }
         />
         {heading ? (
-          <p className="text-muted-foreground text-xs font-medium tracking-[0.06em] uppercase">
-            {heading}
-          </p>
+          <p className="text-muted-foreground text-xs font-medium">{heading}</p>
         ) : null}
       </CardHeader>
       <CardContent className="space-y-3">

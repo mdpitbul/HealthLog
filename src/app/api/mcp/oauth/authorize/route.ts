@@ -23,6 +23,10 @@
  * port-agnostic loopback tolerance). Errors are returned directly (never
  * redirected to an unvalidated URI) so the endpoint is not an open redirector.
  */
+import {
+  readDays,
+  REFRESH_TOKEN_MAX_LIFETIME,
+} from "@/lib/auth/session-lifetime";
 import { randomUUID } from "node:crypto";
 
 import { NextRequest } from "next/server";
@@ -31,6 +35,7 @@ import { z } from "zod/v4";
 import { annotate } from "@/lib/logging/context";
 import { refuseOAuthOnKeyMismatch } from "@/lib/boot/key-mismatch-refusal";
 import { withBackgroundEvent } from "@/lib/logging/background";
+import { applyApiCachePolicy } from "@/lib/http/api-cache-policy";
 import { auditLog } from "@/lib/auth/audit";
 import { getSession } from "@/lib/auth/session";
 import { assertRecentCookieProof } from "@/lib/api-handler";
@@ -49,6 +54,7 @@ import { redirectUriAllowed, resolveClient } from "@/lib/mcp/oauth/clients";
 import { isValidChallenge } from "@/lib/mcp/oauth/pkce";
 import { signArtifact } from "@/lib/mcp/oauth/artifacts";
 import { withAuthorizeCsp } from "@/lib/mcp/oauth/consent-csp";
+import { ownRecord } from "@/lib/own-key";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -149,9 +155,9 @@ function grantScope(requested: string | undefined): string {
 interface ValidatedRequest {
   clientId: string;
   clientName: string;
-  /** The VERIFIED client origin shown on the consent screen (L1). */
+  /** The VERIFIED client origin shown on the consent screen. */
   clientOrigin: string;
-  /** Registration provenance — drives the trust label on consent (L1). */
+  /** Registration provenance — drives the trust label on consent. */
   clientSource: "cimd" | "dcr";
   redirectUri: string;
   codeChallenge: string;
@@ -336,25 +342,29 @@ async function surfaceAvailable(): Promise<boolean> {
 /**
  * Every response from this route carries the route's own CSP; the proxy leaves
  * this path alone (see `consent-csp.ts`). A response that already set one, the
- * consent page with its validated redirect origin, keeps it.
+ * consent page with its validated redirect origin, keeps it. It also carries
+ * the API cache posture `apiHandler` gives every other route, which this one
+ * cannot use (its errors are RFC-shaped).
  */
-function ensureAuthorizeCsp(response: Response): Response {
-  return response.headers.has("content-security-policy")
+function finishAuthorizeResponse(response: Response): Response {
+  const out = response.headers.has("content-security-policy")
     ? response
     : withAuthorizeCsp(response);
+  applyApiCachePolicy(out.headers);
+  return out;
 }
 
 export async function GET(request: NextRequest): Promise<Response> {
   // The boot key check refused this process: no grant is issued or stored.
   const refusal = refuseOAuthOnKeyMismatch();
-  if (refusal) return ensureAuthorizeCsp(refusal);
-  return ensureAuthorizeCsp(await authorizeGet(request));
+  if (refusal) return finishAuthorizeResponse(refusal);
+  return finishAuthorizeResponse(await authorizeGet(request));
 }
 
 export async function POST(request: NextRequest): Promise<Response> {
   const refusal = refuseOAuthOnKeyMismatch();
-  if (refusal) return ensureAuthorizeCsp(refusal);
-  return ensureAuthorizeCsp(await authorizePost(request));
+  if (refusal) return finishAuthorizeResponse(refusal);
+  return finishAuthorizeResponse(await authorizePost(request));
 }
 
 async function authorizeGet(request: NextRequest): Promise<Response> {
@@ -431,6 +441,12 @@ async function authorizeGet(request: NextRequest): Promise<Response> {
     // Document text is named on its own because it is the widest thing a
     // connection can read (v1.39.3: search and fetch reach it).
     const readSummary = `<p>What it can read: your measurements, medications, lab values, visits and procedures, conditions and vaccinations, and your stored documents, including the text of your stored documents that HealthLog has indexed. It never receives the files themselves. A document you held back from AI reading is shared by its title and details only, without its text. Anything in a module you have switched off is not shared.</p>`;
+    // How long the grant lasts, before the person clicks Allow. Without
+    // `offline_access` there is no connection, only an hour's access token.
+    const lasting = v.scope.split(/\s+/).includes("offline_access");
+    const durationSummary = lasting
+      ? `<p>How long: until you revoke it under Settings, and at most ${readDays(REFRESH_TOKEN_MAX_LIFETIME)} days. After that the application asks you again.</p>`
+      : `<p>How long: one hour. The application asks you again after that.</p>`;
     // The one response whose form may lead off-origin: allow exactly the
     // redirect URI `validate()` just matched against the resolved client.
     return withAuthorizeCsp(
@@ -444,6 +460,7 @@ async function authorizeGet(request: NextRequest): Promise<Response> {
         <p>Scope: <code>${htmlEscape(v.scope)}</code></p>
         ${accessSummary}
         ${readSummary}
+        ${durationSummary}
         <form method="POST" action="/api/mcp/oauth/authorize">
           ${hidden("response_type", "code")}
           ${hidden("client_id", v.clientId)}
@@ -562,7 +579,7 @@ async function authorizePost(request: NextRequest): Promise<Response> {
     }
 
     const form = await request.formData();
-    const params: Record<string, string | undefined> = {};
+    const params = ownRecord<string | undefined>();
     for (const key of [
       "response_type",
       "client_id",
@@ -629,7 +646,7 @@ async function authorizePost(request: NextRequest): Promise<Response> {
         sub: session.user.id,
         client_id: v.clientId,
         // Carried so the token endpoint can label the persistent connection
-        // (H2) without re-resolving the client.
+        //  without re-resolving the client.
         client_name: v.clientName,
         redirect_uri: v.redirectUri,
         code_challenge: v.codeChallenge,

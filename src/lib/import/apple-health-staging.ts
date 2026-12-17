@@ -43,11 +43,11 @@ export const STAGING_MAX_AGE_MS = ACTIVE_IMPORT_MAX_AGE_MS;
 
 /**
  * The names the kick-offs and the extractors give their temp files: the
- * uploads, the extracted Apple Health XML and the extracted Health Connect
- * database.
+ * uploads (Apple Health, Health Connect, an activity FIT file), the extracted
+ * Apple Health XML and the extracted Health Connect database.
  */
 const STAGING_NAME =
-  /^healthlog-(?:apple-health-import|admin-apple-health-import|health-connect-import|upload)-[0-9a-f-]{36}\.bin$|^healthlog-import-[0-9a-f]{24}\.xml$|^healthlog-hc-import-[0-9a-f]{24}\.db$/;
+  /^healthlog-(?:apple-health-import|admin-apple-health-import|health-connect-import|fit-import|gadgetbridge-import|fhir-bundle-import|upload)-[0-9a-f-]{36}\.bin$|^healthlog-import-[0-9a-f]{24}\.xml$|^healthlog-hc-import-[0-9a-f]{24}\.db$/;
 
 /** An extracted file (as opposed to an upload) a running import reads. */
 const EXTRACTED_NAME = /\.(?:xml|db)$/;
@@ -62,6 +62,19 @@ export const IMPORT_BUSY_CODE = "import.apple_health.busy";
 /** The message that goes with {@link IMPORT_BUSY_CODE}, whichever import runs. */
 export const IMPORT_BUSY_MESSAGE =
   "An import is already running for this account. Wait for it to finish, then upload again.";
+
+/**
+ * The one rule for "this account has an import running", of any kind. The
+ * create below refuses a second import on it, and the status reads publish
+ * it, so a client waits on a read instead of sending its file again.
+ */
+export function activeImportWhere(userId: string, now: Date) {
+  return {
+    userId,
+    status: { in: [...ACTIVE_IMPORT_STATUSES] },
+    startedAt: { gte: new Date(now.getTime() - ACTIVE_IMPORT_MAX_AGE_MS) },
+  } satisfies Prisma.ImportJobWhereInput;
+}
 
 export type CreateImportJobResult =
   { created: { id: string } } | { busy: { id: string; status: string } };
@@ -78,11 +91,7 @@ export async function createImportJobUnlessBusy(
   return prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`apple-health-import:${data.userId}`}))`;
     const running = await tx.importJob.findFirst({
-      where: {
-        userId: data.userId,
-        status: { in: [...ACTIVE_IMPORT_STATUSES] },
-        startedAt: { gte: new Date(now.getTime() - ACTIVE_IMPORT_MAX_AGE_MS) },
-      },
+      where: activeImportWhere(data.userId, now),
       orderBy: { startedAt: "desc" },
       select: { id: true, status: true },
     });

@@ -10,9 +10,10 @@
  * `baselines/` with its current length. From here:
  *
  *   - a new file or function over the cap fails;
- *   - a baselined one that grows past its recorded length fails. If the
- *     growth is deliberate, raising the number is a hand edit of the JSON in
- *     a reviewed change, with the reason in the PR;
+ *   - a baselined one that grows past its recorded length fails. The number
+ *     is never raised to let it through: a pull request that raises an entry,
+ *     or adds one for a file its base already has, fails the `baselines` job
+ *     in .github/workflows/migration-immutability.yml. Split the file instead;
  *   - a baselined one that shrank by more than the slack (or fell under the
  *     cap) fails until the lower number is written back with
  *     `RATCHET_WRITE=1 pnpm vitest run src/__tests__/source-size-ratchet.test.ts`.
@@ -57,6 +58,7 @@ const CATALOGS: Readonly<Record<string, string>> = {
   "lib/measurements/apple-health-mapping.ts":
     "the HealthKit identifier mapping table",
   "lib/labs/biomarker-catalog.ts": "the biomarker catalogue",
+  "lib/nutrients/catalog.ts": "the nutrient catalog, one entry per code",
   "app/privacy/page.tsx":
     "legal copy rendered as React text, one long static component",
 };
@@ -93,10 +95,10 @@ describe("source size ratchet", () => {
     expect(m.files).toBeGreaterThan(3000);
     expect(m.functionsSeen).toBeGreaterThan(20_000);
     // The floor follows the ratchet down: 115 files sat over the cap before
-    // the large-component splits, 96 after. It guards the matcher, so it sits
+    // the large-component splits, 96 after, 78 after the next. It guards the matcher, so it sits
     // under the real count, not at it.
-    requireFloor("files over the cap", Object.keys(m.fileLines), 80);
-    requireFloor("functions over the cap", Object.keys(m.functionLines), 300);
+    requireFloor("files over the cap", Object.keys(m.fileLines), 70);
+    requireFloor("functions over the cap", Object.keys(m.functionLines), 280);
   });
 
   it(`no file over ${FILE_CAP} lines grows, and none is added`, () => {

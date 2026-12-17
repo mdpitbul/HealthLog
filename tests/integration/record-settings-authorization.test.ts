@@ -44,7 +44,13 @@ describe("record settings authorization", () => {
       kind: "managed-guardian",
       guardianWritable: false,
     });
-    expect(classifySettingsDestination("ai").kind).toBe("unavailable");
+    // #1403: the AI page holds a managed profile's automatic-reading switch,
+    // a guardian write; a page with nothing of the profile's stays closed.
+    expect(classifySettingsDestination("ai")).toMatchObject({
+      kind: "managed-guardian",
+      guardianWritable: true,
+    });
+    expect(classifySettingsDestination("environment").kind).toBe("unavailable");
     expect(classifySettingsDestination("unknown-settings-path").kind).toBe(
       "unavailable",
     );
@@ -76,9 +82,13 @@ describe("record settings authorization", () => {
     expect(route).toContain("record-settings.${family}.update");
     expect(route).toContain("userId: access.recordId");
     expect(route).toContain("actorUserId: access.actorId");
-    expect(route).toContain("details: { changed }");
+    // The audit row names what changed; a family may add closed-vocabulary
+    // facts beside it (the AI source and chain kind), never an identifier.
+    expect(route).toContain("details: { changed, ...auditExtra }");
     expect(route).not.toContain("details: { recordId:");
-    expect(route).toContain("invalidateUserMedications(access.recordId, {");
+    // The zone and identity refresh is the one every writer of these fields
+    // shares (medication day grid, zone cache, supplement recompute).
+    expect(route).toContain("afterIdentityFieldsChanged(access.recordId, {");
     // The module write is one record-keyed function shared with the setup
     // flow's derivation; the health-score invalidation lives there, so the
     // route must call it with the record and the helper must still invalidate.
@@ -94,9 +104,14 @@ describe("record settings authorization", () => {
     expect(route).toContain(
       "effective: getAllEffectiveRanges(record, overrides)",
     );
-    expect(route).toContain("invalidateUserProfile(access.recordId)");
+    // The thresholds write lives in `patchThresholdsSettings(recordId, ...)`,
+    // called with `access.recordId`; the profile cache drops after it.
+    expect(route).toContain(
+      "patchThresholdsSettings(\n            access.recordId,",
+    );
+    expect(route).toContain("invalidateUserProfile(recordId)");
     expect(
-      route.lastIndexOf("invalidateUserProfile(access.recordId)"),
+      route.lastIndexOf("invalidateUserProfile(recordId)"),
     ).toBeGreaterThan(
       route.indexOf("data: { thresholdsJson: toJson(overrides) }"),
     );

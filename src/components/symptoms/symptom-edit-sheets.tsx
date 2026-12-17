@@ -145,7 +145,7 @@ export function EditSymptomEventSheet({
         />
         <FieldGroup
           htmlFor="symptom-event-occurred-at"
-          label={t("symptoms.entry.when")}
+          label={t("measurements.timestamp")}
         >
           <DateTimeField
             id="symptom-event-occurred-at"
@@ -163,14 +163,8 @@ export function EditSymptomEventSheet({
         />
         <FieldGroup
           htmlFor="symptom-event-note"
-          label={
-            <>
-              {t("symptoms.entry.note")}
-              <span className="text-muted-foreground ml-1 font-normal">
-                ({t("common.optional")})
-              </span>
-            </>
-          }
+          label={t("common.note")}
+          optional
         >
           <Input
             id="symptom-event-note"

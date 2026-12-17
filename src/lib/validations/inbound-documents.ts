@@ -23,7 +23,9 @@
  *   - `inboundConfirmSchema` — the approve/reject decisions. No `userId` field;
  *     it is always narrowed from the session.
  */
+import type { AiJobFailureDto } from "@/lib/ai/job-failure/types";
 import { z } from "zod/v4";
+import { dateOnlyDayKey } from "@/lib/validations/date-only";
 import { locales } from "@/lib/i18n/config";
 import { LAB_UNIT_DESCRIPTION } from "@/lib/labs/dimensionless";
 import {
@@ -37,11 +39,23 @@ import {
 } from "@/lib/documents/inbound-constants";
 import type { AiCapabilityState } from "@/lib/ai/capabilities/types";
 import { OCR_MAX_ROWS } from "@/lib/validations/labs-ocr";
+import {
+  DOCUMENT_UPLOAD_SOURCE_SYSTEMS,
+  type DocumentSourceSystemValue,
+} from "@/lib/validations/document-source-systems";
+import type {
+  DocumentEncounterLinkDto,
+  DocumentVaccinationLinkDto,
+} from "@/lib/documents/document-link-dtos";
 
-// The constants and label lists a client needs live in a zod-free module, so
-// a component that wants the list of document kinds does not pull the schema
-// library into its route. Re-exported here for the server code that already
-// imports them from the schema module.
+export type {
+  DocumentEncounterLinkDto,
+  DocumentVaccinationLinkDto,
+} from "@/lib/documents/document-link-dtos";
+
+// The constants and label lists a client needs live in a zod-free module, so a
+// component does not pull the schema library into its route; re-exported here
+// for the server code that imports them from the schema module.
 export {
   INBOUND_DOCUMENT_KINDS,
   MAX_COACH_ATTACHMENTS,
@@ -74,10 +88,8 @@ export const INBOUND_FACT_TYPES = [
 export type InboundFactType = (typeof INBOUND_FACT_TYPES)[number];
 
 /**
- * Narrow the free-String DB `source` column to the DTO union, or `null` for an
- * absent / unrecognised value. The column is a free String server-side (adding
- * a source needs no migration) so the read path guards it before it hits the
- * contract.
+ * Narrow the free-String DB `source` column (a new source needs no migration)
+ * to the DTO union, or `null` for an absent or unrecognised value.
  */
 export function toContentIndexSource(
   source: string | null | undefined,
@@ -120,6 +132,7 @@ export const DOCUMENT_INDEX_OUTCOMES = [
   "provider-error",
   "pdf-needs-anthropic",
   "empty-transcription",
+  "ocr-failed",
 ] as const;
 export type DocumentIndexOutcomeValue =
   (typeof DOCUMENT_INDEX_OUTCOMES)[number];
@@ -242,7 +255,7 @@ export interface ExtractedFactDto {
   committedRecordId: string | null;
   committedRecordType: string | null;
   /**
-   * v1.43 (D1223), pending OBSERVATION facts only — the marker the label
+   * v1.43, pending OBSERVATION facts only — the marker the label
    * resolves to and how, or up to three markers to choose from.
    */
   biomarkerId?: string | null;
@@ -275,42 +288,6 @@ export interface DocumentLinkedProcedureDto {
   bodySite: string | null;
   laterality: "LEFT" | "RIGHT" | "BOTH" | null;
   practitionerName: string | null;
-}
-
-/**
- * One visit link on a document DTO — "this letter belongs to that appointment".
- *
- * Carries the visit's KIND as the enum constant rather than a rendered name.
- * A condition's label is the person's own words and reads the same in every
- * language; a visit kind is one of eight closed values whose human name the
- * reader's own bundle owns, so publishing the constant is what lets a German
- * reader and an English one each see it named correctly. The date and the id
- * are resolved server-side as usual.
- */
-export interface DocumentEncounterLinkDto {
-  encounterId: string;
-  /** `ROUTINE` | `ACUTE` | … — the client renders the name. */
-  kind: string;
-  /** ISO-8601 instant of the visit. */
-  occurredAt: string | null;
-}
-
-/**
- * One vaccination link on a document detail DTO — "this page records that
- * dose".
- *
- * `catalogSlug` is the catalogue entry when this release still knows the
- * dose's slug, so the reader's own bundle names it
- * (`vaccinations.catalog.<slug>`); `null` is the signal to show
- * `vaccineName`, the person's own wording. The same degrade the vaccination
- * DTO's `catalogEntry: null` carries.
- */
-export interface DocumentVaccinationLinkDto {
-  vaccinationId: string;
-  /** ISO-8601 instant of the dose (UTC midnight — a Pass carries dates). */
-  occurredAt: string | null;
-  catalogSlug: string | null;
-  vaccineName: string | null;
 }
 
 /** The document DTO (list + detail). */
@@ -376,6 +353,14 @@ export interface InboundDocumentDto {
    */
   sourceSystem: DocumentSourceSystemValue | null;
   sourceId: string | null;
+  /**
+   * #1394 — the document's page in the Paperless-ngx or Papra archive the
+   * owner has connected, built on the server from that connection
+   * (`src/lib/documents/source-url.ts`). Null for anyone but the owner acting
+   * on their own record, and whenever the connection, the id or the
+   * operator's origin list does not support a link.
+   */
+  sourceUrl: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -405,6 +390,8 @@ export interface InboundDocumentDetailDto extends InboundDocumentDto {
   summaryState: DocumentSummaryStateValue;
   /** The staged facts may leave part of the document out (last extraction). */
   extractionIncomplete: boolean;
+  /** #1404 — why background AI work on it stopped, per kind, newest first. */
+  aiFailures: AiJobFailureDto[];
 }
 
 // ─── Edit (correction before approval) ─────────────────────────────────────
@@ -419,9 +406,7 @@ const optText = (max: number) =>
     .optional()
     .transform((v) => (v === "" ? null : v));
 const optCode = z.enum(INBOUND_CODE_SYSTEMS).nullable().optional();
-const isoDate = z
-  .string()
-  .regex(/^\d{4}-\d{2}-\d{2}$/u, "Expected a YYYY-MM-DD date")
+const isoDate = dateOnlyDayKey("Expected a YYYY-MM-DD date")
   .nullable()
   .optional();
 
@@ -516,7 +501,7 @@ export const inboundConfirmSchema = z.object({
         factId: z.string().trim().min(1).max(40),
         action: z.enum(["approve", "reject"]),
         /**
-         * v1.43 (D1223), OBSERVATION only — the marker the person chose for
+         * v1.43, OBSERVATION only — the marker the person chose for
          * the fact; the reading is filed under it whatever the label says.
          * An id that is not one of the record's markers fails the fact with
          * `observation.unknownBiomarker`.
@@ -562,9 +547,7 @@ export type InboundStoredExtractInput = z.infer<
 // ─── Library: store / edit / list ──────────────────────────────────────────
 
 /** A bare YYYY-MM-DD date string (no time component). */
-const isoDateString = z
-  .string()
-  .regex(/^\d{4}-\d{2}-\d{2}$/u, "Expected a YYYY-MM-DD date");
+const isoDateString = dateOnlyDayKey("Expected a YYYY-MM-DD date");
 
 export const DOCUMENT_TITLE_MAX = 200;
 
@@ -613,24 +596,13 @@ const vaccinationIdList = z
  * becoming a second trip. No `userId` field; it is always narrowed from the
  * session.
  */
-/**
- * v1.39.2 (#1038) — the systems an imported document can say it came from.
- * Closed on purpose: the detail sheet names each one, and a free string here
- * would be a label the person never chose rendered as if HealthLog vouched for
- * it. OTHER covers any importer that is neither.
- */
-export const DOCUMENT_SOURCE_SYSTEMS = ["PAPERLESS", "PAPRA", "OTHER"] as const;
-export type DocumentSourceSystemValue =
-  (typeof DOCUMENT_SOURCE_SYSTEMS)[number];
-
-/** Narrow a stored `sourceSystem` string to the closed set (null otherwise). */
-export function toDocumentSourceSystem(
-  value: string | null | undefined,
-): DocumentSourceSystemValue | null {
-  return (DOCUMENT_SOURCE_SYSTEMS as readonly string[]).includes(value ?? "")
-    ? (value as DocumentSourceSystemValue)
-    : null;
-}
+// The source-system vocabulary lives in `./document-source-systems`.
+export {
+  DOCUMENT_SOURCE_SYSTEMS,
+  DOCUMENT_UPLOAD_SOURCE_SYSTEMS,
+  toDocumentSourceSystem,
+  type DocumentSourceSystemValue,
+} from "@/lib/validations/document-source-systems";
 
 /** Max length of an imported document's id in its source system. */
 export const DOCUMENT_SOURCE_ID_MAX = 128;
@@ -685,7 +657,7 @@ export const documentSourceInstanceSchema = z
  * the body, and the lookup route's query. Both halves required.
  */
 export const documentSourceKeySchema = z.object({
-  sourceSystem: z.enum(DOCUMENT_SOURCE_SYSTEMS),
+  sourceSystem: z.enum(DOCUMENT_UPLOAD_SOURCE_SYSTEMS),
   sourceId: documentSourceIdSchema,
   /** Optional: without it the key matches any instance of the system. */
   sourceInstance: documentSourceInstanceSchema.optional(),
@@ -699,11 +671,8 @@ export const documentCreateSchema = z
     episodeIds: episodeIdList.optional(),
     encounterIds: encounterIdList.optional(),
     /** Where an imported document came from (provenance, shown on detail). */
-    sourceSystem: z.enum(DOCUMENT_SOURCE_SYSTEMS).optional(),
-    /**
-     * The document's id in `sourceSystem`. Printable ASCII only: it is a key,
-     * not prose, and it is echoed on the detail sheet.
-     */
+    sourceSystem: z.enum(DOCUMENT_UPLOAD_SOURCE_SYSTEMS).optional(),
+    /** The document's id in `sourceSystem` (see `documentSourceIdSchema`). */
     sourceId: documentSourceIdSchema.optional(),
     /**
      * v1.39.3 — which instance of `sourceSystem` (its origin). Optional; a
@@ -974,7 +943,7 @@ export type DocumentChatHistoryQuery = z.infer<
   typeof documentChatHistoryQuerySchema
 >;
 
-// ─── Fenced multi-document coach chat (S7) ──────────────────────────────────
+// ─── Fenced multi-document coach chat ──────────────────────────────────
 
 /**
  * Request body for `POST /api/insights/chat/fenced`. `.strict()` — the schema

@@ -41,6 +41,10 @@ import {
   anamnesisNarrativeFromReportData,
   anamnesisObservationsFromReportData,
   conditionsFromReportData,
+  seizureBundleResources,
+  seizureCompositionSection,
+  imagingCompositionSection,
+  imagingReportsFromReportData,
   medicationStatementsFromReportData,
   medicationAdministrationsFromReportData,
 } from "@/lib/fhir/resources";
@@ -137,14 +141,14 @@ function withResolvedReferences<T>(
   }
   if (value === null || typeof value !== "object") return value;
 
-  const out: Record<string, unknown> = {};
-  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-    out[key] =
+  return Object.fromEntries(
+    Object.entries(value as Record<string, unknown>).map(([key, child]) => [
+      key,
       key === "reference" && typeof child === "string"
         ? (urnByReference.get(child) ?? child)
-        : withResolvedReferences(child, urnByReference);
-  }
-  return out as T;
+        : withResolvedReferences(child, urnByReference),
+    ]),
+  ) as T;
 }
 
 /** True for an Observation the vital-signs panel may legitimately claim. */
@@ -185,6 +189,8 @@ export function buildFhirDocumentBundle(
   const allergyRefs: FhirReference[] = [];
   const familyHistoryRefs: FhirReference[] = [];
   const coverageRefs: FhirReference[] = [];
+  const seizureRefs: FhirReference[] = [];
+  const imagingRefs: FhirReference[] = [];
 
   /**
    * Mint the entry identity. `fullUrl` is a fresh RFC-4122 UUID per entry —
@@ -269,7 +275,7 @@ export function buildFhirDocumentBundle(
   // no route module lies. The PDF carries the visits; the Bundle does not, and
   // a reader who notices the gap should find this comment rather than a bug.
   //
-  // No vaccinations either, on the same terms (v1.37.20, A6-21). FHIR has
+  // No vaccinations either, on the same terms. FHIR has
   // `Immunization` and the model would map cleanly, but a resource type in
   // the Bundle without its REST route module and capability entry is the
   // exact half-shipped state the visits paragraph refuses; emitting it is a
@@ -295,6 +301,18 @@ export function buildFhirDocumentBundle(
   for (const encounter of encounters) {
     push(encounter);
     encounterRefs.push({ reference: `Encounter/${encounter.id}` });
+  }
+
+  // --- The seizure diary (#1368; opt-in; never a Condition) ------------
+  for (const resource of seizureBundleResources(data)) {
+    push(resource);
+    seizureRefs.push({ reference: `${resource.resourceType}/${resource.id}` });
+  }
+
+  // --- A DiagnosticReport per imaging exam (#1672) -----------------------
+  for (const report of imagingReportsFromReportData(data)) {
+    push(report);
+    imagingRefs.push({ reference: `DiagnosticReport/${report.id}` });
   }
 
   // --- AllergyIntolerance per recorded allergy (v1.25) -------------------
@@ -456,6 +474,8 @@ export function buildFhirDocumentBundle(
             },
           ]
         : []),
+      ...seizureCompositionSection(seizureRefs),
+      ...imagingCompositionSection(imagingRefs),
       // v1.25 — structured allergy records (AllergyIntolerance). Present only
       // when the account recorded at least one allergy.
       ...(allergyRefs.length > 0

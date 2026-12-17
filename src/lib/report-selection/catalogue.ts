@@ -49,9 +49,11 @@ export type StructuredLeafId =
   | "WORKOUTS"
   | "ALLERGIES"
   | "ILLNESS_EPISODES"
+  | "SEIZURES"
   | "VISITS"
   | "SURGICAL_HISTORY"
   | "IMMUNIZATIONS"
+  | "IMAGING_EXAMS"
   | "FAMILY_HISTORY"
   | "MOOD"
   | "CYCLE"
@@ -72,6 +74,7 @@ export const REPORT_GROUP_ORDER = [
   "environment",
   "glucose",
   "labs",
+  "imaging",
   "medications",
   "history",
   "sensitive",
@@ -103,6 +106,10 @@ export const MEASUREMENT_LEAF_GROUP: Record<MeasurementType, ReportGroupId> = {
   PULSE: "vitals",
   OXYGEN_SATURATION: "vitals",
   RESPIRATORY_RATE: "vitals",
+  FEV1: "vitals",
+  FVC: "vitals",
+  PEAK_EXPIRATORY_FLOW: "vitals",
+  INHALER_USAGE: "vitals",
   BODY_TEMPERATURE: "vitals",
   PAIN_NRS: "vitals",
 
@@ -122,6 +129,8 @@ export const MEASUREMENT_LEAF_GROUP: Record<MeasurementType, ReportGroupId> = {
   IRREGULAR_RHYTHM_NOTIFICATION: "cardio",
   HIGH_HEART_RATE_EVENT: "cardio",
   LOW_HEART_RATE_EVENT: "cardio",
+  HYPERTENSION_EVENT: "cardio",
+  LOW_CARDIO_FITNESS_EVENT: "cardio",
   AFIB_BURDEN: "cardio",
 
   // ── body ──
@@ -145,6 +154,7 @@ export const MEASUREMENT_LEAF_GROUP: Record<MeasurementType, ReportGroupId> = {
   SLEEP_EFFICIENCY: "sleepRecovery",
   SLEEP_CONSISTENCY: "sleepRecovery",
   SLEEP_NEED: "sleepRecovery",
+  SLEEP_DEBT: "sleepRecovery",
   SLEEP_DISTURBANCE_COUNT: "sleepRecovery",
   BREATHING_DISTURBANCES: "sleepRecovery",
   BREATHING_DISTURBANCE_EVENT: "sleepRecovery",
@@ -169,6 +179,17 @@ export const MEASUREMENT_LEAF_GROUP: Record<MeasurementType, ReportGroupId> = {
   STRAIN_SCORE: "activity",
   DAY_STRAIN: "activity",
   WORKOUT_STRAIN: "activity",
+  WORKOUT_EFFORT_SCORE: "activity",
+  ESTIMATED_WORKOUT_EFFORT_SCORE: "activity",
+  PHYSICAL_EFFORT: "activity",
+  CYCLING_DISTANCE: "activity",
+  ROWING_DISTANCE: "activity",
+  ROWING_SPEED: "activity",
+  RUNNING_SPEED: "activity",
+  RUNNING_POWER: "activity",
+  RUNNING_GROUND_CONTACT_TIME: "activity",
+  RUNNING_VERTICAL_OSCILLATION: "activity",
+  RUNNING_STRIDE_LENGTH: "activity",
   EXERCISE_MINUTES: "activity",
   STAND_MINUTES: "activity",
   STAND_HOURS: "activity",
@@ -198,6 +219,7 @@ export const MEASUREMENT_LEAF_GROUP: Record<MeasurementType, ReportGroupId> = {
   // ── glucose ──
   BLOOD_GLUCOSE: "glucose",
   BLOOD_KETONES: "glucose",
+  INSULIN_DELIVERY: "glucose",
 
   // ── fenced ──
   // Mindful minutes and the State of Mind valence are mental-health
@@ -205,6 +227,9 @@ export const MEASUREMENT_LEAF_GROUP: Record<MeasurementType, ReportGroupId> = {
   // reach a report only when the person picks them.
   MINDFUL_MINUTES: "sensitive",
   STATE_OF_MIND_VALENCE: "sensitive",
+  // The menopause states are reproductive health: fenced too.
+  MENOPAUSAL_STATE: "sensitive",
+  BLEEDING_AFTER_MENOPAUSE: "sensitive",
   PHQ9_SCORE: "sensitive",
   GAD7_SCORE: "sensitive",
   WHO5_SCORE: "sensitive",
@@ -226,9 +251,13 @@ export const STRUCTURED_LEAF_GROUP: Record<StructuredLeafId, ReportGroupId> = {
   WORKOUTS: "activity",
   ALLERGIES: "history",
   ILLNESS_EPISODES: "history",
+  SEIZURES: "history",
   VISITS: "history",
   SURGICAL_HISTORY: "history",
   IMMUNIZATIONS: "history",
+  // Its own group beside the labs, the section it belongs to: an exam is a
+  // finding, not a condition, so it does not sit under conditions & allergies.
+  IMAGING_EXAMS: "imaging",
   FAMILY_HISTORY: "sensitive",
   MOOD: "sensitive",
   CYCLE: "sensitive",
@@ -250,9 +279,11 @@ export const STRUCTURED_LEAF_LABEL_KEYS: Record<StructuredLeafId, string> = {
   WORKOUTS: "reportSelection.leafWorkouts",
   ALLERGIES: "reportSelection.leafAllergies",
   ILLNESS_EPISODES: "reportSelection.leafIllnessEpisodes",
+  SEIZURES: "reportSelection.leafSeizures",
   VISITS: "reportSelection.leafVisits",
   SURGICAL_HISTORY: "reportSelection.leafSurgicalHistory",
   IMMUNIZATIONS: "reportSelection.leafImmunizations",
+  IMAGING_EXAMS: "reportSelection.leafImagingExams",
   FAMILY_HISTORY: "reportSelection.leafFamilyHistory",
   MOOD: "reportSelection.leafMood",
   CYCLE: "reportSelection.leafCycle",
@@ -271,6 +302,7 @@ export const REPORT_GROUP_LABEL_KEYS: Record<ReportGroupId, string> = {
   environment: "reportSelection.groupEnvironment",
   glucose: "reportSelection.groupGlucose",
   labs: "reportSelection.groupLabs",
+  imaging: "reportSelection.groupImaging",
   medications: "reportSelection.groupMedications",
   history: "reportSelection.groupHistory",
   sensitive: "reportSelection.groupSensitive",
@@ -307,6 +339,17 @@ export const LEAF_MODULE: Partial<Record<ReportLeafId, ModuleKey>> = {
   STRAIN_SCORE: "workouts",
   DAY_STRAIN: "workouts",
   WORKOUT_STRAIN: "workouts",
+  WORKOUT_EFFORT_SCORE: "workouts",
+  ESTIMATED_WORKOUT_EFFORT_SCORE: "workouts",
+  PHYSICAL_EFFORT: "workouts",
+  CYCLING_DISTANCE: "workouts",
+  ROWING_DISTANCE: "workouts",
+  ROWING_SPEED: "workouts",
+  RUNNING_SPEED: "workouts",
+  RUNNING_POWER: "workouts",
+  RUNNING_GROUND_CONTACT_TIME: "workouts",
+  RUNNING_VERTICAL_OSCILLATION: "workouts",
+  RUNNING_STRIDE_LENGTH: "workouts",
   // The per-sport workout block.
   WORKOUTS: "workouts",
   // Readiness signals.
@@ -325,6 +368,7 @@ export const LEAF_MODULE: Partial<Record<ReportLeafId, ModuleKey>> = {
   SLEEP_EFFICIENCY: "sleep",
   SLEEP_CONSISTENCY: "sleep",
   SLEEP_NEED: "sleep",
+  SLEEP_DEBT: "sleep",
   SLEEP_DISTURBANCE_COUNT: "sleep",
   BREATHING_DISTURBANCES: "sleep",
   BREATHING_DISTURBANCE_EVENT: "sleep",
@@ -339,6 +383,7 @@ export const LEAF_MODULE: Partial<Record<ReportLeafId, ModuleKey>> = {
   // Glucose: the raw series and the derived panel.
   BLOOD_GLUCOSE: "glucose",
   BLOOD_KETONES: "glucose",
+  INSULIN_DELIVERY: "glucose",
   GLUCOSE_PANEL: "glucose",
   // The screening totals ride the mental-health module as well as being
   // fenced in the panel. Item-level answers are never a Measurement, so only
@@ -356,6 +401,9 @@ export const LEAF_MODULE: Partial<Record<ReportLeafId, ModuleKey>> = {
   MOOD: "mood",
   CYCLE: "cycle",
   ILLNESS_EPISODES: "illness",
+  // The seizure diary is its own opt-in module; the leaf and the module
+  // exclude independently, like `ILLNESS_EPISODES`.
+  SEIZURES: "seizures",
   MEDICATION_LIST: "medications",
   MEDICATION_ADMINISTRATIONS: "medications",
   MEDICATION_COMPLIANCE: "medications",
@@ -365,6 +413,8 @@ export const LEAF_MODULE: Partial<Record<ReportLeafId, ModuleKey>> = {
   // `vaccinations` module is off, and the deselected leaf hides regardless of
   // the module — the two exclude independently, like `ILLNESS_EPISODES`.
   IMMUNIZATIONS: "vaccinations",
+  // Imaging exams ride their own default-on module, like the immunizations.
+  IMAGING_EXAMS: "imaging",
   // VISITS is deliberately absent, like ALLERGIES beside it. A visit carries
   // no module of its own — it is core, like the checkups page it lives on —
   // and the whole report is already gated by `doctorReport`. Reading the
@@ -455,25 +505,13 @@ export const SENSITIVE_LEAF_IDS: readonly ReportLeafId[] = ALL_LEAF_IDS.filter(
 );
 
 /**
- * Measurement labels the report artefacts print differently from the app.
- * Heart-rate variability comes as two statistics that are not
- * interchangeable (SDNN from Apple Health and Withings, RMSSD from Oura,
- * WHOOP, Polar and Fitbit); the app's generic "Heart-rate variability" label
- * on the SDNN series sits beside "HRV (RMSSD)" on a clinician's page, so the
- * report names the statistic on both.
+ * The i18n label key a report artefact prints a measurement type under: the
+ * metric's full name. Heart-rate variability comes as two statistics that
+ * are not interchangeable (SDNN from Apple Health and Withings, RMSSD from
+ * Oura, WHOOP, Polar and Fitbit), and both full names say which one it is.
  */
-const REPORT_MEASUREMENT_LABEL_OVERRIDES: Partial<
-  Record<MeasurementType, string>
-> = {
-  HEART_RATE_VARIABILITY: "reportSelection.leafHrvSdnn",
-};
-
-/** The i18n label key a report artefact prints a measurement type under. */
 export function reportMeasurementLabelKey(type: MeasurementType): string {
-  return (
-    REPORT_MEASUREMENT_LABEL_OVERRIDES[type] ??
-    MEASUREMENT_TYPE_LABEL_KEYS[type]
-  );
+  return MEASUREMENT_TYPE_LABEL_KEYS[type];
 }
 
 /** The i18n label key for any leaf. */

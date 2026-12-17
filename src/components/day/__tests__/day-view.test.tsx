@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import enMessages from "../../../../messages/en.json";
 
@@ -170,6 +170,15 @@ async function render(
   );
 }
 
+// Every test re-imports the view after resetModules. The first import also
+// transforms the whole module graph, which on a loaded machine outlasts a
+// single test's timeout; warming it once here keeps that cost out of the
+// first test.
+beforeAll(async () => {
+  await import("@/lib/i18n/context");
+  await import("../day-view");
+}, 60_000);
+
 beforeEach(() => {
   vi.resetModules();
   dayQuery = { data: DAY };
@@ -292,7 +301,10 @@ describe("<DayView>", () => {
   it("lists what happened, each entry linking to its source", async () => {
     const html = await render();
     expect(html).toContain("What happened");
-    expect(html).toContain('href="/checkups?visit=v1"');
+    // The wire spelling of a visit opens straight on the web page, not on
+    // the `/checkups` redirect.
+    expect(html).toContain('href="/care?visit=v1"');
+    expect(html).not.toContain('href="/checkups');
     expect(html).toContain('href="/documents?doc=d1"');
     // The person's own note, in the content colour.
     expect(html).toContain("Fever gone by the evening.");

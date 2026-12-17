@@ -53,6 +53,7 @@ import { RemindersSection } from "../reminders-section";
 import { ServicesSection } from "../services-section";
 import { SystemStatusSection } from "../system-status-section";
 import { UserManagementSection } from "../user-management-section";
+import { WebPushVapidSection } from "../web-push-vapid-section";
 
 function render(node: React.ReactElement) {
   return renderToStaticMarkup(
@@ -75,7 +76,9 @@ describe("admin sections — SSR smoke", () => {
 
   it("<SystemStatusSection> renders", () => {
     const html = render(<SystemStatusSection />);
-    expect(html).toContain("System");
+    // The page title names it; the card carries no second heading.
+    expect(html).toContain('data-slot="card"');
+    expect(html).not.toContain("System status");
   });
 
   it("<GeneralSettingsSection> renders", () => {
@@ -88,10 +91,16 @@ describe("admin sections — SSR smoke", () => {
     expect(html).toContain("Telegram");
   });
 
-  it("<IntegrationsGroupSection> renders all sub-sections", () => {
+  it("<IntegrationsGroupSection> renders the monitoring sub-sections", () => {
     const html = render(<IntegrationsGroupSection />);
     expect(html).toContain("Umami");
     expect(html).toContain("GlitchTip");
+    // The Web Push keys live with the push switches under Push and channels.
+    expect(html).not.toContain("VAPID");
+  });
+
+  it("<WebPushVapidSection> renders where push lives", () => {
+    const html = render(<WebPushVapidSection />);
     expect(html).toContain("Web Push");
   });
 
@@ -139,9 +148,9 @@ describe("admin sections — SSR smoke", () => {
   it("<AiQualitySection> renders the empty-state when no summary exists", () => {
     const html = render(<AiQualitySection />);
     // v1.4.33 — section renamed from "AI Quality" to
-    // "Insights Quality" per the project-voice rule (no "KI"/"AI" prefix
+    // "Insights quality" per the project-voice rule (no "KI"/"AI" prefix
     // in user-facing copy).
-    expect(html).toContain("Insights Quality");
+    expect(html).toContain("Insights quality");
     expect(html).toContain("No feedback yet");
   });
 

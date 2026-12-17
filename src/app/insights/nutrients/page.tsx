@@ -1,14 +1,24 @@
 "use client";
 
+import Link from "next/link";
+import { Suspense } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Leaf } from "lucide-react";
+import { Coffee, KeyRound, Leaf, Wine } from "lucide-react";
 
+import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
+import { Hint } from "@/components/ui/hint";
 import { QueryErrorCard } from "@/components/ui/query-error-card";
 import { SubPageShell } from "@/components/insights/sub-page-shell";
 import { HydrationCard } from "@/components/insights/nutrients/hydration-card";
-import { CaffeineCard } from "@/components/insights/nutrients/caffeine-card";
+import { EnergyMacrosCard } from "@/components/insights/nutrients/energy-macros-card";
+import { EnergyBalanceCard } from "@/components/insights/nutrients/energy-balance-card";
+import { SingleNutrientCard } from "@/components/insights/nutrients/single-nutrient-card";
 import { MicronutrientsCard } from "@/components/insights/nutrients/micronutrients-card";
+import {
+  MealsSection,
+  useRecentMeals,
+} from "@/components/insights/nutrients/meals-section";
 import { useAuth } from "@/hooks/use-auth";
 import { useTranslations, useFormatters } from "@/lib/i18n/context";
 import { apiGet } from "@/lib/api/api-fetch";
@@ -44,11 +54,11 @@ function lastAttemptReasonKey(reason: string): string {
  * `/insights/nutrients` — hydration + micronutrients (v1.29).
  *
  * Custom sub-page (NOT `HealthKitMetricPage` — that scaffold is
- * Measurement-backed; this store is `NutrientIntakeDay`). Three cards:
- * hydration hero (always renders once the module is on — even at 0 mL,
- * the quick-add entry point IS the first-run invitation), caffeine
- * (self-gates to nothing without data), micronutrients (self-gates to
- * an EmptyState without data). Degradation ladder:
+ * Measurement-backed; this store is `NutrientIntakeDay`). Five cards:
+ * hydration hero (always renders once the module is on — even at 0 mL),
+ * energy and macronutrients, caffeine and alcohol (each self-gates to
+ * nothing without data), micronutrients (self-gates to an EmptyState
+ * without data). Degradation ladder:
  *
  *   - module off → never reaches this page: the shell answers the URL with
  *     the module notice (`ModulePageGate`), like every other module page.
@@ -73,10 +83,14 @@ function lastAttemptReasonKey(reason: string): string {
  *     entry rejected (wrong unit, an implausible amount, a bad date, a
  *     write failure); without this branch that read the same as nothing
  *     ever syncing.
+ *   - module on, zero rows, no recorded attempt, a HealthLog Sync phone
+ *     paired → the EmptyState with a line that its next sync brings the
+ *     meals and water. A measurement token is the Shortcut route; offering
+ *     it to someone whose phone already syncs sends them the wrong way.
  *   - module on, zero rows, no recorded attempt → the generic EmptyState
  *     explaining where data comes from (a health-app sync or a manual
  *     water entry) instead of three near-empty cards.
- *   - otherwise → the three-card spine.
+ *   - otherwise → the card spine.
  */
 export default function InsightsNutrientsPage() {
   const { t } = useTranslations();
@@ -92,11 +106,24 @@ export default function InsightsNutrientsPage() {
     enabled: nutrientsEnabled,
   });
 
+  // Meals count as data: an Android sync sends meals without day totals.
+  const meals = useRecentMeals(nutrientsEnabled);
+
+  // A paired HealthLog Sync phone is this account's food source: the empty
+  // page points at its next sync, not at minting a measurement token.
+  const androidPaired = useQuery({
+    queryKey: queryKeys.authDevices(),
+    queryFn: () =>
+      apiGet<{ devices: Array<{ platform: string }> }>("/api/auth/me/devices"),
+    select: (data) => data.devices.some((d) => d.platform === "android"),
+    enabled: nutrientsEnabled,
+  });
+
   if (overview.isError) {
     return (
       <SubPageShell
         title={t("nutrients.page.title")}
-        description={t("nutrients.page.description")}
+        info={t("nutrients.page.description")}
       >
         <QueryErrorCard
           error={overview.error}
@@ -107,48 +134,97 @@ export default function InsightsNutrientsPage() {
     );
   }
 
-  const hasAnyData = (overview.data?.nutrients.length ?? 0) > 0;
-  if (!overview.isLoading && !hasAnyData) {
+  const hasAnyData =
+    (overview.data?.nutrients.length ?? 0) > 0 ||
+    (meals.data?.meals.length ?? 0) > 0;
+  if (!overview.isLoading && !meals.isLoading && !hasAnyData) {
     const lastAttempt = overview.data?.lastAttempt ?? null;
     return (
       <SubPageShell
         title={t("nutrients.page.title")}
-        description={t("nutrients.page.description")}
+        info={t("nutrients.page.description")}
       >
         {lastAttempt ? (
+          <>
+            <EmptyState
+              icon={<Leaf className="size-6" />}
+              title={t("nutrients.page.lastAttemptTitle")}
+            />
+            {/* Why the last import left nothing, and when: the one clue a
+                person has for fixing the food tracker's setup. */}
+            <Hint reason="operation" data-slot="nutrients-last-attempt">
+              {t(lastAttemptReasonKey(lastAttempt.topReason))}{" "}
+              {t("nutrients.page.lastAttemptAt", {
+                date: fmt.dateTime(lastAttempt.at),
+              })}
+            </Hint>
+          </>
+        ) : androidPaired.data ? (
           <EmptyState
             icon={<Leaf className="size-6" />}
-            title={t("nutrients.page.lastAttemptTitle")}
-            description={
-              <>
-                {t(lastAttemptReasonKey(lastAttempt.topReason))}
-                <span className="mt-1 block text-xs">
-                  {t("nutrients.page.lastAttemptAt", {
-                    date: fmt.dateTime(lastAttempt.at),
-                  })}
-                </span>
-              </>
-            }
+            title={t("nutrients.page.emptyTitle")}
           />
         ) : (
           <EmptyState
             icon={<Leaf className="size-6" />}
             title={t("nutrients.page.emptyTitle")}
-            description={t("nutrients.page.emptyDescription")}
+            action={
+              // A food tracker posts its day totals with a measurement token;
+              // the empty page names that route, so it opens it too. Not
+              // before the device read settles: a paired phone must not see
+              // the token route flash up first.
+              androidPaired.data === false || androidPaired.isError ? (
+                <Button asChild>
+                  <Link
+                    href="/settings/api?new-token=1"
+                    data-slot="nutrients-empty-token-link"
+                  >
+                    <KeyRound aria-hidden="true" />
+                    {t("nutrients.page.emptyTokenAction")}
+                  </Link>
+                </Button>
+              ) : undefined
+            }
           />
         )}
       </SubPageShell>
     );
   }
 
+  // Which cards exist depends on the overview (the codes with data in the
+  // window), so the spine below the always-present hydration card waits for
+  // it and then mounts in one step, each card with its own skeleton, instead
+  // of cards popping in one by one between their siblings.
   return (
     <SubPageShell
       title={t("nutrients.page.title")}
-      description={t("nutrients.page.description")}
+      info={t("nutrients.page.description")}
     >
       <HydrationCard />
-      <CaffeineCard />
-      <MicronutrientsCard />
+      {overview.isLoading ? null : (
+        <>
+          <EnergyMacrosCard />
+          <EnergyBalanceCard />
+          <SingleNutrientCard
+            code="caffeine"
+            icon={Coffee}
+            metaKey="nutrients.caffeine.ceilingMeta"
+            loadErrorKey="nutrients.caffeine.loadError"
+          />
+          <SingleNutrientCard
+            code="alcohol"
+            icon={Wine}
+            metaKey={null}
+            loadErrorKey="nutrients.alcohol.loadError"
+          />
+          <MicronutrientsCard />
+          {/* The meals behind the totals (#1116); drawn only when the
+              record holds some in the last week. */}
+          <Suspense fallback={null}>
+            <MealsSection timeZone={user?.timezone ?? "UTC"} />
+          </Suspense>
+        </>
+      )}
     </SubPageShell>
   );
 }

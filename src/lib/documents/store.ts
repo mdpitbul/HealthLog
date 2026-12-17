@@ -6,6 +6,7 @@
  * the same `*Encrypted` format every other sensitive column uses) plus the
  * DTO serialisers that turn the persisted rows into the wire shapes.
  */
+import type { AiJobFailureDto } from "@/lib/ai/job-failure/types";
 import { Buffer } from "node:buffer";
 
 import { decryptFromBytes, encryptToBytes } from "@/lib/ai/coach/bytes-codec";
@@ -17,6 +18,7 @@ import type {
   InboundDocumentStatus,
 } from "@/generated/prisma/client";
 import { prisma } from "@/lib/db";
+import { proseFromModelReply } from "@/lib/ai/prose-reply";
 import { servingClassFor } from "@/lib/documents/upload-policy";
 import {
   loadMarkerIndex,
@@ -158,6 +160,36 @@ export function decryptDocumentSummary(buf: Uint8Array): string {
 }
 
 /**
+ * Rewrite a summary stored with the model's wrapper still around it
+ * (`{"summary": "…"}`, a fence) as the bare text it should have been. The
+ * summary run unwraps before it stores; this repairs what was stored before
+ * it did, the first time such a document is opened, and whatever a restore
+ * brings back. Idempotent: the write applies only while the row still holds
+ * the bytes that were read, and a clean summary is never rewritten.
+ * Best-effort: a failure leaves the row as it was, and the read shows the
+ * unwrapped text either way.
+ */
+export async function repairWrappedDocumentSummary(
+  doc: Pick<SerialisableDocument, "id" | "userId" | "summaryEncrypted">,
+  clean: string,
+): Promise<boolean> {
+  if (!doc.summaryEncrypted) return false;
+  try {
+    const written = await prisma.inboundDocument.updateMany({
+      where: {
+        id: doc.id,
+        userId: doc.userId,
+        summaryEncrypted: { equals: Buffer.from(doc.summaryEncrypted) },
+      },
+      data: { summaryEncrypted: encryptDocumentSummary(clean) },
+    });
+    return written.count > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Encrypt a staged fact's FHIR-staged payload into the `Bytes` column the
  * schema stores. The structured clinical values (diagnosis text, lab values,
  * medication names, stated codes) are PHI, so they ride the shared AES-256-GCM
@@ -256,6 +288,9 @@ export function serialiseDocument(
     hasThumbnail,
     sourceSystem: toDocumentSourceSystem(doc.sourceSystem),
     sourceId: doc.sourceSystem ? doc.sourceId : null,
+    // Filled for the owner alone by `attachOwnerSourceUrls`; null everywhere
+    // else by construction.
+    sourceUrl: null,
     createdAt: doc.createdAt.toISOString(),
     updatedAt: doc.updatedAt.toISOString(),
   };
@@ -322,6 +357,7 @@ export function serialiseDocumentDetail(
   encounterLinks: DocumentEncounterLinkDto[] = [],
   vaccinationLinks: DocumentVaccinationLinkDto[] | null = [],
   markerIndex: MarkerIndex | null = null,
+  aiFailures: AiJobFailureDto[] = [],
 ): InboundDocumentDetailDto {
   const pendingCount = facts.filter((f) => f.status === "PENDING").length;
   // `factCount` excludes REJECTED facts (a rejected fact is discarded, not part
@@ -339,7 +375,11 @@ export function serialiseDocumentDetail(
   let summaryState: DocumentSummaryStateValue = doc.summaryState;
   if (doc.summaryEncrypted && doc.summaryEncrypted.byteLength > 0) {
     try {
-      summary = decryptDocumentSummary(doc.summaryEncrypted);
+      const stored = decryptDocumentSummary(doc.summaryEncrypted);
+      summary = proseFromModelReply(stored, "summary");
+      if (summary !== stored.trim()) {
+        void repairWrappedDocumentSummary(doc, summary);
+      }
     } catch {
       summary = null;
       summaryState = "UNAVAILABLE";
@@ -378,5 +418,6 @@ export function serialiseDocumentDetail(
       : null,
     summaryState,
     extractionIncomplete: doc.extractionIncomplete,
+    aiFailures,
   };
 }

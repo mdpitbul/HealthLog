@@ -18,7 +18,6 @@ import {
   MapPinned,
   Plug,
   RefreshCw,
-  Save,
   Trash2,
   Unlink,
 } from "lucide-react";
@@ -44,6 +43,7 @@ import {
 } from "./integration-card";
 import {
   IntegrationCardDescription,
+  IntegrationSetupGuideLink,
   integrationDocsHref,
 } from "./setup-guide-link";
 import type { IntegrationStatusViewModel } from "./shared";
@@ -155,15 +155,17 @@ export function DawarichCard({
         icon={MapPinned}
         titleAccessory={<TagChip>{t("settings.dawarichTag")}</TagChip>}
         description={
-          <IntegrationCardDescription
-            i18nPrefix="settings.dawarich"
-            provider="dawarich"
-          />
+          <IntegrationCardDescription i18nPrefix="settings.dawarich" />
         }
         loading={viewModel === undefined}
         connected={false}
         health={null}
-        setup={form}
+        setup={
+          <>
+            <IntegrationSetupGuideLink provider="dawarich" />
+            {form}
+          </>
+        }
       />
     );
   }
@@ -379,7 +381,6 @@ function DawarichHome({
               type="button"
               size="sm"
               variant="outline"
-              className="min-h-11 sm:min-h-9"
               onClick={() => onEditingChange(false)}
               data-testid="dawarich-cancel-home"
             >
@@ -388,7 +389,6 @@ function DawarichHome({
             <Button
               type="button"
               size="sm"
-              className="min-h-11 sm:min-h-9"
               disabled={
                 save.isPending ||
                 (placeId === "" && !/^[A-Z]{2}$/.test(countryValue))
@@ -405,9 +405,7 @@ function DawarichHome({
             >
               {save.isPending ? (
                 <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" />
-              ) : (
-                <Save className="size-3.5" aria-hidden="true" />
-              )}
+              ) : null}
               {t("settings.dawarichHomeSave")}
             </Button>
           </SettingsCardActions>
@@ -480,9 +478,6 @@ function DawarichForm({
           autoCapitalize="none"
           enterKeyHint="done"
         />
-        <p className="text-muted-foreground text-xs">
-          {t("settings.dawarichApiKeyHelp")}
-        </p>
       </div>
       {connect.isError ? (
         <p role="alert" className="text-destructive text-sm">
@@ -494,7 +489,6 @@ function DawarichForm({
           type="submit"
           size="sm"
           variant={connected ? "outline" : "default"}
-          className="min-h-11 w-full sm:min-h-9 sm:w-auto"
           disabled={connect.isPending || !url.trim() || !apiKey.trim()}
           data-slot={connected ? undefined : "integration-primary-action"}
           data-action={connected ? undefined : "connect"}
@@ -502,9 +496,7 @@ function DawarichForm({
         >
           {connect.isPending ? (
             <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" />
-          ) : connected ? (
-            <Save className="size-3.5" aria-hidden="true" />
-          ) : (
+          ) : connected ? null : (
             <Link2 className="size-3.5" aria-hidden="true" />
           )}
           {connected

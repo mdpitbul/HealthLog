@@ -19,12 +19,32 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 
 // Day-mean reads fold per-day aggregates in SQL; the fake folds the mocked
 // `measurement.findMany` rows with the same rules.
+// The account's HRV measure (`hrv-measure.ts`): these fixtures carry SDNN.
+vi.mock("@/lib/measurements/hrv-measure-read", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/lib/measurements/hrv-measure-read")
+  >()),
+  readPrimaryHrvMeasure: vi.fn().mockResolvedValue("HEART_RATE_VARIABILITY"),
+}));
 vi.mock("@/lib/measurements/day-aggregates", async () => ({
   readDayAggregates: (
     await import("@/lib/measurements/__tests__/fake-day-aggregates")
   ).fakeReadDayAggregates,
 }));
 
+// Dense reads fold in SQL; the fake folds the rows the mocked `findMany` serves.
+vi.mock("@/lib/measurements/dense-bucket-read", async () => {
+  const { makeFakeDenseBucketRead } =
+    await import("@/lib/measurements/__tests__/fake-dense-bucket-read");
+  const { prisma } = await import("@/lib/db");
+  return makeFakeDenseBucketRead((args) =>
+    (prisma.measurement.findMany as (a: unknown) => never)(args),
+  );
+});
+// The same-time baseline's day totals fold in SQL; an empty account has none.
+vi.mock("@/lib/measurements/cumulative-day-totals", () => ({
+  readCanonicalCumulativeDayTotals: vi.fn().mockResolvedValue([]),
+}));
 vi.mock("@/lib/db", () => ({
   prisma: {
     measurement: {

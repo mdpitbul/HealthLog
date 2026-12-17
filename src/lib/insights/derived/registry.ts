@@ -6,11 +6,11 @@
  * is accepted by the route automatically; an unknown id 422s against the
  * closed enum (the v1.8.7.1 `metric-status` pattern).
  *
- * Wave 1 implements ONE metric end-to-end as the reference: the personal
+ * ONE metric is implemented end-to-end as the reference: the personal
  * typical-range vitals baseline (`VITALS_BASELINE`). The other catalogue
  * metrics are registered here as metadata STUBS — their `archetype`
- * documents the shape later waves plug in, but their compute functions
- * land in W2/W3 (`fitness-age.ts`, `vascular-age.ts`, `sleep-score.ts`,
+ * documents the shape a compute plugs into, but their compute functions
+ * are still to come (`fitness-age.ts`, `vascular-age.ts`, `sleep-score.ts`,
  * `readiness.ts`, the coincident-deviation flag). A stubbed metric routed
  * before its compute lands returns `insufficient` via the dispatcher's
  * `not-implemented` guard, never a fabricated value.
@@ -19,13 +19,14 @@
  * client-safe and the route enum / OpenAPI can import it freely.
  */
 import type { MeasurementType } from "@/generated/prisma/client";
+import { HRV_MEASURES } from "@/lib/measurements/hrv-measure";
 
 /**
  * The closed set of derived-metric ids. The single vocabulary the route
  * query param, the OpenAPI enum, and the cache scope all speak.
  */
 export type DerivedMetricId =
-  /** FLAGSHIP (W1): personal typical-range band for one vital. */
+  /** FLAGSHIP: personal typical-range band for one vital. */
   | "VITALS_BASELINE"
   /** W2: VO₂max → age/sex band + chronological-age delta (passthrough re-frame). */
   | "FITNESS_AGE"
@@ -182,6 +183,27 @@ export const SAME_TIME_BASELINE_WINDOW_DAYS = 28;
  */
 export const SAME_TIME_BASELINE_MIN_HISTORY_DAYS = 14;
 
+/**
+ * The complete days the day-total form of the same-time baseline draws the
+ * usual full day from.
+ *
+ * A source that reports the day as one total (Garmin, Withings, a Gadgetbridge
+ * import) carries no hours, so "usual by this hour" cannot be known for it.
+ * What can be known is the usual full day, and the card sets today's running
+ * total against that instead. Two weeks: every weekday twice, and recent
+ * enough to describe the current routine.
+ */
+export const SAME_TIME_DAILY_TOTAL_WINDOW_DAYS = 14;
+
+/**
+ * Days with a total the day-total form needs before it shows a range. Seven,
+ * as for the vitals baseline: the range is the middle half of whole days, and
+ * a week of them bounds it, where the hourly form needs fourteen to tell a
+ * weekday morning from a weekend one. Below it the metric returns the
+ * `insufficient` arm with `learning_usual_total`.
+ */
+export const SAME_TIME_DAILY_TOTAL_MIN_HISTORY_DAYS = 7;
+
 const REGISTRY: Record<DerivedMetricId, DerivedMetricMeta> = {
   VITALS_BASELINE: {
     id: "VITALS_BASELINE",
@@ -225,7 +247,7 @@ const REGISTRY: Record<DerivedMetricId, DerivedMetricMeta> = {
     archetype: "composite",
     inputs: [
       "RESTING_HEART_RATE",
-      "HEART_RATE_VARIABILITY",
+      ...HRV_MEASURES,
       "SLEEP_DURATION",
       "RESPIRATORY_RATE",
       "MOOD",

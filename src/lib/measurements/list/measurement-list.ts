@@ -33,7 +33,11 @@ import {
 import { dayGroupedListResponse } from "@/lib/measurements/list/day-grouped";
 import { sleepListResponse } from "@/lib/measurements/list/sleep-list";
 import { resolveStoredTimezone, resolveUserTimezone } from "@/lib/tz/resolver";
-import type { MeasurementType, Prisma } from "@/generated/prisma/client";
+import type {
+  MeasurementSource,
+  MeasurementType,
+  Prisma,
+} from "@/generated/prisma/client";
 import type { BpPartOfDay } from "@/lib/analytics/bp-time-of-day";
 
 /**
@@ -61,6 +65,7 @@ const MEASUREMENT_WIRE_SELECT = {
   sleepStage: true,
   rhythmClassification: true,
   deviceType: true,
+  timeZone: true,
   syncVersion: true,
   deletedAt: true,
   createdAt: true,
@@ -160,7 +165,7 @@ export async function measurementListResponse(
     const series = await rollupSeriesResponse(
       user.id,
       type as MeasurementType,
-      { from, to, limit, partOfDay },
+      { from, to, limit, partOfDay, sourceEq },
     );
     if (series) return series;
     // An empty result means the window genuinely holds no rows. Fall
@@ -194,6 +199,7 @@ async function drillDownResponse(
   // spanning exactly 24 h. Works for every IANA offset including
   // sub-half-hour zones (Asia/Kathmandu UTC+5:45, Pacific/Chatham UTC+12:45).
   const { dayStart, dayEnd } = localDayWindow(dayKey, tz);
+  // dense-take: a list page of the requested size, not a fold; the validator bounds it.
   const samples = await prisma.measurement.findMany({
     where: {
       userId: user.id,
@@ -232,9 +238,15 @@ async function drillDownResponse(
 async function rollupSeriesResponse(
   userId: string,
   type: MeasurementType,
-  window: { from: Date; to: Date; limit: number; partOfDay?: BpPartOfDay },
+  window: {
+    from: Date;
+    to: Date;
+    limit: number;
+    partOfDay?: BpPartOfDay;
+    sourceEq?: MeasurementSource;
+  },
 ): Promise<Response | null> {
-  const { from, to, limit, partOfDay } = window;
+  const { from, to, limit, partOfDay, sourceEq } = window;
   // Shared with the batched series endpoint, so both read the same rows.
   const cap = Math.min(limit, BUCKET_CAP.daily);
   const priorityJson = await loadUserSourcePriority(userId);
@@ -246,8 +258,11 @@ async function rollupSeriesResponse(
     limit,
     priorityJson,
     partOfDay,
+    sourceEq,
   });
-  if (measurements.length === 0 && !partOfDay) return null;
+  // A narrowed read answers even when empty: the live branch below knows
+  // neither a part of the day nor a source.
+  if (measurements.length === 0 && !partOfDay && !sourceEq) return null;
   return apiSuccess({
     measurements,
     meta: {
@@ -341,6 +356,7 @@ async function plainPageResponse(
   };
 
   const [measurements, total] = await Promise.all([
+    // dense-take: a list page of the requested size; `total` counts every row.
     prisma.measurement.findMany({
       where,
       // `{ id: sortDir }` is the tiebreaker, not decoration. `measuredAt`

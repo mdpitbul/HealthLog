@@ -1,7 +1,5 @@
 "use client";
 
-"use client";
-
 /**
  * The Dokumente vault — one wide, calm, filing-cabinet-fast surface.
  *
@@ -28,7 +26,15 @@ import { PullToRefreshIndicator } from "@/components/ui/pull-to-refresh-indicato
 import { QueryErrorCard } from "@/components/ui/query-error-card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useAuth } from "@/hooks/use-auth";
-import { useRecordCapabilities } from "@/hooks/use-record-capabilities";
+import {
+  useRecordCapabilities,
+  holdsOwnerRights,
+} from "@/hooks/use-record-capabilities";
+import { useAiCapability } from "@/hooks/use-ai-capability";
+import {
+  accountLabel,
+  type AccountAccessEntry,
+} from "@/lib/sharing/account-access-view";
 import { DOCUMENT_PURGE_GRACE_DAYS } from "@/lib/documents/inbound-constants";
 import { useTranslations } from "@/lib/i18n/context";
 import { DEFAULT_TIMEZONE } from "@/lib/tz/format";
@@ -38,7 +44,7 @@ import { DocumentDetailSheet } from "./document-detail-sheet";
 import { DocumentFilterBar } from "./document-filter-bar";
 import { DocumentShareSheet } from "./document-share-sheet";
 import { DocumentTimeline } from "./document-timeline";
-import { UploadZone } from "./upload-zone";
+import { DocumentStorageFoot, UploadZone } from "./upload-zone";
 import { countActiveFilters } from "./vault-utils";
 import { useVaultDetail } from "./vault/use-vault-detail";
 import { useVaultFilters } from "./vault/use-vault-filters";
@@ -50,21 +56,59 @@ import { VaultPageActions } from "./vault/vault-page-actions";
 /** The grace window the delete confirmation names. */
 const GRACE = { days: DOCUMENT_PURGE_GRACE_DAYS };
 
+/** "Your document vault is empty", or the managed person's name inside their record. */
+function emptyVaultTitle(
+  t: ReturnType<typeof useTranslations>["t"],
+  record: AccountAccessEntry | null,
+): string {
+  return record
+    ? t("documents.empty.titleRecord", { name: accountLabel(record) })
+    : t("documents.empty.title");
+}
+
+/**
+ * Inside a record the guardian manages, the AI actions and the document chat
+ * are simply absent when no provider can read its documents; say why once,
+ * rather than leave the guardian looking for them.
+ */
+function RecordAiAbsentNote() {
+  const { t } = useTranslations();
+  const documentAi = useAiCapability("documentAi");
+  if (
+    documentAi.available ||
+    documentAi.reason === "consent_required" ||
+    documentAi.reason === "check_failed"
+  ) {
+    return null;
+  }
+  return (
+    <p
+      className="text-muted-foreground text-sm"
+      data-slot="documents-record-ai-absent"
+    >
+      {documentAi.reason === "no_provider"
+        ? t("documents.recordAi.noProvider")
+        : t("documents.recordAi.off")}
+    </p>
+  );
+}
+
 /**
  * The vault page. Its state lives in `./vault/`: the URL filters, the
  * library (list, usage, uploads, filter choices), the selection and its bulk
  * actions, and the `?doc=` detail sheet; this component lays them out.
+ *
+ * Uploading, filing, deleting and restoring are the owner's and a managed
+ * profile's guardian's (#1403), the AI actions included:
+ * `canManageDomain("documents")` says so, false under every adult grant.
+ * Sharing and the sources also ask `!inSharedRecord`.
  */
 export function DocumentsView() {
   const { t } = useTranslations();
   const { user, isLoading: authLoading, isAuthenticated } = useAuth();
   const timezone = user?.timezone || DEFAULT_TIMEZONE;
-  // Uploading a document, filing it, sharing it and asking the AI about it
-  // are none of them delegated verbs. Inside somebody else's record the vault
-  // reads and nothing more: no upload path, no selection, no bulk bar, no
-  // corpus backfill. `canManageDomain("documents")` says so from the server's
-  // table, and answers false under every grant today.
-  const { canManageDomain, inSharedRecord, sections } = useRecordCapabilities();
+  const caps = useRecordCapabilities();
+  const { canManageDomain, inSharedRecord, sections } = caps;
   const canManageDocuments = canManageDomain("documents");
   const router = useRouter();
   const pathname = usePathname();
@@ -165,16 +209,13 @@ export function DocumentsView() {
       <PullToRefreshIndicator {...pull} />
       <PageHeader
         title={t("documents.title")}
-        description={t("documents.subtitle")}
         actions={
-          canManageDocuments || !inSharedRecord ? (
-            <VaultPageActions
-              canManageDocuments={canManageDocuments}
-              inSharedRecord={inSharedRecord}
-              hideUpload={showEmpty && !isFiltered}
-              uploadInputRef={uploadInputRef}
-            />
-          ) : null
+          <VaultPageActions
+            canManageDocuments={canManageDocuments}
+            inSharedRecord={inSharedRecord}
+            hideUpload={showEmpty && !isFiltered}
+            uploadInputRef={uploadInputRef}
+          />
         }
       />
 
@@ -185,6 +226,7 @@ export function DocumentsView() {
           onFiles={enqueueFiles}
         />
       )}
+      {inSharedRecord && canManageDocuments ? <RecordAiAbsentNote /> : null}
       {inSharedRecord && !canManageDocuments && (
         // Where the upload zone would be: the one empty space a person acting
         // for somebody else would otherwise search a control in.
@@ -228,9 +270,8 @@ export function DocumentsView() {
         ) : (
           <div
             data-slot="documents-loading"
-            // The archive's tile shape (a 4:3 preview over two text lines),
-            // in the timeline's column counts, so the grid does not jump when
-            // the first page lands.
+            // The archive's tile shape (a 4:3 preview over two text lines) in
+            // the timeline's column counts: the grid holds when a page lands.
             className="grid grid-cols-2 gap-4 lg:grid-cols-3 xl:grid-cols-4"
           >
             {Array.from({ length: 8 }, (_, i) => (
@@ -251,8 +292,10 @@ export function DocumentsView() {
       ) : showEmpty && !isFiltered ? (
         <EmptyState
           icon={<FolderOpen className="size-6" aria-hidden />}
-          title={t("documents.empty.title")}
-          description={t("documents.empty.description")}
+          title={emptyVaultTitle(
+            t,
+            inSharedRecord ? (user?.accountAccess?.active ?? null) : null,
+          )}
           action={
             canManageDocuments ? (
               <Button
@@ -269,7 +312,6 @@ export function DocumentsView() {
         <EmptyState
           icon={<SearchX className="size-6" aria-hidden />}
           title={t("documents.empty.noMatchesTitle")}
-          description={t("documents.empty.noMatchesDescription")}
           action={
             <Button variant="outline" onClick={clearFilters}>
               {t("documents.filter.clear")}
@@ -298,6 +340,9 @@ export function DocumentsView() {
         />
       )}
 
+      {/* Meta, so under the documents; the warning block stays on top. */}
+      {canManageDocuments ? <DocumentStorageFoot usage={usage.data} /> : null}
+
       <DocumentDetailSheet
         documentId={detailId}
         open={detailOpen}
@@ -320,7 +365,7 @@ export function DocumentsView() {
           onLinkEncounter={(encounterId) =>
             runBulk("linkEncounter", { encounterId })
           }
-          onShare={openBulkShare}
+          onShare={holdsOwnerRights(caps) ? openBulkShare : undefined}
           onRequestDelete={() => requestDelete([...selectedIds])}
           onClear={clearSelection}
         />

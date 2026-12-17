@@ -188,6 +188,13 @@ describe("POST /api/import/csv — fatal header error", () => {
     expect(res.status).toBe(422);
     expect(mMeasurement().createManyAndReturn).not.toHaveBeenCalled();
   });
+
+  it("returns 422 for a file with more rows than one import reads", async () => {
+    const res = await POST(csvRequest(`${HEADER}\n${"x\n".repeat(100_001)}`));
+    expect(res.status).toBe(422);
+    expect((await res.json()).error).toMatch(/more than 100000 data rows/);
+    expect(mMeasurement().createManyAndReturn).not.toHaveBeenCalled();
+  });
 });
 
 describe("POST /api/import/csv — batched write + per-row envelope", () => {
@@ -423,7 +430,7 @@ describe("POST /api/import/csv — contextless blood glucose", () => {
       externalId: "sensor-1",
       glucoseContext: null,
     });
-    expect(row.value).toBeCloseTo(5.3 * MGDL_PER_MMOL, 3);
+    expect(row.value).toBe(Math.round(5.3 * MGDL_PER_MMOL * 10) / 10);
     expect((row.measuredAt as Date).toISOString()).toBe(
       "2024-04-03T02:15:00.000Z",
     );

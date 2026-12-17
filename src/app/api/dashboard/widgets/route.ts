@@ -9,16 +9,16 @@ import { apiHandler, requireAuth, requireRecordAuth } from "@/lib/api-handler";
 import { apiSuccess, safeJson, returnAllZodIssues } from "@/lib/api-response";
 import { annotate } from "@/lib/logging/context";
 import { toJson } from "@/lib/db";
+import { withUserRowLock } from "@/lib/user-row-lock";
 import {
   takeBaseToken,
-  guardedUserUpdate,
+  guardedUserDocumentUpdate,
+  readUserDocumentToken,
   invalidBaseTokenError,
 } from "@/lib/optimistic-lock";
 import {
   resolveDashboardLayout,
   DASHBOARD_WIDGET_CATALOGUE_IDS,
-  COMPARISON_BASELINES,
-  CHART_OVERLAY_KEYS,
   SCORE_RING_IDS,
   MAX_SELECTED_SCORE_RINGS,
   HERO_RING_IDS,
@@ -27,23 +27,36 @@ import {
   type DashboardLayout,
   type DashboardLayoutWithToken,
 } from "@/lib/dashboard-layout";
+import {
+  COMPARISON_BASELINES,
+  CHART_OVERLAY_KEYS,
+} from "@/lib/dashboard/chart-overlay-prefs";
 import { buildDashboardLayout } from "@/lib/dashboard/widgets/read-layout";
 import { resolveUnavailableWidgetIds } from "@/lib/dashboard/widgets/unavailable-widgets";
 import { dropUnknownWidgetIds } from "@/lib/dashboard/widgets/unknown-ids";
 import { reportLayoutValidationFailure } from "@/lib/dashboard/widgets/validation-report";
-import { layoutToStore } from "@/lib/dashboard/widgets/merge-stored";
+import {
+  HERO_ITEM_KINDS_HEADER,
+  heldHeroItemKinds,
+  layoutToStore,
+} from "@/lib/dashboard/widgets/merge-stored";
 import { resetDashboardLayout } from "@/lib/dashboard/widgets/reset-layout";
-import { PRIORITY_ITEM_KINDS } from "@/lib/daily/priority-item";
+import { HERO_ITEM_KINDS } from "@/lib/daily/priority-item";
+import {
+  MAX_NIGHT_OVERLAY_LINES,
+  NIGHT_OVERLAY_KINDS,
+} from "@/lib/sleep/night-overlay-kinds";
 import { z } from "zod/v4";
 import { invalidateUserDashboardWidgets } from "@/lib/cache/invalidate";
-import { cached, caches, type ServerCache } from "@/lib/cache/server-cache";
+import { caches, type ServerCache } from "@/lib/cache/server-cache";
+import { cachedAtRevision } from "@/lib/cache/cached-at-revision";
 import type { NextRequest } from "next/server";
 
 // Single source of truth — every widget id the layout accepts. The
 // Settings → Dashboard UI iterates the full layout; missing an id here
 // used to make the PUT 422 silently (the toast surfaced "Layout konnte
 // nicht gespeichert werden") and the user's tile-toggle looked like it
-// did nothing because the save round-trip never completed. v1.4.16 A5
+// did nothing because the save round-trip never completed. v1.4.16
 // root-cause: `achievements` was absent so every save against the
 // default layout was rejected.
 //
@@ -73,6 +86,9 @@ const layoutSchema = z.object({
         // updated; the resolver mirrors `visible` when omitted.
         tileVisible: z.boolean().optional(),
         order: z.number().int().min(0).max(99),
+        // The tile always makes the dashboard's one row. Optional and
+        // additive; only `true` is stored.
+        pinned: z.boolean().optional(),
       }),
     )
     .min(1)
@@ -128,6 +144,10 @@ const layoutSchema = z.object({
         rangePoints: z
           .union([z.literal(0), z.literal(7), z.literal(30), z.literal(90)])
           .optional(),
+        overlayLines: z
+          .array(z.enum(NIGHT_OVERLAY_KINDS))
+          .max(MAX_NIGHT_OVERLAY_LINES)
+          .optional(),
       }),
     )
     .optional(),
@@ -150,8 +170,8 @@ const layoutSchema = z.object({
   // Today hero item visibility. Empty is an explicit all-off choice; omission
   // preserves the stored value for clients that predate this field.
   enabledHeroItemKinds: z
-    .array(z.enum(PRIORITY_ITEM_KINDS))
-    .max(PRIORITY_ITEM_KINDS.length)
+    .array(z.enum(HERO_ITEM_KINDS))
+    .max(HERO_ITEM_KINDS.length)
     .optional(),
   // Hero primary content — what the dashboard hero card leads with:
   // "score" (default) or "reminders" (the worth-a-look rail promoted into
@@ -166,8 +186,15 @@ const layoutSchema = z.object({
   // preserve-when-absent contract as `hero`; the default (shown) is omitted
   // from storage.
   todayCardVisible: z.boolean().optional(),
+  // Whether "All values" under the tile row is open. Same additive,
+  // preserve-when-absent contract; the default (closed) is omitted from
+  // storage.
+  tilesExpanded: z.boolean().optional(),
+  // Whether the owner chose the tile set (`isTileChoiceDeliberate`). Same
+  // additive, preserve-when-absent contract; only `true` is stored.
+  tilesCustomized: z.boolean().optional(),
   // v1.32.16 (issue #581) — the optimistic-concurrency base token used to
-  // live here. v1.32.21 (R5a) moved it to the shared `takeBaseToken` helper,
+  // live here. v1.32.21 moved it to the shared `takeBaseToken` helper,
   // which strips it BEFORE this parse: the token is transport, not a layout
   // field, and pulling it pre-Zod keeps the domain schema pure.
 });
@@ -191,13 +218,15 @@ export const GET = apiHandler(async () => {
   // arranged it.
   const { user } = await requireRecordAuth("read", "record");
 
-  // 5-minute TTL per blueprint §5; the layout changes only when the user
-  // hits the Settings → Dashboard save button, which invalidates this
-  // cache via `invalidateUserDashboardWidgets()`. Keyed on the resolved id, so
-  // a delegated read fills the owner's cell and never their own.
-  const layout = await cached(
+  // 5-minute TTL per blueprint §5. The cell is served only while its token
+  // is the layout's current revision, so a writer that changed the layout
+  // without invalidating (the chart-overlay toggle, a restore) can never hand
+  // out a stale token. Keyed on the resolved id, so a delegated read fills
+  // the owner's cell and never their own.
+  const layout = await cachedAtRevision(
     caches.dashboardWidgets as ServerCache<DashboardLayoutWithToken>,
     user.id,
+    await readUserDocumentToken(user.id, "dashboardWidgets"),
     () => buildDashboardLayout(user.id),
     annotate,
   );
@@ -223,7 +252,7 @@ export const PUT = apiHandler(async (request: NextRequest) => {
   // which persists through here and therefore 403s under a switch. That is the
   // right refusal: the baseline is stored on the owner's row and a delegate
   // flipping it would change what the owner sees on their own next visit.
-  const { user } = await requireAuth();
+  const { user, authMethod } = await requireAuth();
 
   const { data: rawBody, error: jsonError } = await safeJson(request, {
     maxBytes: 256 * 1024,
@@ -233,7 +262,7 @@ export const PUT = apiHandler(async (request: NextRequest) => {
   // v1.32.21 — pull the optimistic-concurrency base token off the body
   // BEFORE anything else touches it (issue #581). A malformed token 422s
   // without a write; an absent token takes the unconditional backward-compat
-  // arm inside `guardedUserUpdate` below.
+  // arm inside `guardedUserDocumentUpdate` below.
   const taken = takeBaseToken(rawBody);
   if ("invalid" in taken) return invalidBaseTokenError();
   const base = taken.base;
@@ -258,25 +287,38 @@ export const PUT = apiHandler(async (request: NextRequest) => {
   // requires it; `coerceChartOverlayPrefsMap` inside the serializer fills
   // that gap, so the assertion is safe. The concurrency token was split off
   // pre-Zod, so `parsed.data` can never leak it into the stored blob.
-  const normalized = await layoutToStore(
-    user.id,
-    parsed.data as Partial<DashboardLayout>,
-  );
+  // Read, merge and write under the row lock: a tokenless write is
+  // unconditional, and two that overlap would each carry forward a stored
+  // copy without the other's change.
+  const { normalized, guarded } = await withUserRowLock(user.id, async (tx) => {
+    const normalized = await layoutToStore(
+      user.id,
+      parsed.data as Partial<DashboardLayout>,
+      heldHeroItemKinds(
+        authMethod,
+        request.headers.get(HERO_ITEM_KINDS_HEADER),
+      ),
+    );
 
-  // Optimistic concurrency through the shared `guardedUserUpdate` helper.
-  // When a client sends the `baseUpdatedAt` token it read with the layout, the
-  // write succeeds only while the stored row still carries that token. A stale
-  // base returns 409 without writing. Clients that omit the token keep the
-  // legacy unconditional write.
-  const guarded = await guardedUserUpdate({
-    userId: user.id,
-    base,
-    data: { dashboardWidgetsJson: toJson(normalized) },
-    conflict: {
-      action: "dashboard.widgets.conflict",
-      errorCode: "dashboard_layout_conflict",
-      message: "Dashboard layout changed since it was loaded",
-    },
+    // Optimistic concurrency through the shared `guardedUserDocumentUpdate`
+    // helper. When a client sends the `baseUpdatedAt` token it read with the
+    // layout, the write succeeds only while the stored layout still carries that
+    // revision. A stale
+    // base returns 409 without writing. Clients that omit the token keep the
+    // legacy unconditional write.
+    const guarded = await guardedUserDocumentUpdate({
+      userId: user.id,
+      document: "dashboardWidgets",
+      base,
+      data: { dashboardWidgetsJson: toJson(normalized) },
+      conflict: {
+        action: "dashboard.widgets.conflict",
+        errorCode: "dashboard_layout_conflict",
+        message: "Dashboard layout changed since it was loaded",
+      },
+      client: tx,
+    });
+    return { normalized, guarded };
   });
   if ("conflict" in guarded) return guarded.conflict;
   const freshUpdatedAt = guarded.updatedAt;

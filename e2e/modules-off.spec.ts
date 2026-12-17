@@ -10,7 +10,7 @@
  *   - the Mood nav entry,
  *   - the Mood and Medications pills in the Insights tab strip,
  *   - the mood slot in the Insights trends row (the row fills from the next
- *     metric instead),
+ *     metric with data instead, pulse here),
  *   - Mood and Medication in the add menu,
  *   - `/insights/mood` renders the module notice, not the page,
  *
@@ -59,7 +59,7 @@ async function setModules(page: Page, on: boolean): Promise<void> {
   ).toBe(200);
 }
 
-/** One mood entry and one medication, created once, through the app. */
+/** One mood entry, one medication and one pulse reading, created once, through the app. */
 async function seed(page: Page): Promise<void> {
   const state = await modulesSeedState();
   if (state.moodEntries === 0) {
@@ -76,6 +76,15 @@ async function seed(page: Page): Promise<void> {
         name: "Module journey",
         dose: "5 mg",
         schedules: [{ windowStart: "08:00", windowEnd: "09:00" }],
+      }),
+    ).toBe(201);
+  }
+  if (state.pulseReadings === 0) {
+    expect(
+      await send(page, "POST", "/api/measurements", {
+        type: "PULSE",
+        value: 64,
+        measuredAt: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
       }),
     ).toBe(201);
   }
@@ -153,9 +162,7 @@ test("mood and medications, switched off, leave every surface they own", async (
   );
   await expect(notice).toBeVisible({ timeout: 15_000 });
   await expect(notice).toHaveAttribute("data-module-access", "disabled");
-  await expect(
-    page.locator('[data-slot="module-off-open-settings"]'),
-  ).toBeVisible();
+  await expect(page.locator('[data-slot="module-off-turn-on"]')).toBeVisible();
   await expect(page.locator('[data-slot="chart-error-state"]')).toHaveCount(0);
 
   // The add menu offers a measurement and nothing the modules owned.

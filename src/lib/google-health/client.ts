@@ -43,6 +43,41 @@ export interface GoogleHealthProfile {
   name?: string;
   id?: string;
 }
+
+/**
+ * The OAuth grant worked, but the Google account has no Google Health
+ * profile, so the API has nothing to read. Google answers 400
+ * `FAILED_PRECONDITION` with an `ErrorInfo` detail whose `reason` is
+ * `ACCOUNT_NOT_LINKED` (domain `health.googleapis.com`). The owner has to sign
+ * in to the Google Health app once (or migrate a classic Fitbit account) and
+ * connect again; nothing on this side can fix it.
+ * Docs: https://developers.google.com/health/troubleshooting
+ */
+export class GoogleHealthAccountNotLinkedError extends GoogleHealthApiError {
+  constructor(opts: ConstructorParameters<typeof GoogleHealthApiError>[0]) {
+    super(opts);
+    this.name = "GoogleHealthAccountNotLinkedError";
+  }
+}
+
+/** True when a Google Health response is the `ACCOUNT_NOT_LINKED` refusal. */
+export function isGoogleHealthAccountNotLinked(
+  status: number,
+  json: unknown,
+): boolean {
+  if (status !== 400 || !json || typeof json !== "object") return false;
+  const details = (json as { error?: { details?: unknown } }).error?.details;
+  return (
+    Array.isArray(details) &&
+    details.some(
+      (d) =>
+        !!d &&
+        typeof d === "object" &&
+        (d as { reason?: unknown }).reason === "ACCOUNT_NOT_LINKED",
+    )
+  );
+}
+
 export async function fetchProfile(
   accessToken: string,
 ): Promise<GoogleHealthProfile> {
@@ -72,13 +107,16 @@ export async function fetchProfile(
           : verdict.reason,
   });
   if (verdict.classification !== "success") {
-    throw new GoogleHealthApiError({
+    const opts = {
       verb: "fetchProfile",
       classification: verdict.classification,
       httpStatus: verdict.httpStatus,
       reason: verdict.reason,
       upstreamError: apiErrorDetail,
-    });
+    };
+    throw isGoogleHealthAccountNotLinked(res.status, json)
+      ? new GoogleHealthAccountNotLinkedError(opts)
+      : new GoogleHealthApiError(opts);
   }
   return (json ?? {}) as GoogleHealthProfile;
 }
@@ -105,33 +143,48 @@ export function resolveGoogleHealthUserId(
  * The Google Health user id from `users/me/identity` (`healthUserId`), or
  * null when the read fails or carries none. Used when the profile names the
  * account only through the `me` alias. Best-effort: an account whose id
- * cannot be read still connects, with the id left unknown.
+ * cannot be read still connects, with the id left unknown. The one refusal
+ * that is not swallowed is `ACCOUNT_NOT_LINKED`: there is no account to
+ * connect, so it throws `GoogleHealthAccountNotLinkedError`.
  * Docs: https://developers.google.com/health/reference/rest/v4/users/getIdentity
  */
 export async function fetchHealthUserId(
   accessToken: string,
 ): Promise<string | null> {
   const start = performance.now();
+  let res: Response;
   try {
-    const res = await safeFetch(`${GOOGLE_HEALTH_API_BASE}/users/me/identity`, {
+    res = await safeFetch(`${GOOGLE_HEALTH_API_BASE}/users/me/identity`, {
       method: "GET",
       headers: { Authorization: `Bearer ${accessToken}` },
     });
-    getEvent()?.addExternalCall({
-      service: "google-health",
-      method: "fetchIdentity",
-      duration_ms: Math.round(performance.now() - start),
-      status: res.status,
-    });
-    if (!res.ok) return null;
-    const json = (await res.json().catch(() => null)) as {
-      healthUserId?: unknown;
-    } | null;
-    const id = json?.healthUserId;
-    return typeof id === "string" && id !== "" && id !== "me" ? id : null;
   } catch {
     return null;
   }
+  getEvent()?.addExternalCall({
+    service: "google-health",
+    method: "fetchIdentity",
+    duration_ms: Math.round(performance.now() - start),
+    status: res.status,
+  });
+  const json = (await res.json().catch(() => null)) as {
+    healthUserId?: unknown;
+  } | null;
+  if (!res.ok) {
+    if (isGoogleHealthAccountNotLinked(res.status, json)) {
+      const verdict = classifyGoogleHealthResponse(res.status);
+      throw new GoogleHealthAccountNotLinkedError({
+        verb: "fetchIdentity",
+        classification: verdict.classification,
+        httpStatus: verdict.httpStatus,
+        reason: verdict.reason,
+        upstreamError: extractGoogleApiErrorDetail(json),
+      });
+    }
+    return null;
+  }
+  const id = json?.healthUserId;
+  return typeof id === "string" && id !== "" && id !== "me" ? id : null;
 }
 
 /**
@@ -343,7 +396,12 @@ export async function fetchDailyRollUp(
     new Date(now.getTime() - GOOGLE_HEALTH_ROLLUP_BACKFILL_DAYS * DAY_MS);
   // End exclusive at tomorrow (user-local) so today's running total is covered.
   const startCivil = civilDateInTz(from, query.tz);
-  const endCivil = civilDateInTz(new Date(now.getTime() + DAY_MS), query.tz);
+  // Tomorrow is the civil day after today's, not the day `now + 24 h` falls
+  // on: in the first local hour of a 25-hour day that is still today, and
+  // the exclusive end would leave today's running total out.
+  const endCivil = utcMsToCivil(
+    civilToUtcMs(civilDateInTz(now, query.tz)) + DAY_MS,
+  );
 
   let requestCount = 0;
 
@@ -365,7 +423,7 @@ export async function fetchDailyRollUp(
           const body = buildDailyRollUpBody(chunk, pageToken);
 
           requestCount += 1;
-          const { json, verdict, apiErrorDetail } =
+          const { json, verdict, apiErrorDetail, retryAfterMs } =
             await googleHealthDataRequest<GoogleHealthRollupPage>(
               accessToken,
               `${verb}(chunk=${index},page=${pageCount})`,
@@ -389,6 +447,7 @@ export async function fetchDailyRollUp(
               httpStatus: verdict.httpStatus,
               reason: verdict.reason,
               upstreamError: apiErrorDetail,
+              retryAfterMs,
             });
           }
 

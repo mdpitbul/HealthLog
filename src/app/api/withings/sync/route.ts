@@ -6,11 +6,12 @@ import { readSyncTriggerBody } from "@/lib/integrations/sync-request";
 import { resolveSyncOutcome } from "@/lib/outcome/written-outcome";
 import { syncUserMeasurements } from "@/lib/withings/sync";
 import { NextRequest } from "next/server";
+import { withDataChangeOrigin } from "@/lib/push-relay/data-changed";
 
 /**
  * Manually trigger a Withings sync for the current user.
  *
- * Rate-limited on both arms, matching the Fitbit / Google Health siblings.
+ * Rate-limited on both arms, matching the Google Health sibling.
  * This route and the WHOOP one were the two that never got a limiter, while
  * `fullSync` drives the full measure-history walk against Withings' per-user
  * budget: a tight loop or a stolen native token could exhaust it and pin
@@ -45,6 +46,9 @@ export const POST = apiHandler(async (request: NextRequest) => {
     }
   }
 
-  const result = await syncUserMeasurements(user.id, { fullSync });
+  const result = await withDataChangeOrigin(
+    request.headers.get("x-device-id"),
+    () => syncUserMeasurements(user.id, { fullSync }),
+  );
   return apiSuccess({ ...resolveSyncOutcome(result), fullSync });
 });

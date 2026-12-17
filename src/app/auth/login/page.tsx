@@ -11,7 +11,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
 import { describePasskeyError } from "@/lib/passkey-errors";
-import { useTranslations } from "@/lib/i18n/context";
+import type { Formatters } from "@/lib/format-locale";
+import { useFormatters, useTranslations } from "@/lib/i18n/context";
 import { queryKeys } from "@/lib/query-keys";
 import {
   ApiError,
@@ -26,7 +27,6 @@ import { clearOfflineCachesForSessionEnd } from "@/lib/pwa/query-persister";
 import { clearOfflineCachesBeforeLeaving } from "@/lib/pwa/clear-before-leaving";
 import { sanitizeSameOriginPath } from "@/lib/url-safety";
 import { localizedSignInError } from "@/lib/api/localized-error";
-import { formatDate } from "@/lib/format";
 import {
   InsecureTransportBanner,
   useClientTransport,
@@ -38,6 +38,7 @@ const INSECURE_TRANSPORT_CODE = "auth.session.insecure_transport";
 /** The server's refusal for an account pending deletion. */
 const DELETION_PENDING = "auth.account.deletion_pending";
 import { loadDocument } from "@/lib/navigation/load-document";
+import { useRegistrationStatus } from "@/hooks/use-registration-status";
 
 type Translate = (key: string, params?: Record<string, string>) => string;
 
@@ -45,9 +46,13 @@ type Translate = (key: string, params?: Record<string, string>) => string;
  * An account pending deletion: the date it is erased, when the server named
  * one, and who can still stop it.
  */
-function deletionPendingMessage(t: Translate, purgeAt: unknown): string {
+function deletionPendingMessage(
+  t: Translate,
+  fmt: Formatters,
+  purgeAt: unknown,
+): string {
   return typeof purgeAt === "string" && !Number.isNaN(Date.parse(purgeAt))
-    ? t("auth.deletionPending", { date: formatDate(purgeAt) })
+    ? t("auth.deletionPending", { date: fmt.date(purgeAt) })
     : t("auth.deletionPendingNoDate");
 }
 
@@ -55,12 +60,13 @@ function deletionPendingMessage(t: Translate, purgeAt: unknown): string {
 function signInRedirectError(
   searchParams: URLSearchParams,
   t: Translate,
+  fmt: Formatters,
 ): string | null {
   const oidcError = searchParams.get("error");
   // The SSO start refused a page on plain http://; the banner says why.
   if (!oidcError || oidcError === "insecure_transport") return null;
   if (oidcError === "account_deletion_pending") {
-    return deletionPendingMessage(t, searchParams.get("purgeAt"));
+    return deletionPendingMessage(t, fmt, searchParams.get("purgeAt"));
   }
   const key: Record<string, string> = {
     oidc_denied: "auth.oidc.errorDenied",
@@ -69,6 +75,7 @@ function signInRedirectError(
     oidc_identity_conflict: "auth.oidc.errorIdentityConflict",
     oidc_link_required: "auth.oidc.errorLinkRequired",
     oidc_registration_disabled: "auth.oidc.errorRegistrationDisabled",
+    oidc_setup_required: "auth.oidc.errorSetupRequired",
   };
   return t(key[oidcError] ?? "auth.oidc.errorFailed");
 }
@@ -77,7 +84,7 @@ export default function LoginPage() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const queryClient = useQueryClient();
-  const { t } = useTranslations();
+  const [{ t }, fmt] = [useTranslations(), useFormatters()];
   // The SSO callback sends a browser here when its email matches an account
   // that exists but is not linked yet: the person signs in to that account
   // once with its own credential, which links it. Under an SSO-only policy
@@ -89,7 +96,7 @@ export default function LoginPage() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(() =>
-    signInRedirectError(searchParams, t),
+    signInRedirectError(searchParams, t, fmt),
   );
   const [loading, setLoading] = useState(false);
   // v1.23 — second step of login when the password response carries
@@ -107,27 +114,14 @@ export default function LoginPage() {
   // standalone alert detached from the form.
   const errorId = useId();
   const errorDescriptor = error ? errorId : undefined;
-  const { data: registrationStatus } = useQuery({
-    queryKey: queryKeys.authRegistrationStatus(),
-    queryFn: async () => {
-      try {
-        const data = await apiGet<{
-          registrationEnabled?: boolean;
-          sessionCookieSecure?: boolean;
-        }>("/api/auth/registration-status", { cache: "no-store" });
-        return {
-          registrationEnabled: Boolean(data?.registrationEnabled ?? true),
-          sessionCookieSecure: data?.sessionCookieSecure === true,
-        };
-      } catch {
-        // Fail open, exactly as the raw `if (!res.ok) return true` did; and
-        // no transport gate without the server's word on its cookies.
-        return { registrationEnabled: true, sessionCookieSecure: false };
-      }
-    },
-    staleTime: 60 * 1000,
-  });
+  const { data: registrationStatus } = useRegistrationStatus();
   const registrationEnabled = registrationStatus?.registrationEnabled;
+  // 1.50 — a server with no account has nobody to sign in: its start is the
+  // owner setup on the registration page (the setup code, then the account).
+  const setupRequired = registrationStatus?.setupRequired === true;
+  useEffect(() => {
+    if (setupRequired) router.replace("/auth/register");
+  }, [setupRequired, router]);
 
   // #1097 — a server that sets its sign-in cookie only over https:// cannot
   // sign anyone in on a plain http:// page: the browser drops the cookie. Say
@@ -155,7 +149,7 @@ export default function LoginPage() {
       return true;
     }
     if (err instanceof ApiError && err.meta?.errorCode === DELETION_PENDING) {
-      setError(deletionPendingMessage(t, err.meta?.purgeAt));
+      setError(deletionPendingMessage(t, fmt, err.meta?.purgeAt));
       return true;
     }
     return false;
@@ -478,7 +472,7 @@ export default function LoginPage() {
 
             {(!oidcStatus?.only || linkPending) && (
               <>
-                {/* Phase A5 / B-mobile: bumped from default size (h-9, 36px)
+                {/* Mobile audit: bumped from default size (h-9, 36px)
                   to size="lg" so the login CTAs meet WCAG 2.5.5 (44px
                   minimum) on mobile. Login is the most-tapped flow on a
                   fresh install. */}

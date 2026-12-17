@@ -1,9 +1,13 @@
 import { prisma } from "@/lib/db";
 import { getBmiSystemPrompt, getBmiUserPrompt } from "@/lib/ai/prompts/bmi";
 import { classifyBMI } from "@/lib/analytics/classifications";
+import { pregnancyContextActive } from "@/lib/cycle/pregnancy-context";
 import { getNoKeyBmiStatusText } from "@/lib/insights/no-key-fallbacks";
 import { computeSteadyRun } from "@/lib/insights/assessment-context";
-import { applyPayloadBudget } from "@/lib/insights/bucket-series";
+import {
+  applyPayloadBudget,
+  dayOffsetToDayKey,
+} from "@/lib/insights/bucket-series";
 import {
   buildGradedSeriesWithRollups,
   scaleGradedSeries,
@@ -27,6 +31,10 @@ import {
   type StatusCardPlugin,
   type StatusTextResult,
 } from "@/lib/insights/status-pipeline";
+import { heightSquaredM2 } from "@/lib/analytics/classifications";
+import { pickCanonicalSourceRows } from "@/lib/analytics/source-priority";
+import { loadUserSourcePriority } from "@/lib/rollups/measurement-read";
+import { userDayKey } from "@/lib/tz/resolver";
 
 /**
  * Public entry — unchanged signature. Prepares the card (cache-read,
@@ -82,6 +90,23 @@ async function buildBmiSnapshot(
     };
   }
 
+  // During a pregnancy or its postpartum weeks a BMI band frames a body that
+  // is supposed to change: no assessment, and no model call to write one.
+  if (await pregnancyContextActive(prisma, userId, userTz)) {
+    return {
+      phase: "served",
+      result: {
+        hasProvider: true,
+        text:
+          locale === "de"
+            ? "Während der Schwangerschaft und der Zeit danach gibt es keine BMI-Einschätzung."
+            : "There is no BMI assessment during a pregnancy and the weeks after it.",
+        cached: true,
+        updatedAt: null,
+      },
+    };
+  }
+
   // v1.18.11 — input gate for this slow-moving metric. The snapshot
   // derives from WEIGHT rows and the profile heightCm; a cheap probe over
   // both fingerprints the inputs, so a non-forced unchanged week re-stamps
@@ -101,32 +126,18 @@ async function buildBmiSnapshot(
   // v1.4.28 — cap the snapshot input (weight runs at most once
   // per day for typical users; 365 covers a full year while the
   // downstream payload budget trims further).
-  const measurements = await prisma.measurement
-    .findMany({
-      where: {
-        userId,
-        type: "WEIGHT",
-        // Soft-deleted rows must never reach the prompt snapshot.
-        deletedAt: null,
-      },
-      orderBy: { measuredAt: "desc" },
-      take: 365,
-      select: {
-        value: true,
-        measuredAt: true,
-      },
-    })
-    .then((rows) => rows.reverse());
+  const measurements = await readWeightRows(userId, userTz);
 
   const now = new Date();
   // v1.2.5 — bucket day windows on the user's own calendar so a
   // near-midnight reading lands on the user's day for non-Berlin self-hosters.
   // `userTz` was already resolved above for the cache day-key.
-  const heightFactor = (user.heightCm / 100) ** 2;
+  const heightFactor = heightSquaredM2(user.heightCm);
 
   const bmiPoints = measurements.map((measurement) => ({
     measuredAt: measurement.measuredAt,
     value: round(measurement.value / heightFactor, 2),
+    timeZone: measurement.timeZone,
   }));
   // `applyPayloadBudget` daily buckets drive the latest/previous focus;
   // the compact graded series is what reaches the prompt.
@@ -186,8 +197,11 @@ async function buildBmiSnapshot(
         bmiSeries.daily.map((bucket) => ({ value: bucket.value })),
       ),
       series: bmiGraded,
+      // Dated the way the weight card dates its latest day, so the
+      // assessment can name the day its figure belongs to.
       latestDayFocus: latestBmi
         ? {
+            day: dayOffsetToDayKey(now, latestBmi.dayOffset, userTz),
             dayOffset: latestBmi.dayOffset,
             value: latestBmi.value,
             classification: latestClassification,
@@ -241,3 +255,30 @@ const BMI_STATUS_CARD: StatusCardPlugin<StatusTextResult, undefined> = {
   emptyMessage: "Bmi-status summary was empty after normalization",
   build: buildBmiSnapshot,
 };
+
+/**
+ * The newest 365 weight readings, oldest first; soft-deleted rows never
+ * reach the prompt snapshot. A day weighed by two sources keeps the one the
+ * person's ladder puts first, as the weight chart does.
+ */
+async function readWeightRows(userId: string, userTz: string) {
+  const rows = await prisma.measurement.findMany({
+    where: { userId, type: "WEIGHT", deletedAt: null },
+    orderBy: [{ measuredAt: "desc" }, { id: "desc" }],
+    take: 365,
+    select: {
+      value: true,
+      measuredAt: true,
+      timeZone: true,
+      source: true,
+      deviceType: true,
+      type: true,
+    },
+  });
+  return pickCanonicalSourceRows(
+    rows.reverse(),
+    "weight",
+    await loadUserSourcePriority(userId),
+    (d) => userDayKey(d, userTz),
+  ).canonicalRows;
+}

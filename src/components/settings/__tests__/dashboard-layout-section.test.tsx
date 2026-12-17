@@ -9,8 +9,9 @@ import {
   IOS_PIN_ONLY_WIDGET_IDS,
   type DashboardLayout,
 } from "@/lib/dashboard-layout";
-import { PRIORITY_ITEM_KINDS } from "@/lib/daily/priority-item";
+import { OPTIONAL_ASK_KINDS } from "@/lib/daily/ask-intents";
 import { NATIVE_ONLY_WIDGET_LABEL_KEYS } from "@/lib/dashboard/widget-modules";
+import { isChartCapableWidget } from "@/components/dashboard/dashboard-gates";
 
 // v1.11.2 — the web Settings list renders one row per WRITABLE id
 // (`DASHBOARD_WIDGET_IDS`) MINUS the `IOS_PIN_ONLY_WIDGET_IDS` (writable so
@@ -122,18 +123,48 @@ describe("<DashboardLayoutSection> — tile + chart split", () => {
     expect(html).toContain('data-slot="widget-chart-switch"');
   });
 
-  it("each widget paints exactly one tile-switch and one chart-switch", () => {
+  it("each row paints one tile switch and a chart switch only when chart-capable", () => {
     const html = render(<DashboardLayoutSection id="dashboard-layout" />);
     const tileSwitches = html.match(/data-slot="widget-tile-switch"/g) ?? [];
     const chartSwitches = html.match(/data-slot="widget-chart-switch"/g) ?? [];
-    // One tile + one chart switch per row: the WEB-renderable widgets in
-    // the sortable list, plus the native-only rows below it (issue #581 —
-    // the iOS-pin-only ids the default layout carries).
+    const emptyChartCells =
+      html.match(/data-slot="widget-chart-switch-empty"/g) ?? [];
+    // One tile switch per row: the WEB-renderable widgets in the sortable
+    // list, plus the native-only rows below it (issue #581 — the
+    // iOS-pin-only ids the default layout carries).
     const nativeRows = (html.match(/data-slot="native-widget-row"/g) ?? [])
       .length;
     expect(nativeRows).toBe(IOS_PIN_ONLY_WIDGET_IDS.length);
-    expect(tileSwitches).toHaveLength(WEB_RENDERABLE_ROW_COUNT + nativeRows);
-    expect(chartSwitches).toHaveLength(WEB_RENDERABLE_ROW_COUNT + nativeRows);
+    const rowCount = WEB_RENDERABLE_ROW_COUNT + nativeRows;
+    expect(tileSwitches).toHaveLength(rowCount);
+    // Issue #1830 — the chart column holds a switch only for a widget with
+    // a chart-row card, and an empty cell of the same width otherwise.
+    const chartCapableRows = DEFAULT_DASHBOARD_LAYOUT.widgets.filter(
+      (w) =>
+        isChartCapableWidget(w.id) &&
+        !(IOS_PIN_ONLY_WIDGET_IDS as readonly string[]).includes(w.id),
+    ).length;
+    expect(chartCapableRows).toBeGreaterThan(0);
+    expect(chartSwitches).toHaveLength(chartCapableRows);
+    expect(emptyChartCells).toHaveLength(rowCount - chartCapableRows);
+  });
+
+  it("offers no chart switch for a widget without a chart-row card (#1830)", () => {
+    // A stored chart flag on such a widget stays as it is and is ignored.
+    queryState.layout = {
+      ...DEFAULT_DASHBOARD_LAYOUT,
+      widgets: DEFAULT_DASHBOARD_LAYOUT.widgets.map((w) =>
+        w.id === "glucose" ? { ...w, visible: true, tileVisible: true } : w,
+      ),
+    };
+    const html = render(<DashboardLayoutSection id="dashboard-layout" />);
+    expect(isChartCapableWidget("glucose")).toBe(false);
+    expect(html).toContain('aria-label="Blood glucose: Tile"');
+    expect(html).not.toContain('aria-label="Blood glucose: Chart"');
+    // A chart-capable widget keeps both switches.
+    expect(isChartCapableWidget("weight")).toBe(true);
+    expect(html).toContain('aria-label="Weight: Tile"');
+    expect(html).toContain('aria-label="Weight: Chart"');
   });
 });
 
@@ -322,7 +353,7 @@ describe("<DashboardLayoutSection> — native-only widget group (issue #581)", (
     ...DASHBOARD_IOS_ONLY_WIDGET_IDS,
   ];
 
-  it("offers a tile and a chart switch for BMI when the layout carries it", () => {
+  it("offers a tile switch and no chart switch for BMI when the layout carries it", () => {
     queryState.layout = {
       ...DEFAULT_DASHBOARD_LAYOUT,
       widgets: [
@@ -340,13 +371,15 @@ describe("<DashboardLayoutSection> — native-only widget group (issue #581)", (
 
     expect(html).toContain('data-widget-id="bmi"');
     expect(html).toContain('aria-label="BMI: Tile"');
-    expect(html).toContain('aria-label="BMI: Chart"');
+    // No client draws a chart from a native-only widget's chart flag.
+    expect(html).not.toContain('aria-label="BMI: Chart"');
     // Reflects the stored flags rather than inventing a default.
     const row = html.match(
       /data-widget-id="bmi"[\s\S]*?(?=data-slot="native-widget-row"|$)/,
     )![0];
     expect(row).toContain('data-slot="widget-tile-switch"');
-    expect(row).toContain('data-slot="widget-chart-switch"');
+    expect(row).not.toContain('data-slot="widget-chart-switch"');
+    expect(row).toContain('data-slot="widget-chart-switch-empty"');
     // ...and it is NOT in the sortable web list (no drag handle for it).
     const handles = html.match(/data-slot="widget-drag-handle"/g) ?? [];
     expect(handles).toHaveLength(WEB_RENDERABLE_ROW_COUNT);
@@ -517,13 +550,18 @@ describe("<DashboardLayoutSection> — hero content", () => {
     }
   });
 
-  it("renders one switch for every current priority-item kind", () => {
+  it("renders one switch for every optional ask category, none for the mandatory ones", () => {
     const html = render(<DashboardLayoutSection id="dashboard-layout" />);
     expect(html).toContain('data-slot="hero-content-settings"');
     const switches = html.match(/data-slot="hero-item-switch"/g) ?? [];
-    expect(switches).toHaveLength(PRIORITY_ITEM_KINDS.length);
+    expect(switches).toHaveLength(OPTIONAL_ASK_KINDS.length);
+    // A dose past its time and the server questions cannot be switched off;
+    // the note says so.
+    expect(html).toContain(
+      "Overdue doses and questions about the server always show.",
+    );
 
-    for (const kind of PRIORITY_ITEM_KINDS) {
+    for (const kind of OPTIONAL_ASK_KINDS) {
       const control = html.match(
         new RegExp(
           `<button[^>]*data-slot="hero-item-switch"[^>]*data-kind="${kind}"[^>]*>`,
@@ -543,7 +581,7 @@ describe("<DashboardLayoutSection> — hero content", () => {
     const html = render(<DashboardLayoutSection id="dashboard-layout" />);
     const switches =
       html.match(/<button[^>]*data-slot="hero-item-switch"[^>]*>/g) ?? [];
-    expect(switches).toHaveLength(PRIORITY_ITEM_KINDS.length);
+    expect(switches).toHaveLength(OPTIONAL_ASK_KINDS.length);
     for (const control of switches) {
       expect(control).toContain('data-state="checked"');
     }
@@ -558,7 +596,7 @@ describe("<DashboardLayoutSection> — hero content", () => {
     const switches = html.match(
       /<button[^>]*data-slot="hero-item-switch"[^>]*>/g,
     );
-    expect(switches).toHaveLength(PRIORITY_ITEM_KINDS.length);
+    expect(switches).toHaveLength(OPTIONAL_ASK_KINDS.length);
     for (const control of switches ?? []) {
       expect(control).toContain('data-state="unchecked"');
       expect(control).not.toContain('disabled=""');
@@ -583,22 +621,23 @@ describe("<DashboardLayoutSection> — hero content", () => {
     expect(serialized.enabledHeroItemKinds).toEqual([]);
   });
 
-  it("labels the switch collection and associates both explanatory texts", () => {
+  it("labels the switch collection and associates its note", () => {
     const html = render(<DashboardLayoutSection id="dashboard-layout" />);
     const fieldset = html.match(
       /<fieldset[^>]*data-slot="hero-content-settings"[^>]*>/,
     );
     expect(fieldset).not.toBeNull();
-    expect(fieldset![0]).toContain("rounded-lg");
+    expect(fieldset![0]).not.toContain("rounded-lg");
     const describedBy = fieldset![0].match(/aria-describedby="([^"]+)"/);
     expect(describedBy).not.toBeNull();
     const descriptionIds = describedBy![1].split(" ");
-    expect(descriptionIds).toHaveLength(2);
+    expect(descriptionIds).toHaveLength(1);
     for (const descriptionId of descriptionIds) {
       expect(html).toContain(`id="${descriptionId}"`);
     }
     expect(html).toContain("<legend");
-    expect(html).toContain("Today highlights");
+    // The rows the switches choose now sit in the morning's "To do today".
+    expect(html).toContain("To do today");
   });
 
   it("keeps every kind visible when unrelated modules are disabled", () => {
@@ -609,19 +648,21 @@ describe("<DashboardLayoutSection> — hero content", () => {
     };
     const html = render(<DashboardLayoutSection id="dashboard-layout" />);
     const switches = html.match(/data-slot="hero-item-switch"/g) ?? [];
-    expect(switches).toHaveLength(PRIORITY_ITEM_KINDS.length);
+    expect(switches).toHaveLength(OPTIONAL_ASK_KINDS.length);
   });
 
-  it("renders localized Today-highlight labels", () => {
+  it("renders localized To-do-today labels", () => {
     const html = render(<DashboardLayoutSection id="dashboard-layout" />, "de");
-    expect(html).toContain("Highlights für heute");
+    expect(html).toContain("Heute zu tun");
     expect(html).toContain("Medikamentendosen");
-    expect(html).toContain("Neue EKG-Aufzeichnungen");
+    expect(html).toContain("Termine");
+    // Observations no longer ask on the start page, so they have no switch.
+    expect(html).not.toContain("Neue EKG-Aufzeichnungen");
   });
 
-  it("states that notification settings are managed separately", () => {
+  it("carries one note under the switches and no pointer to other settings", () => {
     const html = render(<DashboardLayoutSection id="dashboard-layout" />);
-    expect(html).toContain("Notification settings are managed separately.");
+    expect(html).not.toContain("Notification settings are managed separately.");
   });
 });
 
@@ -638,7 +679,7 @@ describe("<DashboardLayoutSection> — the top card switch", () => {
     expect(control(html)).toContain('data-state="checked"');
     const id = control(html).match(/id="([^"]+)"/)![1];
     expect(html).toContain(`for="${id}"`);
-    expect(html).toContain("Show the top card");
+    expect(html).toContain("Show the scores");
     expect(html).toContain("Using default layout");
   });
 
@@ -662,6 +703,6 @@ describe("<DashboardLayoutSection> — the top card switch", () => {
 
   it("labels it in German", () => {
     const html = render(<DashboardLayoutSection id="dashboard-layout" />, "de");
-    expect(html).toContain("Obere Karte anzeigen");
+    expect(html).toContain("Scores anzeigen");
   });
 });

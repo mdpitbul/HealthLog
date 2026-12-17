@@ -14,11 +14,12 @@
  *
  * GET lists the caller's assessments (totals + bands + flags only — item-level
  * answers are excluded from this surface by construction; the by-id sibling
- * route is the one read that decrypts them back).
+ * route is the one read that serves them). Each row also says where it came
+ * from (`source`) and whether its answers are there (`itemsUnavailable`), from
+ * the detail read's own decoder; only that boolean leaves the decode.
  */
 import { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
-import { invalidateUserHealthScore } from "@/lib/cache/invalidate";
 import { apiHandler, requireRecordAuth } from "@/lib/api-handler";
 import {
   apiError,
@@ -28,7 +29,6 @@ import {
 } from "@/lib/api-response";
 import { parseJsonBody } from "@/lib/api/body";
 import { annotate } from "@/lib/logging/context";
-import { afterMeasurementMutation } from "@/lib/rollups/after-measurement-mutation";
 import { auditLog } from "@/lib/auth/audit";
 import { withIdempotency } from "@/lib/idempotency";
 import { enqueueReminderSatisfy } from "@/lib/jobs/reminder-satisfy";
@@ -46,18 +46,14 @@ import {
 } from "@/lib/validations/external-id";
 import {
   INSTRUMENTS,
-  INSTRUMENT_MEASUREMENT_TYPE,
   isSafetyFlagged,
   scoreTotal,
   severityBand,
   type InstrumentId,
 } from "@/lib/mental-health/instruments";
 import { crisisResourcesForLocale } from "@/lib/mental-health/crisis-resources";
+import { writeAssessmentScoreProjection } from "@/lib/mental-health/score-projection";
 import { presentedWording } from "@/lib/mental-health/wording/resolve";
-import type {
-  MeasurementType,
-  MeasurementSource,
-} from "@/generated/prisma/client";
 import { apiListSuccess } from "@/lib/api/list-cap";
 import {
   computeAssessmentTrends,
@@ -70,6 +66,7 @@ import {
  */
 const TREND_READ_CAP = 1500;
 import { listPage } from "@/lib/http/list-query";
+import { decodeResponses } from "@/lib/mental-health/responses";
 
 /** The columns every read of an administration returns (`shapeRow`). */
 const ASSESSMENT_SELECT = {
@@ -111,6 +108,27 @@ function shapeRow(row: {
     crisisShownAt: row.crisisShownAt?.toISOString() ?? null,
     takenAt: row.takenAt.toISOString(),
     createdAt: row.createdAt.toISOString(),
+  };
+}
+
+/**
+ * A history row: the shared shape plus what the detail read says about the
+ * answers, so a history can say "answers not shared" without a detail read
+ * per row. The blob is decoded through the detail read's own decoder and only
+ * the boolean leaves; no answer is served or logged here.
+ */
+function shapeListRow(
+  row: Parameters<typeof shapeRow>[0] & {
+    source: string;
+    responsesEncrypted: Uint8Array;
+  },
+) {
+  const def = INSTRUMENTS[row.instrument as InstrumentId];
+  return {
+    ...shapeRow(row),
+    source: row.source,
+    itemsUnavailable: decodeResponses(row.responsesEncrypted, def)
+      .itemsUnavailable,
   };
 }
 
@@ -163,7 +181,7 @@ export const GET = apiHandler(async (request: NextRequest) => {
       orderBy: [{ takenAt: "desc" }, { id: "desc" }],
       take,
       skip: offset ?? 0,
-      select: ASSESSMENT_SELECT,
+      select: { ...ASSESSMENT_SELECT, source: true, responsesEncrypted: true },
     }),
   );
   // v1.44 — the change of each screener against its meaningful-change
@@ -184,7 +202,7 @@ export const GET = apiHandler(async (request: NextRequest) => {
     action: { name: "mental-health.list" },
     meta: { count: rows.length, trends: trends.length },
   });
-  return apiListSuccess({ assessments: rows.map(shapeRow), trends }, cap);
+  return apiListSuccess({ assessments: rows.map(shapeListRow), trends }, cap);
 });
 
 // `withIdempotency` lets a double-tap / retry re-send the same
@@ -367,7 +385,6 @@ async function postAssessment(request: NextRequest): Promise<Response> {
       if (winner) {
         annotate({
           action: { name: "mental-health.create.dedup" },
-          meta: { instrument: id },
         });
         return respondExisting(winner);
       }
@@ -375,44 +392,19 @@ async function postAssessment(request: NextRequest): Promise<Response> {
     throw err;
   }
 
-  // Read-optimised projection: the total rides a Measurement row so the existing
-  // chart/rollup infra reads the trend without ever touching item content. The
-  // externalId anchors the trend point to this administration; duplicate trend
-  // points are structurally impossible because a replayed externalId returns
-  // the existing assessment above before reaching this create. The row is
-  // `COMPUTED` — a server-derived projection of the encrypted answers, exactly
-  // like RECOVERY_SCORE: clients cannot attribute the COMPUTED source on any
-  // write surface, so a forged PHQ9_SCORE / GAD7_SCORE trend point can never
-  // enter through the measurement POST. The WEB/IOS provenance + client
-  // externalId live on the assessment this row links to.
-  await prisma.measurement.create({
-    data: {
-      userId: user.id,
-      type: INSTRUMENT_MEASUREMENT_TYPE[id] as MeasurementType,
-      value: total,
-      unit: "score",
-      source: "COMPUTED" as MeasurementSource,
-      measuredAt: when,
-      notes: null,
-      externalId: `assessment:${assessment.id}`,
-    },
+  // Read-optimised projection: the total rides a COMPUTED Measurement row
+  // keyed on this administration, so the chart and rollup reads see the
+  // trend without touching item content. Duplicate trend points are
+  // structurally impossible because a replayed externalId returns the
+  // existing assessment above before reaching this write. The WEB/IOS
+  // provenance + client externalId live on the assessment the row links to.
+  await writeAssessmentScoreProjection({
+    userId: user.id,
+    instrument: id,
+    assessmentId: assessment.id,
+    total,
+    takenAt: when,
   });
-  invalidateUserHealthScore(user.id);
-
-  // v1.37.19 — the projection row is a Measurement like any other:
-  // route it through the shared post-mutation tail so the (type, day)
-  // rollup bucket and the cached status assessment converge without
-  // waiting for a nightly discovery pass.
-  await afterMeasurementMutation(
-    user.id,
-    [
-      {
-        type: INSTRUMENT_MEASUREMENT_TYPE[id] as MeasurementType,
-        measuredAt: when,
-      },
-    ],
-    { source: "manual" },
-  );
 
   // v1.27.6 — a screening can be planned as a Vorsorge reminder keyed on
   // PHQ9_SCORE / GAD7_SCORE. Kick the eventful satisfy worker so completing
@@ -427,7 +419,7 @@ async function postAssessment(request: NextRequest): Promise<Response> {
   });
   annotate({
     action: { name: "mental-health.create" },
-    meta: { instrument: id, item9_flagged: flagged, wording },
+    meta: { wording },
   });
 
   // SAFETY: surface the locale-aware crisis resources on a positive item-9.

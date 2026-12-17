@@ -20,12 +20,16 @@ import {
 } from "lucide-react";
 import { EmptyState } from "@/components/ui/empty-state";
 import { QueryErrorRow } from "@/components/ui/query-error-row";
-import { formatDateTime } from "@/lib/format";
 import { SettingsCard } from "@/components/settings/settings-card";
 import { SettingsCardHeader } from "@/components/settings/_card-header";
-import { useTranslations } from "@/lib/i18n/context";
+import { useFormatters, useTranslations } from "@/lib/i18n/context";
 import { queryKeys } from "@/lib/query-keys";
-import { type AdminAuditEntry, useAuthActionLabels } from "./_shared";
+import {
+  type AdminAuditEntry,
+  AuditActedBy,
+  isFailedAuthAction,
+  useAuthActionLabels,
+} from "./_shared";
 import { apiGet } from "@/lib/api/api-fetch";
 import { InlineAction } from "@/components/ui/inline-action";
 
@@ -38,6 +42,7 @@ interface AuditLogResponse {
 
 export function RecentAuditPreview() {
   const { t } = useTranslations();
+  const fmt = useFormatters();
 
   const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: queryKeys.adminAuditOverview(),
@@ -94,7 +99,6 @@ export function RecentAuditPreview() {
           // overview card without doubling the dashed border. Reuses
           // the existing audit-empty string.
           <EmptyState
-            size="compact"
             variant="plain"
             icon={<ScrollText className="size-5" />}
             title={t("admin.overview.auditEmpty")}
@@ -105,7 +109,7 @@ export function RecentAuditPreview() {
           // stands for a card that has actually answered.
           <ul data-slot="admin-audit-rows" className="divide-border divide-y">
             {entries.map((entry) => {
-              const isFailed = entry.action === "auth.login.failed";
+              const isFailed = isFailedAuthAction(entry.action);
               // F-31 (v1.4.19): each row links into the full
               // /admin/login-overview viewer so admins can investigate
               // failed logins without re-finding the row by hand.
@@ -126,6 +130,10 @@ export function RecentAuditPreview() {
                       className={`min-w-0 flex-1 truncate font-medium ${isFailed ? "text-destructive" : ""}`}
                     >
                       {entry.user?.username ?? t("common.unknown")}
+                      <AuditActedBy
+                        actor={entry.actor}
+                        className="ml-1.5 text-xs font-normal"
+                      />
                     </span>
                     <span
                       className={`hidden truncate sm:inline ${isFailed ? "text-destructive" : "text-muted-foreground"}`}
@@ -138,7 +146,7 @@ export function RecentAuditPreview() {
                       </span>
                     )}
                     <span className="text-muted-foreground shrink-0 text-xs whitespace-nowrap">
-                      {formatDateTime(entry.createdAt)}
+                      {fmt.dateTime(entry.createdAt)}
                     </span>
                   </Link>
                 </li>

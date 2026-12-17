@@ -19,6 +19,7 @@ import {
 import { CONFIDENCE_TONE, ScorePill } from "@/components/ui/score-pill";
 import { apiGet } from "@/lib/api/api-fetch";
 import { useUnitDisplay } from "@/hooks/use-unit-display";
+import { dayKeyToTimestamp } from "@/components/charts/health-chart/series-math";
 
 /**
  * v1.4.20 — single-sentence AI annotation rendered directly
@@ -82,7 +83,9 @@ export function TrendCaptionCard({
     <div
       data-slot={slot}
       data-metric={metric}
-      className="border-border/60 bg-card/40 flex items-start gap-2 rounded-md border p-3"
+      // `flex-1`: in the Trends row every caption fills the height the
+      // longest one sets, so the three boxes end on one line.
+      className="border-border/60 bg-card/40 flex flex-1 items-start gap-2 rounded-md border p-3"
     >
       <Sparkles
         className="text-primary mt-0.5 h-3.5 w-3.5 shrink-0"
@@ -90,7 +93,7 @@ export function TrendCaptionCard({
       />
       <div className="min-w-0 flex-1 space-y-1">
         {/* v1.4.28 — `line-clamp-3` bounds caption
-            variance (FB-K2). A 1-sentence BP annotation paints
+            variance. A 1-sentence BP annotation paints
             ~3 lines wrapped; a 4-line mood annotation used to push
             the cell taller, which `auto-rows-fr` propagated to
             every neighbour cell. With the clamp the longest
@@ -156,7 +159,7 @@ export function TrendAnnotation({
         role="status"
         aria-busy="true"
         aria-live="polite"
-        className="border-border/60 bg-card/40 space-y-1.5 rounded-md border p-3 motion-reduce:animate-none"
+        className="border-border/60 bg-card/40 flex-1 space-y-1.5 rounded-md border p-3 motion-reduce:animate-none"
         aria-label={t("insights.trendAnnotation.pendingLabel")}
       >
         <Skeleton className="h-2.5 w-11/12 rounded" />
@@ -215,11 +218,6 @@ interface MeasurementApiRow {
 interface MoodAnalyticsRow {
   date: string;
   score: number;
-}
-
-function dayKeyToTimestamp(dayKey: string): number {
-  const [y, m, d] = dayKey.split("-").map(Number);
-  return Date.UTC(y, m - 1, d, 12, 0, 0);
 }
 
 /**

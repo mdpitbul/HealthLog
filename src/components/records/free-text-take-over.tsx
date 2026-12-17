@@ -151,7 +151,7 @@ export function FreeTextTakeOver({
         open={open}
         onOpenChange={(next) => (next ? setOpen(true) : close())}
         title={title}
-        description={t("records.life.takeOver.description")}
+        note={t("records.life.takeOver.description")}
         footer={
           saved ? (
             <>
@@ -227,6 +227,7 @@ export function FreeTextTakeOver({
                 </Label>
                 <DateField
                   id="take-over-condition-onset"
+                  range="past"
                   value={onset}
                   onChange={setOnset}
                 />

@@ -12,17 +12,22 @@
  * of it rides the same `coach` sub-object of the prefs blob; the cron
  * resolves it via `resolveCoachNudgePrefs`.
  *
- * Mirrors `<MoodReminderCard>` (optimistic switch, auto-clearing inline
- * status line, NativeSelect for the enum pref).
+ * Optimistic switches, an auto-clearing status line, and the frequency as a
+ * row value.
  */
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { MessageCircleHeart } from "lucide-react";
 
 import { Switch } from "@/components/ui/switch";
-import { NativeSelect } from "@/components/ui/native-select";
+import { SwitchRow } from "@/components/ui/switch-row";
+import { CARD_STATUS_LINE } from "@/components/settings/_card-note";
+import { RowValueSelect } from "@/components/ui/row-value";
+import { SettingRow, SettingRows } from "@/components/ui/setting-row";
+import { cn } from "@/lib/utils";
 import { SettingsCard } from "@/components/settings/settings-card";
 import { SettingsCardHeader } from "@/components/settings/_card-header";
+import { useSingleChannelDelivery } from "@/components/settings/notification-channel-prefs";
 import { useTranslations } from "@/lib/i18n/context";
 import { queryKeys } from "@/lib/query-keys";
 import { apiFetchRaw, apiGet } from "@/lib/api/api-fetch";
@@ -60,19 +65,10 @@ const GROUP_FIELDS = [
 ] as const;
 type GroupField = (typeof GROUP_FIELDS)[number];
 
-const GROUP_I18N: Record<GroupField, { label: string; desc: string }> = {
-  nudgeMedication: {
-    label: "notifications.coachNudge.groupMedication",
-    desc: "notifications.coachNudge.groupMedicationDesc",
-  },
-  nudgeVitals: {
-    label: "notifications.coachNudge.groupVitals",
-    desc: "notifications.coachNudge.groupVitalsDesc",
-  },
-  nudgeRoutine: {
-    label: "notifications.coachNudge.groupRoutine",
-    desc: "notifications.coachNudge.groupRoutineDesc",
-  },
+const GROUP_I18N: Record<GroupField, { label: string }> = {
+  nudgeMedication: { label: "notifications.coachNudge.groupMedication" },
+  nudgeVitals: { label: "notifications.coachNudge.groupVitals" },
+  nudgeRoutine: { label: "notifications.coachNudge.groupRoutine" },
 };
 
 export function CoachNudgeCard({
@@ -123,6 +119,8 @@ export function CoachNudgeCard({
     ...optimistic,
   };
   const enabled = resolved.nudgesEnabled;
+  // With one channel this switch is the kind's only one on the page.
+  const delivery = useSingleChannelDelivery("COACH_NUDGE", isAuthenticated);
 
   /**
    * One PATCH path for every knob on the card. `toast` carries the
@@ -204,121 +202,91 @@ export function CoachNudgeCard({
   return (
     <SettingsCard
       as="section"
+      flush
+      id="coach-nudge"
+      className="scroll-mt-28"
       aria-labelledby="settings-coach-nudge-title"
       data-testid="settings-coach-nudge-card"
     >
       <SettingsCardHeader
+        rows
         icon={MessageCircleHeart}
         title={t("notifications.coachNudge.title")}
         titleId="settings-coach-nudge-title"
-        description={t("notifications.coachNudge.description")}
         status={
-          <label className="flex min-h-11 items-center gap-3">
-            <Switch
-              checked={enabled}
-              onCheckedChange={handleToggle}
-              disabled={!isAuthenticated || saving}
-              aria-label={t("notifications.coachNudge.toggleAria")}
-            />
-            <span className="text-muted-foreground text-xs">
-              {enabled
-                ? t("notifications.coachNudge.statusOn")
-                : t("notifications.coachNudge.statusOff")}
-            </span>
-          </label>
+          <Switch
+            checked={enabled && !delivery.silent}
+            onCheckedChange={(next: boolean) =>
+              delivery.change(next, enabled, handleToggle)
+            }
+            disabled={!isAuthenticated || saving}
+            aria-label={t("notifications.coachNudge.toggleAria")}
+          />
         }
       />
-      {enabled && (
-        <div className="space-y-3">
-          <p className="text-sm font-medium">
-            {t("notifications.coachNudge.groupsLabel")}
-          </p>
+      {enabled && !delivery.silent && (
+        <SettingRows>
           {GROUP_FIELDS.map((field) => (
-            <div
+            <SwitchRow
               key={field}
-              className="flex min-h-11 items-center justify-between gap-3"
+              label={t(GROUP_I18N[field].label)}
               data-testid={`coach-nudge-group-${field}`}
-            >
-              <div className="min-w-0">
-                <p className="text-sm">{t(GROUP_I18N[field].label)}</p>
-                <p className="text-muted-foreground text-xs">
-                  {t(GROUP_I18N[field].desc)}
-                </p>
-              </div>
-              <Switch
-                checked={resolved[field]}
-                onCheckedChange={(next) => patchCoach({ [field]: next }, null)}
-                disabled={!isAuthenticated || saving}
-                aria-label={t(GROUP_I18N[field].label)}
-              />
-            </div>
-          ))}
-          {/* Stacked on a phone: at 16 px touch type the longest option
-              ("At most every two weeks") plus the label no longer fits one
-              row inside a 390 px card. */}
-          <div className="flex min-h-11 flex-col items-stretch gap-2 sm:flex-row sm:items-center sm:gap-3">
-            <label
-              htmlFor="coach-nudge-frequency"
-              className="text-sm font-medium"
-            >
-              {t("notifications.coachNudge.frequencyLabel")}
-            </label>
-            <NativeSelect
-              id="coach-nudge-frequency"
-              className="sm:w-auto"
-              value={resolved.nudgeFrequency}
+              checked={resolved[field]}
+              onCheckedChange={(next) => patchCoach({ [field]: next }, null)}
               disabled={!isAuthenticated || saving}
-              onChange={(e) =>
-                patchCoach(
-                  {
-                    nudgeFrequency: e.target.value as "weekly" | "biweekly",
-                  },
-                  null,
-                )
-              }
-              aria-label={t("notifications.coachNudge.frequencyAria")}
-            >
-              <option value="weekly">
-                {t("notifications.coachNudge.frequencyWeekly")}
-              </option>
-              <option value="biweekly">
-                {t("notifications.coachNudge.frequencyBiweekly")}
-              </option>
-            </NativeSelect>
-          </div>
-          {/* v1.25.0 — opt-in for AI-composed nudge copy. Off by default: the
-              deterministic warm template is the baseline and the fail-closed
+            />
+          ))}
+          <SettingRow
+            label={t("notifications.coachNudge.frequencyLabel")}
+            labelFor="coach-nudge-frequency"
+            trailing={
+              <RowValueSelect
+                id="coach-nudge-frequency"
+                value={resolved.nudgeFrequency}
+                disabled={!isAuthenticated || saving}
+                onChange={(e) =>
+                  patchCoach(
+                    {
+                      nudgeFrequency: e.target.value as "weekly" | "biweekly",
+                    },
+                    null,
+                  )
+                }
+                aria-label={t("notifications.coachNudge.frequencyAria")}
+              >
+                <option value="weekly">
+                  {t("notifications.coachNudge.frequencyWeekly")}
+                </option>
+                <option value="biweekly">
+                  {t("notifications.coachNudge.frequencyBiweekly")}
+                </option>
+              </RowValueSelect>
+            }
+          />
+          {/* Opt-in for AI-composed nudge copy. Off by default: the
+              deterministic template is the baseline and the fail-closed
               fallback; this only lets the model phrase the nudge when a
               provider is healthy. */}
-          <div className="flex min-h-11 items-center justify-between gap-3">
-            <div className="min-w-0">
-              <p className="text-sm">
-                {t("notifications.coachNudge.aiComposedLabel")}
-              </p>
-              <p className="text-muted-foreground text-xs">
-                {t("notifications.coachNudge.aiComposedDesc")}
-              </p>
-            </div>
-            <Switch
-              checked={resolved.nudgeAiComposed}
-              onCheckedChange={(next) =>
-                patchCoach({ nudgeAiComposed: next }, null)
-              }
-              disabled={!isAuthenticated || saving}
-              aria-label={t("notifications.coachNudge.aiComposedAria")}
-            />
-          </div>
-        </div>
+          <SwitchRow
+            label={t("notifications.coachNudge.aiComposedLabel")}
+            checked={resolved.nudgeAiComposed}
+            onCheckedChange={(next) =>
+              patchCoach({ nudgeAiComposed: next }, null)
+            }
+            disabled={!isAuthenticated || saving}
+            aria-label={t("notifications.coachNudge.aiComposedAria")}
+          />
+        </SettingRows>
       )}
       {msg && (
         <p
           role="status"
           aria-live="polite"
-          className={
-            msgType === "error"
-              ? "text-destructive mt-3 text-sm"
-              : "text-muted-foreground mt-3 text-sm"
-          }
+          className={cn(
+            CARD_STATUS_LINE,
+            "border-border/70 border-t",
+            msgType === "error" ? "text-destructive" : "text-muted-foreground",
+          )}
         >
           {msg}
         </p>

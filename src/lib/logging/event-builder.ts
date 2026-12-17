@@ -4,6 +4,11 @@ import type { ProviderWorkAuthority } from "@/lib/sharing/provider-work-authorit
 import { LOG_LEVEL_PRIORITY } from "./types";
 import { getDeployContext } from "./config";
 import { redactOptional, redactSecrets } from "./redact";
+import {
+  isHealthClassificationKey,
+  isHealthStateCodeKey,
+  redactHealthClassifications,
+} from "@/lib/observability/redact-payload";
 
 /**
  * Apply `redactSecrets` to every string a value contains, at any depth.
@@ -78,7 +83,7 @@ export class WideEventBuilder {
 
   setHttp(http: WideEvent["http"]): this {
     if (http) {
-      // Fix-J (v1.4.25 W21): the Withings webhook ships its shared
+      // Fix-J: the Withings webhook ships its shared
       // secret as a path segment, so `path` and `route` carry the
       // secret unless we scrub on the way in. `redactSecrets` is the
       // single egress-redaction surface (see redact.ts for the rules
@@ -263,7 +268,18 @@ export class WideEventBuilder {
     // and the AI provider chain feeds upstream error bodies through it, so a
     // gateway that echoes the offending request put prompt content and
     // non-standard credentials into the logs. Scrub every string, at any depth.
-    this.event.meta[key] = redactDeep(value);
+    // A health classification (illness type, allergy category, mood, ...)
+    // never leaves either; see `HEALTH_CLASSIFICATION_KEY_PATTERNS`. Nor does
+    // a health state coded as a number (a rank, a score, a band), whatever its
+    // type; see `HEALTH_STATE_CODE_KEY_PATTERNS`.
+    const unclassified =
+      (isHealthClassificationKey(key) &&
+        value !== null &&
+        (typeof value === "string" || typeof value === "object")) ||
+      isHealthStateCodeKey(key)
+        ? "[redacted]"
+        : redactHealthClassifications(value);
+    this.event.meta[key] = redactDeep(unclassified);
     return this;
   }
 
@@ -339,6 +355,11 @@ export class WideEventBuilder {
   /** The HTTP method of the current request, if one was attached. */
   getHttpMethod(): string | undefined {
     return this.event.http?.method;
+  }
+
+  /** The path of the current request, if one was attached. */
+  getHttpPath(): string | undefined {
+    return this.event.http?.path;
   }
 
   /**

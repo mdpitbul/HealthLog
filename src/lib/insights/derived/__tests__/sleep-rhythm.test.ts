@@ -29,9 +29,9 @@ import {
   buildSleepRhythm,
   computeAverageSleep,
   computeSleepRhythmFromNights,
-  defaultDayType,
   type RhythmNight,
 } from "../sleep-rhythm";
+import { dayTypeForNight } from "@/lib/profile/life-derived";
 
 /**
  * Build per-stage rows for one night: a single bare-ASLEEP block whose END is
@@ -50,19 +50,19 @@ function nightRows(wakeIso: string, asleepMinutes: number) {
   ];
 }
 
-describe("defaultDayType", () => {
+describe("dayTypeForNight with no free-weekday span", () => {
   it("tags weekend wake days free and weekdays work from the date key alone", () => {
     // 2026-06-13 is a Saturday, 2026-06-14 a Sunday, 2026-06-15 a Monday.
-    expect(defaultDayType("2026-06-13")).toBe("free");
-    expect(defaultDayType("2026-06-14")).toBe("free");
-    expect(defaultDayType("2026-06-15")).toBe("work");
+    expect(dayTypeForNight("2026-06-13", [])).toBe("free");
+    expect(dayTypeForNight("2026-06-14", [])).toBe("free");
+    expect(dayTypeForNight("2026-06-15", [])).toBe("work");
   });
 
   it("reads the weekday off the local date digits — correct for far-east zones", () => {
     // The wake-day key is already local; the weekday must not shift for a
     // UTC+14 user (the old noon-UTC anchor mislabelled a Friday as Saturday).
-    expect(defaultDayType("2026-06-12")).toBe("work"); // Friday
-    expect(defaultDayType("2026-06-13")).toBe("free"); // Saturday
+    expect(dayTypeForNight("2026-06-12", [])).toBe("work"); // Friday
+    expect(dayTypeForNight("2026-06-13", [])).toBe("free"); // Saturday
   });
 });
 
@@ -154,7 +154,7 @@ describe("computeSleepRhythmFromNights window cap", () => {
   it("counts the answered free weekdays as free nights instead of the weekend (v1.43)", () => {
     const nights = trailingNights(42);
     const weekend = computeSleepRhythmFromNights(nights, 420);
-    const tueWed = computeSleepRhythmFromNights(nights, 420, "COMPUTED", [
+    const tueWed = computeSleepRhythmFromNights(nights, 420, null, [
       {
         validFrom: new Date("2026-01-01T00:00:00.000Z"),
         validUntil: null,
@@ -164,6 +164,72 @@ describe("computeSleepRhythmFromNights window cap", () => {
     expect(weekend.chronotype.freeNightsCounted).toBe(12);
     // Three free weekdays over six weeks: 18 free nights, not the weekend 12.
     expect(tueWed.chronotype.freeNightsCounted).toBe(18);
+  });
+});
+
+describe("the debt's source", () => {
+  const shortNights: RhythmNight[] = [10, 11, 12, 13, 14].map((day) => ({
+    night: `2026-06-${day}`,
+    asleepMinutes: 360,
+    midpoint: 4 * 60,
+  }));
+
+  it("is the computed balance without a device debt", () => {
+    const dto = computeSleepRhythmFromNights(shortNights, 420);
+    expect(dto.sleepDebt.source).toBe("COMPUTED");
+    expect(dto.sleepDebt.debtMinutes).toBe(300); // five nights, 60 short each
+    expect(dto.sleepDebt.windowNights).toBe(5);
+  });
+
+  it("is the device's own figure when the ladder selected one, never both", () => {
+    const dto = computeSleepRhythmFromNights(shortNights, 420, {
+      source: "WHOOP",
+      debtMinutes: 65,
+      needMinutes: 505,
+    });
+    expect(dto.sleepDebt).toEqual({
+      state: "ready",
+      debtMinutes: 65,
+      needMinutes: 505,
+      nightsCounted: 1,
+      windowNights: 1,
+      nightsUntilReady: 0,
+      source: "WHOOP",
+    });
+    // The other two signals still come from the nights.
+    expect(dto.averagePerNight.averageMinutes).toBe(360);
+  });
+
+  it("asserts a device debt even where the computed balance is still learning", () => {
+    const dto = computeSleepRhythmFromNights(shortNights.slice(0, 1), 420, {
+      source: "WHOOP",
+      debtMinutes: 0,
+      needMinutes: null,
+    });
+    expect(dto.sleepDebt.state).toBe("ready");
+    expect(dto.sleepDebt.debtMinutes).toBe(0);
+    // No need on the record: the age-based one stands in.
+    expect(dto.sleepDebt.needMinutes).toBe(420);
+  });
+
+  it("reads the device debt for the route through the same resolution", async () => {
+    // One mock answers both reads: the night rows carry no `type` and are
+    // ignored by the debt pick, the debt rows carry no stage.
+    findMany.mockResolvedValue([
+      ...nightRows("2026-06-14T06:00:00Z", 400),
+      {
+        type: "SLEEP_DEBT",
+        source: "WHOOP",
+        value: 65,
+        measuredAt: new Date("2026-06-14T06:00:00Z"),
+      },
+    ]);
+    const dto = await buildSleepRhythm("user-1", {
+      tz: "UTC",
+      now: new Date("2026-06-14T12:00:00Z"),
+    });
+    expect(dto.sleepDebt.source).toBe("WHOOP");
+    expect(dto.sleepDebt.debtMinutes).toBe(65);
   });
 });
 

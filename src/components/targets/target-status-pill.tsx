@@ -7,6 +7,7 @@ import {
 } from "@/components/ui/popover";
 import { useTranslations } from "@/lib/i18n/context";
 import { ScorePill } from "@/components/ui/score-pill";
+import { STATUS_CATEGORY_KEY } from "@/lib/targets/status-category-keys";
 
 /**
  * v1.8.5 — `<TargetStatusPill>` extracted from `target-card.tsx`.
@@ -32,56 +33,6 @@ interface TargetRange {
   min: number;
   max: number;
 }
-
-/**
- * Server classification category → i18n key under `targets.status.*`.
- * The category is canonical (emitted by `/api/insights/targets`); this
- * map only resolves it to the localized label.
- */
-const STATUS_CATEGORY_KEY: Record<string, string> = {
-  Underweight: "underweight",
-  Normal: "normal",
-  Overweight: "overweight",
-  "Obesity Grade I": "obesityGrade1",
-  "Obesity Grade II": "obesityGrade2",
-  "Obesity Grade III": "obesityGrade3",
-  Optimal: "optimal",
-  "High-normal": "highNormal",
-  "Hypertension Grade 1": "hypertensionGrade1",
-  "Hypertension Grade 2": "hypertensionGrade2",
-  "Hypertension Grade 3": "hypertensionGrade3",
-  "Below typical range": "belowTypicalRange",
-  Elevated: "elevated",
-  "Above typical range": "aboveTypicalRange",
-  "Significantly low": "significantlyLow",
-  "Slightly low": "slightlyLow",
-  "On target": "onTarget",
-  "Slightly elevated": "slightlyElevated",
-  "Significantly elevated": "significantlyElevated",
-  "Far too short": "farTooShort",
-  "Too short": "tooShort",
-  "Slightly long": "slightlyLong",
-  "Far too long": "farTooLong",
-  "Below essential": "belowEssential",
-  Essential: "essential",
-  Athletic: "athletic",
-  Fitness: "fitness",
-  Acceptable: "acceptable",
-  Obese: "obese",
-  "Very low": "veryLow",
-  "Low active": "lowActive",
-  "Moderately active": "moderatelyActive",
-  Active: "active",
-  "Very active": "veryActive",
-  Good: "good",
-  Moderate: "moderate",
-  Low: "low",
-  High: "high",
-  "Very good": "veryGood",
-  "Very stable": "veryStable",
-  Stable: "stable",
-  Fluctuating: "fluctuating",
-};
 
 /** Resolve a server-emitted classification.category to its translated label. */
 export function translateStatus(
@@ -186,7 +137,9 @@ export interface TargetStatusPillProps {
 /**
  * Verbal status pill; a tap shows the target range + the guideline source.
  * The pill colour is derived from the classification category's semantic
- * group; unmapped categories paint amber.
+ * group; unmapped categories paint amber. A reading inside the band shows no
+ * pill: a chip marks a deviation, never the normal case ("Normal",
+ * "Optimal", "On target" said nothing the range bar beside it does not).
  */
 export function TargetStatusPill({
   classification,
@@ -197,6 +150,7 @@ export function TargetStatusPill({
   const { t } = useTranslations();
 
   const statusGroup = statusGroupForCategory(classification.category);
+  if (statusGroup === "in") return null;
   const statusPillStyle = STATUS_PILL_STYLES[statusGroup];
   const statusLabel = translateStatus(classification.category, t);
 

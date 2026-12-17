@@ -11,19 +11,24 @@
  * pairing) shares the one per-user tz resolved here.
  */
 import { prisma } from "@/lib/db";
+import { pregnancyContextActive } from "@/lib/cycle/pregnancy-context";
 import { probeProviderPresence } from "@/lib/ai/provider";
 import type { DataSummary } from "@/lib/analytics/trends";
 import { summarize } from "@/lib/analytics/trends";
 import { resolveEffectiveBpTargets } from "@/lib/analytics/effective-range";
 import { computeBpInTargetPct } from "@/lib/analytics/bp-in-target";
 import {
+  bmiOf,
   classifyBMI,
   classifyBP,
-  generateAlerts,
 } from "@/lib/analytics/classifications";
+import { generateAlertSpecs } from "@/lib/analytics/health-alerts";
 import { annotate } from "@/lib/logging/context";
 import { buildComprehensiveAggregate } from "@/lib/insights/comprehensive-aggregator";
 import { DEFAULT_TIMEZONE } from "@/lib/tz/format";
+import { summarizeNights } from "@/lib/analytics/sleep-night";
+import { readSleepNights } from "@/lib/measurements/list/sleep-nights";
+import { loadUserSourcePriority } from "@/lib/rollups/measurement-read";
 
 import { overviewCorrelations } from "./correlations";
 import {
@@ -32,6 +37,7 @@ import {
 } from "./medication-compliance";
 import { readOverviewMoodSeries } from "./mood-series";
 import { readRestingPulseDaily } from "./resting-pulse-daily";
+import { roundTo } from "@/lib/stats/central";
 
 /** Who the overview is computed for: the record, with its zone. */
 export interface OverviewRecord {
@@ -55,12 +61,14 @@ function classifyProfile(
     gender: string | null;
     thresholdsJson: unknown;
   } | null,
+  pregnancy: boolean,
 ) {
   let bmi: number | null = null;
   let bmiClassification = null;
-  if (dbUser?.heightCm && summaries.WEIGHT?.latest) {
-    const heightM = dbUser.heightCm / 100;
-    bmi = Math.round((summaries.WEIGHT.latest / (heightM * heightM)) * 10) / 10;
+  // During a pregnancy or its postpartum weeks weight is data, not a BMI
+  // category (`pregnancyContextActive`), and no alert grades it either.
+  if (dbUser?.heightCm && summaries.WEIGHT?.latest && !pregnancy) {
+    bmi = roundTo(bmiOf(summaries.WEIGHT.latest, dbUser.heightCm), 1);
     bmiClassification = classifyBMI(bmi);
   }
 
@@ -80,6 +88,37 @@ function classifyProfile(
   return { bmi, bmiClassification, bpClassification, bpTargets };
 }
 
+/** No 90-day window holds this many nights; the read is uncapped in practice. */
+const WINDOW_NIGHTS = 1000;
+
+/**
+ * Sleep over the window, one point per night.
+ *
+ * `SLEEP_DURATION` is stored one row per stage (and one per segment) of a
+ * night, so the aggregator's per-type summary averages stage rows: an awake
+ * spell of half a minute is a "reading", `latest` is the last stage, and
+ * `avg30` is a few minutes. The night here is the one every other sleep
+ * surface reads (`reconstructSleepNights`: the night's sessions, one source
+ * per night on the source ladder, time asleep), so the overview's count,
+ * latest, range, mean, median, windowed means and slopes are nights.
+ */
+async function summarizeWindowNights(
+  userId: string,
+  tz: string,
+  since: Date,
+  now: Date,
+): Promise<DataSummary> {
+  const nights = await readSleepNights(
+    userId,
+    tz,
+    await loadUserSourcePriority(userId),
+    { from: since, to: now, maxNights: WINDOW_NIGHTS },
+  );
+  const { summary } = summarizeNights(nights);
+  // The 90-day window holds no night from a year ago.
+  return { ...summary, avg30LastYear: null };
+}
+
 export async function buildComprehensiveResponse(user: OverviewRecord) {
   const userId = user.id;
   const ninetyDaysAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
@@ -93,6 +132,7 @@ export async function buildComprehensiveResponse(user: OverviewRecord) {
       dateOfBirth: true,
       gender: true,
       thresholdsJson: true,
+      timezone: true,
     },
   });
 
@@ -107,8 +147,20 @@ export async function buildComprehensiveResponse(user: OverviewRecord) {
     moodDataPoints.length > 0 ? summarize(moodDataPoints) : null;
 
   const summaries: Record<string, DataSummary> = aggregate.summaries;
+  if (summaries.SLEEP_DURATION) {
+    summaries.SLEEP_DURATION = await summarizeWindowNights(
+      userId,
+      userTz,
+      ninetyDaysAgo,
+      new Date(),
+    );
+  }
   const { bmi, bmiClassification, bpClassification, bpTargets } =
-    classifyProfile(summaries, dbUser);
+    classifyProfile(
+      summaries,
+      dbUser,
+      await pregnancyContextActive(prisma, userId, userTz),
+    );
 
   // BP target adherence over the trailing 90 days, through the canonical
   // `computeBpInTargetPct` so this figure shares ONE definition with the
@@ -150,7 +202,9 @@ export async function buildComprehensiveResponse(user: OverviewRecord) {
   const { bpMedicationCorrelation, bpMedicationScatterData } =
     bpMedicationContinuity({ bpMedications, bpMedicationEvents, sysDaily });
 
-  const alerts = generateAlerts({
+  // Which alerts fire, not their wording: the body is cached per record and
+  // the route words them in the reader's language (`localiseAlerts`).
+  const alerts = generateAlertSpecs({
     bmi,
     bpAvgSys: summaries.BLOOD_PRESSURE_SYS?.avg30 ?? null,
     bpAvgDia: summaries.BLOOD_PRESSURE_DIA?.avg30 ?? null,
@@ -158,11 +212,16 @@ export async function buildComprehensiveResponse(user: OverviewRecord) {
     weightSlope30: summaries.WEIGHT?.slope30?.slope ?? null,
     pulseAvg30: summaries.PULSE?.avg30 ?? null,
     pulseAnomalyCount: summaries.PULSE?.anomalyCount ?? 0,
-    medications: medCompliance.map((m) => ({
-      name: m.name,
-      compliance7: m.compliance7,
-      compliance30: m.compliance30,
-    })),
+    // A medication with no dose to score yet gets no adherence alert: "100 %
+    // over the last 7 days, keep it up" for a dose never due is a claim
+    // without data.
+    medications: medCompliance
+      .filter((m) => m.taken7 + m.missed7 > 0)
+      .map((m) => ({
+        name: m.name,
+        compliance7: m.compliance7,
+        compliance30: m.compliance30,
+      })),
   });
 
   // Data span — derived from the earliest 90-day measurement.
@@ -203,7 +262,7 @@ export async function buildComprehensiveResponse(user: OverviewRecord) {
     medications: medCompliance,
     alerts,
     // Presence only: no client is built and no token is refreshed on a read.
-    hasProvider: await probeProviderPresence(userId),
+    hasProvider: await probeProviderPresence(userId, "text", "briefing"),
     dataSpanDays,
     totalMeasurements: aggregate.totalMeasurements,
   };

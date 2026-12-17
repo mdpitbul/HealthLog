@@ -7,7 +7,10 @@ import { toast } from "sonner";
 import { useIllnessEpisodes } from "@/components/illness/use-illness";
 import { useAuth } from "@/hooks/use-auth";
 import { useFencedObjectUrl } from "@/hooks/use-fenced-object-url";
-import { useRecordCapabilities } from "@/hooks/use-record-capabilities";
+import {
+  useRecordCapabilities,
+  holdsOwnerRights,
+} from "@/hooks/use-record-capabilities";
 import {
   apiDelete,
   ApiError,
@@ -30,6 +33,8 @@ import type {
 } from "@/lib/validations/inbound-documents";
 
 import { DOCUMENT_KIND_ICONS } from "../document-kind-meta";
+import { documentSourceName } from "../document-source-name";
+import { rendersInline, usePdfViewerEnabled } from "./original-file";
 
 export type PatchInput = {
   title?: string | null;
@@ -100,11 +105,23 @@ export function useDocumentDetail({
       (fact) => fact.factType === "OBSERVATION" && fact.status === "APPROVED",
     ).length ?? 0;
   const { user } = useAuth();
-  const { canManageDomain } = useRecordCapabilities();
+  const caps = useRecordCapabilities();
+  const { canManageDomain } = caps;
+  // Filing, deleting, the AI actions and the staged-facts review: the
+  // owner's, and a managed profile's guardian's (#1403), whose AI work runs
+  // under the profile's own capability.
   const canManageDocuments = canManageDomain("documents");
+  // Share links and the automatic-reading preference: the owner's, and since
+  // both routes take the owner rule (#1615), a managed profile's guardian's.
+  const ownsVault = canManageDocuments && holdsOwnerRights(caps);
   const labsModuleEnabled = user?.modules?.labs !== false;
 
-  const episodes = useIllnessEpisodes(true);
+  // The condition picker's options: only for someone who may file the
+  // document, and only while the illness module is on.
+  const episodes = useIllnessEpisodes(
+    true,
+    canManageDocuments && user?.modules?.illness !== false,
+  );
 
   const [mutationError, setMutationError] = useState<string | null>(null);
   /** Bumped on a failed write; remounts the link block onto server state. */
@@ -136,7 +153,7 @@ export function useDocumentDetail({
     setMutationError(null);
   }
 
-  const { patch, remove } = useDocumentWrites({
+  const { patch, remove, saved } = useDocumentWrites({
     documentId,
     onOpenChange,
     setMutationError,
@@ -150,15 +167,6 @@ export function useDocumentDetail({
     const current = doc.title ?? "";
     if (next === current) return;
     patch.mutate({ title: next === "" ? null : next });
-  };
-
-  const toggleEpisode = (episodeId: string) => {
-    if (!doc) return;
-    const current = doc.conditionLinks.map((l) => l.episodeId);
-    const next = current.includes(episodeId)
-      ? current.filter((id) => id !== episodeId)
-      : [...current, episodeId];
-    patch.mutate({ episodeIds: next });
   };
 
   /**
@@ -181,14 +189,8 @@ export function useDocumentDetail({
   };
 
   const title = doc?.title ?? doc?.filename ?? t("documents.card.untitled");
-  // The product names are proper nouns and stay untranslated; only "another
-  // system" is prose.
   const sourceSystemName = (system: DocumentSourceSystemValue): string =>
-    system === "PAPERLESS"
-      ? "Paperless-ngx"
-      : system === "PAPRA"
-        ? "Papra"
-        : t("documents.detail.sourceOther");
+    documentSourceName(system, t);
   const Icon = doc ? DOCUMENT_KIND_ICONS[doc.kind] : null;
   // The ONE eager fetch of the original, and only for a document
   // that is going to render it.
@@ -199,10 +201,10 @@ export function useDocumentDetail({
   // narrow path is the point: a non-inline document (a large scan, a
   // download-only format) fetched nothing until somebody clicked, and it must
   // stay that way — this used to fetch for every document on open, twice.
+  const pdfViewerEnabled = usePdfViewerEnabled();
+  const previewInline = doc ? rendersInline(doc, pdfViewerEnabled) : false;
   const { url: inlineSrc, failed: inlineFailed } = useFencedObjectUrl(
-    doc && doc.servingClass === "inline"
-      ? `/api/documents/inbound/${doc.id}/original`
-      : null,
+    doc && previewInline ? `/api/documents/inbound/${doc.id}/original` : null,
   );
 
   return {
@@ -211,9 +213,11 @@ export function useDocumentDetail({
     linkSeedFresh,
     labFactCount,
     canManageDocuments,
+    ownsVault,
     labsModuleEnabled,
     episodes,
     mutationError,
+    saved,
     linkResets,
     shareOpen,
     setShareOpen,
@@ -227,11 +231,11 @@ export function useDocumentDetail({
     patch,
     remove,
     commitTitle,
-    toggleEpisode,
     setSuggestedEncounter,
     title,
     sourceSystemName,
     Icon,
+    previewInline,
     inlineSrc,
     inlineFailed,
   };
@@ -258,14 +262,22 @@ function useDocumentWrites({
 }) {
   const { t } = useTranslations();
   const queryClient = useQueryClient();
+  // Whether the last edit made in this sheet reached the server. Edits save
+  // on commit with no Save button, so without it a person closing the sheet
+  // cannot tell whether anything was written (#1403). Per document.
+  const [savedFor, setSavedFor] = useState<string | null>(null);
+  const saved = savedFor !== null && savedFor === documentId;
+  const setSaved = (next: boolean) => setSavedFor(next ? documentId : null);
   const patch = useMutation({
     mutationFn: (input: PatchInput) =>
       apiPatch<InboundDocumentDetailDto>(
         `/api/documents/inbound/${documentId}`,
         input,
       ),
+    onMutate: () => setSaved(false),
     onSuccess: (_data, input) => {
       setMutationError(null);
+      setSaved(true);
       // A link written from this side changes what the visit's and the
       // dose's own views list, so their reads refresh with the vault's.
       void invalidateKeys(queryClient, [
@@ -321,5 +333,5 @@ function useDocumentWrites({
     onError: () => setMutationError(t("documents.detail.deleteError")),
   });
 
-  return { patch, remove };
+  return { patch, remove, saved };
 }

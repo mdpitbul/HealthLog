@@ -28,7 +28,6 @@
  */
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import Link from "next/link";
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
 import { showErrorToast } from "@/lib/errors/error-toast";
@@ -44,6 +43,8 @@ import {
 import { Button } from "@/components/ui/button";
 import { SettingsCardActions } from "@/components/settings/_card-actions";
 import { ConfirmButton } from "@/components/ui/confirm-button";
+import { SettingLinkRow } from "@/components/ui/setting-link-row";
+import { SettingRow, SettingRows } from "@/components/ui/setting-row";
 import { Skeleton } from "@/components/ui/skeleton";
 import { EmptyState } from "@/components/ui/empty-state";
 import { SettingsCard } from "@/components/settings/settings-card";
@@ -61,6 +62,7 @@ import {
   type SourcePriorityMetricKey,
 } from "@/lib/validations/source-priority";
 import { apiGet, apiPut } from "@/lib/api/api-fetch";
+import { HRV_MEASURE_LABEL_KEY } from "@/lib/measurements/hrv-measure";
 
 /**
  * Resolved shape returned by `GET /api/auth/me/source-priority`. Mirrors
@@ -117,8 +119,10 @@ const METRIC_LABEL_KEYS: Record<SourcePriorityMetricKey, string> = {
   bodyFat: "settings.sections.sources.metrics.bodyFat",
   bodyTemperature: "settings.sections.sources.metrics.bodyTemperature",
   spo2: "settings.sections.sources.metrics.spo2",
-  hrv: "settings.sections.sources.metrics.hrv",
-  hrvRmssd: "settings.sections.sources.metrics.hrvRmssd",
+  // The two HRV ladders carry the measures' own type labels, the names the
+  // HRV page, the measurement list and the provenance page give them.
+  hrv: HRV_MEASURE_LABEL_KEY.HEART_RATE_VARIABILITY,
+  hrvRmssd: HRV_MEASURE_LABEL_KEY.HRV_RMSSD,
   restingHeartRate: "settings.sections.sources.metrics.restingHeartRate",
   vo2Max: "settings.sections.sources.metrics.vo2Max",
   // v1.11.0 — WHOOP-overlapping metric classes + native-vs-derived recovery.
@@ -371,27 +375,23 @@ export function SourcesSection() {
   // the sources this ladder ranks are added / removed — stays inside the
   // card, below the ladder.
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       <SettingsCard>
         <SettingsCardHeader
           icon={Layers}
           title={t("settings.sections.sources.cardTitle")}
-          description={t("settings.sections.sources.help")}
         />
-
-        <p className="text-sm">{t("settings.sections.sources.helpDetail")}</p>
 
         {isLoading || !priority ? (
           <SourcesSkeletonList />
         ) : visibleMetrics.length === 0 ? (
           <EmptyState
             variant="plain"
-            size="compact"
             data-testid="sources-none-in-use"
             title={t("settings.sections.sources.noneInUse")}
           />
         ) : (
-          <div className="space-y-3">
+          <div className="divide-border/70 divide-y">
             {visibleMetrics.map((metric) => {
               const list = (
                 priority.metricPriority[metric] ??
@@ -400,17 +400,13 @@ export function SourcesSection() {
               const open = isMetricOpen(metric);
               const panelId = `sources-metric-${metric}`;
               return (
-                <div
-                  key={metric}
-                  data-testid={`sources-metric-${metric}`}
-                  className="border-border bg-background/30 rounded-md border"
-                >
+                <div key={metric} data-testid={`sources-metric-${metric}`}>
                   <button
                     type="button"
                     onClick={() => toggleMetric(metric)}
                     aria-expanded={open}
                     aria-controls={panelId}
-                    className="hover:bg-muted/40 flex min-h-11 w-full items-center gap-2 rounded-md px-3 py-2 text-left transition-colors"
+                    className="hover:bg-muted/40 -mx-2 flex min-h-14 w-[calc(100%+1rem)] items-center gap-2 rounded-md px-2 py-2 text-left transition-colors"
                   >
                     <ChevronDown
                       aria-hidden="true"
@@ -437,11 +433,7 @@ export function SourcesSection() {
                   {/* The list stays in the tree, empty and hidden, while
                       the group is closed, so the toggle's aria-controls
                       always names an element. */}
-                  <ul
-                    id={panelId}
-                    hidden={!open}
-                    className="space-y-1 px-3 pb-3"
-                  >
+                  <ul id={panelId} hidden={!open} className="space-y-1 pb-3">
                     {open
                       ? list.map((source, index) => (
                           <li
@@ -500,7 +492,7 @@ export function SourcesSection() {
           </div>
         )}
 
-        {/* ── v1.4.25 W8c — per-metric override expander ──
+        {/* ── v1.4.25 — per-metric override expander ──
             Collapsed by default. The global ladder above already
             covers every metric; this section lets a power user reset
             a single metric back to the constant default in one click. */}
@@ -526,41 +518,35 @@ export function SourcesSection() {
               id="sources-per-metric-panel"
               role="region"
               hidden={!showPerMetric}
-              className="bg-background/30 border-border space-y-3 rounded-md border p-3"
+              className="space-y-3"
             >
               {showPerMetric ? (
                 <>
-                  <p className="text-muted-foreground text-xs">
-                    {t("settings.sections.sources.perMetricHelp")}
-                  </p>
                   {overriddenMetrics.length === 0 ? (
                     <EmptyState
                       variant="plain"
-                      size="compact"
                       title={t("settings.sections.sources.perMetricEmpty")}
                     />
                   ) : (
-                    <ul className="space-y-2">
+                    <SettingRows>
                       {overriddenMetrics.map((metric) => (
-                        <li
+                        <SettingRow
                           key={metric}
-                          className="border-border bg-card flex items-center justify-between gap-3 rounded-md border px-3 py-2"
-                        >
-                          <span className="text-sm">
-                            {t(METRIC_LABEL_KEYS[metric])}
-                          </span>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => resetMetricToDefault(metric)}
-                            disabled={saveMutation.isPending}
-                          >
-                            {t("settings.sections.sources.resetMetric")}
-                          </Button>
-                        </li>
+                          label={t(METRIC_LABEL_KEYS[metric])}
+                          trailing={
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => resetMetricToDefault(metric)}
+                              disabled={saveMutation.isPending}
+                            >
+                              {t("settings.sections.sources.resetMetric")}
+                            </Button>
+                          }
+                        />
                       ))}
-                    </ul>
+                    </SettingRows>
                   )}
                 </>
               ) : null}
@@ -568,7 +554,7 @@ export function SourcesSection() {
           </div>
         )}
 
-        {/* ── v1.4.25 W8c — device-type override expander ──
+        {/* ── v1.4.25 — device-type override expander ──
             One global ladder ("watch beats phone beats scale"). When
             multiple device-types stream the same source's metric
             (Apple Watch + iPhone → APPLE_HEALTH steps), the higher-
@@ -595,13 +581,10 @@ export function SourcesSection() {
               id="sources-device-type-panel"
               role="region"
               hidden={!showDeviceType}
-              className="bg-background/30 border-border space-y-3 rounded-md border p-3"
+              className="space-y-3"
             >
               {showDeviceType ? (
                 <>
-                  <p className="text-muted-foreground text-xs">
-                    {t("settings.sections.sources.deviceTypeHelp")}
-                  </p>
                   <div className="flex items-center justify-between">
                     <span className="text-sm font-medium">
                       {t("settings.sections.sources.deviceTypeDefault")}
@@ -670,32 +653,21 @@ export function SourcesSection() {
           </div>
         )}
 
-        {/* v1.18.6 — quiet pointer back to Integrationen, where the
-            sources this ladder ranks are connected / removed. Above the
-            action row: nothing follows a card's actions. */}
-        <p className="text-muted-foreground border-border border-t pt-3 text-xs">
-          {t("settings.sections.sources.integrationsHint")}{" "}
-          <Link
+        {/* Two ways out, above the action row: Integrations, where the
+            ranked sources are connected and removed, and the read-only view
+            of what this order decides day by day. */}
+        <SettingRows className="border-t">
+          <SettingLinkRow
             href="/settings/integrations"
-            className="text-primary underline underline-offset-2"
+            label={t("settings.sections.sources.integrationsHintLink")}
             data-slot="sources-integrations-cross-link"
-          >
-            {t("settings.sections.sources.integrationsHintLink")}
-          </Link>
-        </p>
-        {/* v1.44 (#1204) — the read-only view of what this ladder decides:
-            which source delivered what on a day, and two sources side by
-            side. Above the action row, like the hint before it. */}
-        <p className="text-muted-foreground text-xs">
-          {t("sourceProvenance.settingsHint")}{" "}
-          <Link
+          />
+          <SettingLinkRow
             href="/insights/sources"
-            className="text-primary underline underline-offset-2"
+            label={t("sourceProvenance.settingsHintLink")}
             data-slot="sources-provenance-cross-link"
-          >
-            {t("sourceProvenance.settingsHintLink")}
-          </Link>
-        </p>
+          />
+        </SettingRows>
 
         {/* One action row, last in the card (design standards §12). The
             reset used to ride the header's status slot, which carries
@@ -705,7 +677,6 @@ export function SourcesSection() {
             slot="settings-sources-reset"
             variant="outline"
             size="sm"
-            className="min-h-11 sm:min-h-9"
             icon={<RotateCcw className="h-3.5 w-3.5" />}
             label={t("settings.sections.sources.resetDefaults")}
             title={t("settings.sections.sources.resetDefaultsTitle")}
@@ -722,7 +693,6 @@ export function SourcesSection() {
                 type="button"
                 variant="outline"
                 size="sm"
-                className="min-h-11 sm:min-h-9"
                 onClick={() => setDraft(null)}
                 disabled={saveMutation.isPending}
               >
@@ -731,7 +701,6 @@ export function SourcesSection() {
               <Button
                 type="button"
                 size="sm"
-                className="min-h-11 sm:min-h-9"
                 onClick={() => saveMutation.mutate(priority)}
                 disabled={saveMutation.isPending}
               >
@@ -746,7 +715,7 @@ export function SourcesSection() {
       </SettingsCard>
 
       {/* v1.28 shipped `<NutrientIntakeCard>` here; the 2026-07-17 UX/IA
-          audit (M7) moved it to Settings → Integrations — it is a read-only
+          audit moved it to Settings → Integrations — it is a read-only
           Apple-Health sync inventory, not a which-connection-wins ranking,
           so it never belonged on the "source priority" ladder. See
           `<IntegrationsSection>` for the card's new home. */}
@@ -768,7 +737,7 @@ function SourcesSkeletonList() {
       data-testid="sources-skeleton"
       aria-hidden="true"
     >
-      <div className="border-border bg-background/30 space-y-2 rounded-md border p-3">
+      <div className="space-y-2">
         <Skeleton className="h-5 w-40" />
         <Skeleton className="h-14 w-full rounded-md" />
         <Skeleton className="h-14 w-full rounded-md" />

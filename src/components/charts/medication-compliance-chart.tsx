@@ -27,7 +27,7 @@
  * intakes — drawing a 0 % point on those would mis-represent the data).
  *
  * IMPORTANT: keep the recharts primitives as static imports inside
- * this wrapper. Phase 4 visual-verify (v1.4.14) proved that wrapping
+ * this wrapper. A visual check (v1.4.14) proved that wrapping
  * individual primitives in `next/dynamic` breaks Recharts'
  * `findAllByType` reconciliation; the dashboard's `next/dynamic` for
  * the wrapper itself stays intact.
@@ -50,6 +50,7 @@ import { ArrowDown, ArrowRight, ArrowUp, Pill } from "lucide-react";
 import { ComplianceInfoTip } from "@/components/medications/card-parts/compliance-info-tip";
 import { TileHeader } from "@/components/insights/tile-header";
 import { Button } from "@/components/ui/button";
+import { Segmented } from "@/components/ui/segmented";
 import { Skeleton } from "@/components/ui/skeleton";
 import { EmptyState } from "@/components/ui/empty-state";
 import { useRecordCapabilities } from "@/hooks/use-record-capabilities";
@@ -59,7 +60,6 @@ import {
   useTranslations,
   useFormatters,
 } from "@/lib/i18n/context";
-import { formatDateShort } from "@/lib/format";
 import { makeFormatters } from "@/lib/format-locale";
 import { cn } from "@/lib/utils";
 import { RichChartTooltip, type RichTooltipRow } from "./chart-tooltip";
@@ -94,9 +94,9 @@ interface ChartPoint {
   timestamp: number;
 }
 
-const COLOR_LINE = "var(--dracula-purple)";
-const COLOR_GOAL = "var(--dracula-green)";
-const COLOR_THRESHOLD = "var(--dracula-yellow)";
+const COLOR_LINE = "var(--chart-1)";
+const COLOR_GOAL = "var(--success)";
+const COLOR_THRESHOLD = "var(--scale-mid)";
 
 /** Days for the range buttons. v1.4.15 keeps this in sync with the
  *  health-chart range presets so the dashboard reads consistently. */
@@ -112,13 +112,12 @@ type RangeDays = (typeof RANGE_DAYS)[number];
  *
  * v1.4.25 — the `dateFormatter` argument lets the chart pass a
  * tz-aware formatter so a Pacific/Auckland user's X-axis tick label
- * for "2026-05-15" reads as 15.05. in their tz. Default keeps the
- * legacy `formatDateShort` so the existing unit test (which calls the
- * exported helper without arguments) stays byte-identical.
+ * for "2026-05-15" reads as 15.05. in their tz. The caller always
+ * supplies it, so the helper never guesses a locale.
  */
 export function aggregateMedicationCompliance(
   points: DailyCompliancePoint[],
-  dateFormatter: (date: Date) => string = (d) => formatDateShort(d, false),
+  dateFormatter: (date: Date) => string,
 ): ChartPoint[] {
   return points
     .filter((p) => p.scheduled > 0)
@@ -192,7 +191,7 @@ interface MedicationComplianceChartProps {
   /** Override the visible label, primarily for tests. */
   title?: string;
   /**
-   * v1.4.16 (H4 design) — when the user toggles the
+   * v1.4.16 — when the user toggles the
    * dashboard comparison overlay, every other chart paints a dimmed
    * prior-period line. Compliance is a percentage-of-doses metric whose
    * "prior month" overlay would need a second window of intake events
@@ -220,6 +219,31 @@ interface MedicationComplianceChartProps {
    * day-linked chart has (`useChartDayLinks`).
    */
   dayLinks?: boolean;
+}
+
+/** The 7 / 30 / 90 day choice, labelled and named in the reader's locale. */
+function RangeButtons({
+  days,
+  onChange,
+}: {
+  days: RangeDays;
+  onChange: (days: RangeDays) => void;
+}) {
+  const { t } = useTranslations();
+  return (
+    <Segmented
+      size="sm"
+      mode="toggle"
+      label={t("charts.rangeLabel")}
+      value={String(days)}
+      onChange={(next) => onChange(Number(next) as RangeDays)}
+      options={RANGE_DAYS.map((r) => ({
+        value: String(r),
+        label: t("charts.daysNLabel", { days: r }),
+        title: t("charts.daysNAria", { days: r }),
+      }))}
+    />
+  );
 }
 
 export function MedicationComplianceChart({
@@ -269,7 +293,7 @@ export function MedicationComplianceChart({
   // v1.4.40 — factory-routed key so the prefix
   // `["dashboard-medication-compliance"]` lands in
   // `medicationDependentKeys` and an intake POST refreshes the chart
-  // immediately rather than waiting for `staleTime` (audit L4).
+  // immediately rather than waiting for `staleTime`.
   const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: queryKeys.dashboardMedicationCompliance(days),
     queryFn: async (): Promise<DailyCompliancePoint[]> => {
@@ -477,7 +501,7 @@ export function MedicationComplianceChart({
           {showTrendChip && trend && TrendIcon ? (
             <span
               className={cn(
-                "bg-muted/40 text-2xs inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium tracking-wide uppercase",
+                "bg-muted/40 text-2xs inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium",
                 trendColor,
               )}
               data-slot="medication-trend-chip"
@@ -495,17 +519,7 @@ export function MedicationComplianceChart({
           className="flex flex-nowrap items-center justify-end gap-1 self-end sm:self-auto"
           data-slot="chart-header-controls"
         >
-          {RANGE_DAYS.map((r) => (
-            <Button
-              key={r}
-              variant={days === r ? "default" : "ghost"}
-              size="sm"
-              className="min-h-11 px-2 text-xs sm:px-3"
-              onClick={() => setDays(r)}
-            >
-              {r}T
-            </Button>
-          ))}
+          <RangeButtons days={days} onChange={setDays} />
           {/* v1.4.18 — overlay-controls dropdown next to the range
               tabs.
               v1.4.25 — the compliance card never paints a
@@ -521,7 +535,7 @@ export function MedicationComplianceChart({
         </div>
       </div>
 
-      {/* v1.4.16 (H4 design) — explicit "comparison
+      {/* v1.4.16 — explicit "comparison
           N/A" caption when the global toggle is on. The compliance
           heatmap doesn't render a prior-period overlay (deferred to
           v1.4.17 when the underlying intake-event window comparison
@@ -557,7 +571,6 @@ export function MedicationComplianceChart({
       ) : !hasData && noMedications ? (
         <EmptyState
           variant="plain"
-          size="compact"
           data-slot="medication-compliance-no-medications"
           className="flex h-48 items-center justify-center"
           icon={<Pill className="size-4" />}

@@ -16,6 +16,7 @@
  * A pure server component: no client hooks, no session, no markdown — every
  * value renders as escaped React text.
  */
+import { pregnancyReportLines } from "@/lib/doctor-report-pdf/pregnancy-lines";
 import type { DoctorReportData } from "@/lib/doctor-report-data";
 import {
   LeafSection,
@@ -63,7 +64,7 @@ export function FamilyHistorySection({
           label={t(`records.family.relationship.${entry.relationship}`)}
           value={
             entry.ageAtOnset !== null
-              ? `${entry.condition} · ${t(
+              ? `${entry.condition}, ${t(
                   "doctorReport.familyHistoryColAgeAtOnset",
                 )} ${entry.ageAtOnset}`
               : entry.condition
@@ -85,11 +86,14 @@ export function MoodSection({
   report,
   scope,
   fmtNum,
+  fmtPct,
 }: {
   t: Translate;
   report: DoctorReportData;
   scope: LeafScope;
   fmtNum: (n: number) => string;
+  /** Formats a share in percent points (0 to 100), up to two decimals. */
+  fmtPct: (n: number, digits?: number) => string;
 }) {
   const mood = report.mood ?? null;
   const buckets = mood ? Object.entries(mood.distribution) : [];
@@ -120,7 +124,7 @@ export function MoodSection({
           )}
           value={
             mood && mood.count > 0
-              ? `${count} · ${fmtNum((count / mood.count) * 100)}%`
+              ? `${count}, ${fmtPct((count / mood.count) * 100)}`
               : String(count)
           }
         />
@@ -182,6 +186,14 @@ export function CycleSection({
       value: t(`doctorReport.cyclePhases.${cycle.currentPhase}`),
     });
   }
+  // The pregnancy or postpartum state on the report date, in the
+  // PDF's own words (`pregnancyReportLines`).
+  if (cycle?.pregnancy) {
+    rows.push({
+      label: t("doctorReport.pregnancy.title"),
+      value: pregnancyReportLines(cycle.pregnancy, t, fmtDate).join(". "),
+    });
+  }
 
   return (
     <LeafSection
@@ -207,7 +219,7 @@ export function CycleSection({
               : null,
           ]
             .filter(Boolean)
-            .join(" · ")}
+            .join(", ")}
         />
       ))}
     </LeafSection>

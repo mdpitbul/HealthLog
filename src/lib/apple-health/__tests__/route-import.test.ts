@@ -16,9 +16,11 @@ import {
   parseGpxTrack,
   thinIndices,
   trackToRoute,
+  type WorkoutRouteReference,
 } from "../route-import";
 import { routeMemberNameFromReference } from "../archive-stream";
 import { MAX_ROUTE_POINTS } from "@/lib/validations/workout";
+import type { PrismaClient } from "@/generated/prisma/client";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -61,13 +63,22 @@ function fakePrisma(
     route: { id: string } | null;
   } | null,
 ) {
-  return {
+  const fake = {
     workout: {
       findUnique: vi.fn(async () => workout),
+      // The session probe for a key that is not stored (#1414); these
+      // fixtures store their workouts under the referenced key.
+      findMany: vi.fn(async () => []),
       update: vi.fn(async () => ({})),
     },
     workoutRoute: { createMany: vi.fn(async () => ({ count: 1 })) },
   };
+  // The importer's view of it: the two delegates it calls, nothing else.
+  const client = fake as unknown as Pick<
+    PrismaClient,
+    "workout" | "workoutRoute"
+  >;
+  return { ...fake, client };
 }
 
 describe("routeMemberNameFromReference", () => {
@@ -155,6 +166,17 @@ describe("parseGpxTrack + trackToRoute", () => {
   });
 });
 
+/** A route reference; the session only matters when the key is not stored. */
+function ref(externalId: string, path: string): WorkoutRouteReference {
+  return {
+    externalId,
+    path,
+    sportType: "running",
+    startedAt: new Date("2026-05-14T06:00:00Z"),
+    durationSec: 1800,
+  };
+}
+
 describe("importAppleHealthWorkoutRoutes", () => {
   const files = {
     "apple_health_export/export.xml": "<HealthData/>",
@@ -171,10 +193,8 @@ describe("importAppleHealthWorkoutRoutes", () => {
     const counts = await importAppleHealthWorkoutRoutes({
       archivePath: archive(files),
       userId: "u1",
-      references: [
-        { externalId: "ext-1", path: "/workout-routes/route_1.gpx" },
-      ],
-      prisma: prisma as never,
+      references: [ref("ext-1", "/workout-routes/route_1.gpx")],
+      prisma: prisma.client,
     });
     expect(counts).toEqual({
       discovered: 1,
@@ -202,10 +222,8 @@ describe("importAppleHealthWorkoutRoutes", () => {
     const counts = await importAppleHealthWorkoutRoutes({
       archivePath: archive(files),
       userId: "u1",
-      references: [
-        { externalId: "ext-1", path: "/workout-routes/route_1.gpx" },
-      ],
-      prisma: prisma as never,
+      references: [ref("ext-1", "/workout-routes/route_1.gpx")],
+      prisma: prisma.client,
     });
     expect(counts).toEqual({
       discovered: 1,
@@ -221,24 +239,20 @@ describe("importAppleHealthWorkoutRoutes", () => {
     const counts = await importAppleHealthWorkoutRoutes({
       archivePath: archive(files),
       userId: "u1",
-      references: [
-        { externalId: "ext-2", path: "/workout-routes/route_2.gpx" },
-      ],
-      prisma: prisma as never,
+      references: [ref("ext-2", "/workout-routes/route_2.gpx")],
+      prisma: prisma.client,
     });
     expect(counts.failed).toBe(1);
     expect(prisma.workoutRoute.createMany).not.toHaveBeenCalled();
   });
 
-  it("fails soft on a member over the byte cap", async () => {
+  it("fails soft on a member over the byte cap, beside the references the job did not keep", async () => {
     const prisma = fakePrisma({ id: "w1", elevationM: null, route: null });
     const counts = await importAppleHealthWorkoutRoutes({
       archivePath: archive(files),
       userId: "u1",
-      references: [
-        { externalId: "ext-1", path: "/workout-routes/route_1.gpx" },
-      ],
-      prisma: prisma as never,
+      references: [ref("ext-1", "/workout-routes/route_1.gpx")],
+      prisma: prisma.client,
       limits: {
         maxMembers: 100,
         maxRouteMembers: 10,
@@ -246,8 +260,41 @@ describe("importAppleHealthWorkoutRoutes", () => {
         maxTotalRouteBytes: 1024,
         maxCompressionRatio: 200,
       },
+      overflow: 3,
     });
     expect(counts.attached).toBe(0);
-    expect(counts.failed).toBe(1);
+    // The member over the cap, and the three references past the job's own.
+    expect(counts.failed).toBe(4);
+  });
+
+  it("hands the track of an export workout folded into the phone's row to that row (#1414)", async () => {
+    const prisma = fakePrisma(null);
+    const reference = ref("workout:folded", "/workout-routes/route_1.gpx");
+    prisma.workout.findMany.mockResolvedValueOnce([
+      {
+        id: "w-hk",
+        source: "APPLE_HEALTH",
+        externalId: "6C1E6A0F-HK",
+        sportType: reference.sportType,
+        startedAt: reference.startedAt,
+        durationSec: reference.durationSec,
+        createdAt: new Date("2026-05-14T08:00:00Z"),
+        elevationM: null,
+        route: null,
+      },
+    ] as unknown as []);
+    const counts = await importAppleHealthWorkoutRoutes({
+      archivePath: archive(files),
+      userId: "u1",
+      references: [reference],
+      prisma: prisma.client,
+    });
+    expect(counts.attached).toBe(1);
+    const data = (
+      prisma.workoutRoute.createMany.mock.calls[0] as unknown as [
+        { data: Array<{ workoutId: string }> },
+      ]
+    )[0].data[0];
+    expect(data.workoutId).toBe("w-hk");
   });
 });

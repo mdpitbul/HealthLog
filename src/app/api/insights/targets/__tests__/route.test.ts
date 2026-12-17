@@ -1,8 +1,7 @@
 /**
  * v1.4.40 — `/api/insights/targets` mood-rollup tier swap.
  *
- * Audit Critical Finding #2 (`.planning/round-v1439-arch-qa-infra-db.md`)
- * flagged the unbounded `prisma.moodEntry.findMany({ where: { userId } })`
+ * An architecture audit flagged the unbounded `prisma.moodEntry.findMany({ where: { userId } })`
  * at the bottom of the route as one of the six unbounded mood walks
  * that paint the Insights surface 12 s cold on a power-user account.
  * This file pins:
@@ -41,7 +40,7 @@ vi.mock("@/lib/analytics/resting-pulse-read", () => ({
 }));
 // The verdict's basis: the dashboard's seven-day means. Empty here, so every
 // item is placed with its newest reading, else its own value.
-vi.mock("@/lib/analytics/summaries-slice", () => ({
+vi.mock("@/lib/analytics/seven-day-means", () => ({
   readSevenDayMeans: vi.fn(async () => ({})),
 }));
 
@@ -332,12 +331,14 @@ describe("GET /api/insights/targets — mood-rollup tier swap", () => {
     expect(latestCall).toBeDefined();
     const [strings, ...values] = latestCall as [string[], ...unknown[]];
     expect(strings.join("?")).not.toContain("DISTINCT ON");
-    expect(values).toContain("user-targets-1");
-    const floor = values.find(
+    // The probe's WHERE is the shared live-index descent, a nested fragment
+    // that carries the account and the floor.
+    const descent = values.find(
       (v): v is { values: unknown[] } =>
         typeof v === "object" && v !== null && !Array.isArray(v),
     );
-    const flooredAt = floor?.values[0];
+    expect(descent?.values).toContain("user-targets-1");
+    const flooredAt = descent?.values.find((v) => v instanceof Date);
     expect(flooredAt).toBeInstanceOf(Date);
     const oneYearMs = 365 * 24 * 60 * 60 * 1000;
     const ageMs = Date.now() - (flooredAt as Date).getTime();
@@ -772,7 +773,7 @@ describe("GET /api/insights/targets — mood-rollup tier swap", () => {
           },
           {
             type: "BLOOD_GLUCOSE_FASTING",
-            label: "targets.glucoseFasting",
+            label: "Glucose (fasting)",
             current: 90,
             average30: 90,
             trend: null,

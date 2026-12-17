@@ -5,6 +5,12 @@ import { NextRequest } from "next/server";
 
 // The per-account throttle has its own suite (login-throttle.test.ts); here
 // it lets every attempt through and counts nothing.
+// The exact, case-blind lookup (`@/lib/auth/identity-lookup`) answers with an
+// id; the row read by that id is what each case below decides.
+vi.mock("@/lib/auth/identity-lookup", () => ({
+  findUserIdBySignInName: vi.fn(async () => "matched-account"),
+}));
+
 vi.mock("@/lib/auth/login-throttle", () => ({
   beginAccountLoginAttempt: vi.fn(async () => ({
     waiting: null,
@@ -15,7 +21,7 @@ vi.mock("@/lib/auth/login-throttle", () => ({
 }));
 vi.mock("@/lib/db", () => ({
   prisma: {
-    user: { findFirst: vi.fn() },
+    user: { findUnique: vi.fn() },
     apiToken: { create: vi.fn() },
     refreshToken: { create: vi.fn() },
     // v1.23 — login checks for a registered second-factor security key.
@@ -29,6 +35,12 @@ vi.mock("@/lib/auth/password", () => ({
 
 vi.mock("@/lib/auth/mfa-enrollment", () => ({
   syncMfaEnrollCookie: vi.fn().mockResolvedValue(undefined),
+}));
+
+// The second-factor policy's native refusal; answers "no refusal" unless a
+// case stages one.
+vi.mock("@/lib/auth/mfa-native-refusal", () => ({
+  refuseNativeSignInWithoutFactor: vi.fn(),
 }));
 
 vi.mock("@/lib/auth/login-alert", () => ({
@@ -88,6 +100,7 @@ import {
 } from "@/lib/rate-limit";
 import { auditLog } from "@/lib/auth/audit";
 import { createSession } from "@/lib/auth/session";
+import { refuseNativeSignInWithoutFactor } from "@/lib/auth/mfa-native-refusal";
 
 const FAKE_USER = {
   id: "user-1",
@@ -112,7 +125,7 @@ function makeRequest(headers: Record<string, string> = {}): NextRequest {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  vi.mocked(prisma.user.findFirst).mockResolvedValue(FAKE_USER as never);
+  vi.mocked(prisma.user.findUnique).mockResolvedValue(FAKE_USER as never);
   vi.mocked(prisma.webauthnMfaCredential.count).mockResolvedValue(0 as never);
   vi.mocked(verifyPasswordOrDummy).mockResolvedValue(true);
   vi.mocked(prisma.apiToken.create).mockResolvedValue({ id: "tok-1" } as never);
@@ -247,5 +260,31 @@ describe("POST /api/auth/login — native token issuance", () => {
     } finally {
       process.env.API_TOKEN_HMAC_KEY = original;
     }
+  });
+});
+
+describe("POST /api/auth/login — second-factor policy on the native path", () => {
+  it("issues no token when the account is past its enrolment date", async () => {
+    vi.mocked(refuseNativeSignInWithoutFactor).mockResolvedValue(
+      Response.json(
+        {
+          data: null,
+          error: "This account needs two-factor sign-in.",
+          meta: { errorCode: "auth.mfa.enrollment_required" },
+        },
+        { status: 403 },
+      ),
+    );
+    const res = await POST(makeRequest({ "user-agent": "HealthLog-iOS/1.0" }));
+    expect(res.status).toBe(403);
+    const body = await res.json();
+    expect(body.meta.errorCode).toBe("auth.mfa.enrollment_required");
+    expect(prisma.apiToken.create).not.toHaveBeenCalled();
+    expect(prisma.refreshToken.create).not.toHaveBeenCalled();
+    expect(refuseNativeSignInWithoutFactor).toHaveBeenCalledWith(
+      "user-1",
+      "203.0.113.1",
+      "login.password",
+    );
   });
 });

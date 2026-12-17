@@ -14,7 +14,7 @@
  * Persisted as `User.sourcePriorityJson` (nullable Jsonb). Null = use
  * `DEFAULT_SOURCE_PRIORITY` verbatim.
  *
- * v1.4.25 — two-axis extension. The original (W5e) shape carried a
+ * v1.4.25 — two-axis extension. The original shape carried a
  * per-metric ladder at the top level (e.g. `weight: ["WITHINGS", …]`).
  * W8c adds two optional containers ON TOP of that:
  *   - `metricPriority`     — the per-metric ladder, identical in shape
@@ -38,6 +38,7 @@ import {
   measurementSourceEnum,
   measurementTypeEnum,
 } from "@/lib/validations/measurement";
+import { ownValue } from "@/lib/own-key";
 
 // v1.4.25 — `annotate` from `@/lib/logging/context` was the
 // canonical breadcrumb for a parse failure, but the helper pulls
@@ -90,7 +91,7 @@ export const deviceTypeEnum = z.enum([
 export type DeviceType = z.infer<typeof deviceTypeEnum>;
 
 /**
- * Per-metric source ladder. Same shape as the v1.4.25 W5e top-level
+ * Per-metric source ladder. Same shape as the v1.4.25 top-level
  * keys; lifted into a nested object so the schema has room for the new
  * `deviceTypePriority` sibling without clobbering the metric keys.
  *
@@ -143,10 +144,8 @@ export const SOURCE_PRIORITY_METRIC_KEYS = [
   // so the ladder is a no-op until the second producer lands.
   "stress",
   // v1.25.0 — native-vs-computed SLEEP DEBT. HealthLog computes a COMPUTED
-  // rolling-balance debt off the canonical nights; a provider that ships a
-  // native sleep-debt balance (none today) is the deferred second source.
-  // Laddering it now keeps the picker deterministic — and the choice user-
-  // configurable, not WHOOP-hardcoded — the instant a native producer lands.
+  // rolling-balance debt off the canonical nights; WHOOP reports its own.
+  // The ladder keeps the choice between them deterministic and the user's.
   "sleepDebt",
   // v1.42 (#1110) — RMSSD HRV as its own class. WHOOP, Oura and Polar report
   // RMSSD natively, Apple Health relays it from third-party apps; SDNN keeps
@@ -213,11 +212,11 @@ const deviceTypePrioritySchema = z
  */
 export const sourcePrioritySchema = z
   .object({
-    // ── v1.4.25 W5e flat shape (backward-compat) ──
+    // ── v1.4.25 flat shape (backward-compat) ──
     // v1.4.27 — derived from the shared metric-priority shape so the
     // flat keys cannot drift from the nested `metricPriority` schema.
     ...metricPriorityShape,
-    // ── v1.4.25 W8c additions ──
+    // ── v1.4.25 additions ──
     metricPriority: metricPriorityObjectSchema,
     deviceTypePriority: deviceTypePrioritySchema,
   })
@@ -276,6 +275,10 @@ export const DEFAULT_SOURCE_PRIORITY: Required<MetricPriority> = {
   // scale reports there; below WITHINGS and the HealthKit relay. It writes
   // no SDNN, so the `hrv` ladder does not name it; its overnight HRV is
   // RMSSD and ranks on `hrvRmssd`.
+  // WHOOP writes a cycle's step total and stands last. This ladder also
+  // orders workout twins, where WHOOP was unnamed and so already ranked
+  // behind every source here; naming it at the end keeps that order to the
+  // row, and its steps count on the days no other source delivered any.
   steps: [
     "APPLE_HEALTH",
     "HEALTH_CONNECT",
@@ -290,6 +293,7 @@ export const DEFAULT_SOURCE_PRIORITY: Required<MetricPriority> = {
     "EXTERNAL",
     "MCP",
     "TELEGRAM",
+    "WHOOP",
   ],
   activeEnergy: [
     "APPLE_HEALTH",
@@ -321,6 +325,7 @@ export const DEFAULT_SOURCE_PRIORITY: Required<MetricPriority> = {
   ],
   flightsClimbed: [
     "APPLE_HEALTH",
+    "HEALTH_CONNECT",
     "WITHINGS",
     "FITBIT",
     "GOOGLE_HEALTH",
@@ -338,6 +343,15 @@ export const DEFAULT_SOURCE_PRIORITY: Required<MetricPriority> = {
   // v1.17.0 — Polar + Oura are worn wearables in the same overnight-sampling
   // class as WHOOP/Fitbit; they rank below the established straps but above
   // the iPhone-relayed HealthKit summary and the Withings nightly summary.
+  // Health Connect is named on every ladder whose readings it writes (sleep
+  // and pulse were missing): a source a ladder does not name ranks below
+  // every source it does, and the settings editor cannot list it.
+  // `health-connect-ladder-coverage.test.ts` derives the set from the mapper.
+  // EXTERNAL (a measurement token: a bridge, an uploader) closes these
+  // ladders too (#1940): unnamed, a bridge's sleep could not be ranked above a
+  // device's and only won the nights nobody else recorded. At the end it keeps
+  // the place it had while unnamed. `external-ladder-coverage.test.ts` holds
+  // every ladder a measurement type reaches to it.
   sleep: [
     "WHOOP",
     "FITBIT",
@@ -346,7 +360,9 @@ export const DEFAULT_SOURCE_PRIORITY: Required<MetricPriority> = {
     "OURA",
     "POLAR",
     "APPLE_HEALTH",
+    "HEALTH_CONNECT",
     "WITHINGS",
+    "EXTERNAL",
   ],
   hrv: [
     "WHOOP",
@@ -356,6 +372,7 @@ export const DEFAULT_SOURCE_PRIORITY: Required<MetricPriority> = {
     "POLAR",
     "APPLE_HEALTH",
     "WITHINGS",
+    "EXTERNAL",
   ],
   restingHeartRate: [
     "WHOOP",
@@ -367,6 +384,7 @@ export const DEFAULT_SOURCE_PRIORITY: Required<MetricPriority> = {
     "APPLE_HEALTH",
     "HEALTH_CONNECT",
     "WITHINGS",
+    "EXTERNAL",
   ],
   // A real scale beats a strap's body-measurement estimate for weight.
   weight: [
@@ -398,6 +416,7 @@ export const DEFAULT_SOURCE_PRIORITY: Required<MetricPriority> = {
   pulse: [
     "WITHINGS",
     "APPLE_HEALTH",
+    "HEALTH_CONNECT",
     "FITBIT",
     "GOOGLE_HEALTH",
     "OURA",
@@ -465,7 +484,14 @@ export const DEFAULT_SOURCE_PRIORITY: Required<MetricPriority> = {
   // Oura's ring fourth.
   // GOOGLE_HEALTH intentionally absent — it produces no skin-temperature row for
   // v1 (Google surfaces a nightly signed deviation, not an absolute reading).
-  skinTemperature: ["WITHINGS", "WHOOP", "FITBIT", "OURA", "APPLE_HEALTH"],
+  skinTemperature: [
+    "WITHINGS",
+    "WHOOP",
+    "FITBIT",
+    "OURA",
+    "APPLE_HEALTH",
+    "EXTERNAL",
+  ],
   respiratoryRate: [
     "WHOOP",
     "FITBIT",
@@ -476,6 +502,7 @@ export const DEFAULT_SOURCE_PRIORITY: Required<MetricPriority> = {
     "APPLE_HEALTH",
     "HEALTH_CONNECT",
     "WITHINGS",
+    "EXTERNAL",
   ],
   // v1.11.0 — native-vs-derived recovery. WHOOP's device-native Recovery
   // outranks HealthLog's COMPUTED proxy when both exist; the proxy is the
@@ -487,10 +514,10 @@ export const DEFAULT_SOURCE_PRIORITY: Required<MetricPriority> = {
   // COMPUTED HRV-derived proxy; the proxy is the fallback for users without a
   // device-native stress signal. Single-producer today.
   stress: ["OURA", "COMPUTED"],
-  // v1.25.0 — native-vs-computed sleep debt. A device-native sleep-debt
-  // balance (none ships one today) would outrank HealthLog's COMPUTED
-  // rolling-balance debt; the COMPUTED engine is the fallback every user lands
-  // on now. Mirrors the recovery ladder's native-above-computed ordering.
+  // v1.25.0 — native-vs-computed sleep debt. A device-native sleep debt
+  // (WHOOP's, stored as `SLEEP_DEBT`) outranks HealthLog's COMPUTED
+  // rolling-balance debt; the COMPUTED engine is the fallback for a user
+  // without one. Mirrors the recovery ladder's native-above-computed ordering.
   sleepDebt: ["WHOOP", "OURA", "POLAR", "COMPUTED"],
   // v1.42 (#1110) — the straps and rings that measure RMSSD overnight lead;
   // the HealthKit relay of a third-party reading is the fallback. Fitbit and
@@ -505,6 +532,7 @@ export const DEFAULT_SOURCE_PRIORITY: Required<MetricPriority> = {
     "POLAR",
     "APPLE_HEALTH",
     "HEALTH_CONNECT",
+    "EXTERNAL",
   ],
   // The device's own figure leads; what a person types, bridges or has an
   // assistant write is the fallback, in the order the hand-entered sources
@@ -525,7 +553,7 @@ export const DEFAULT_SOURCE_PRIORITY: Required<MetricPriority> = {
  * weight/body comp anyway), then catch-all `other` / `unknown`.
  *
  * Note: the picker treats a row with `deviceType = null` as `unknown`
- * — legacy Withings rows (pre-v1.4.25 W8c) fall to the bottom of the
+ * — legacy Withings rows (pre-v1.4.25) fall to the bottom of the
  * ladder but never get filtered out, because the source-axis pick
  * already narrowed to one source.
  */
@@ -615,7 +643,7 @@ function buildResolved(
   nested: Partial<MetricPriority>,
   deviceTypePriority: DeviceTypePriority,
 ): ResolvedSourcePriority {
-  // Merge: defaults < flat (W5e) < nested (W8c).
+  // Merge: defaults < flat < nested.
   const replaced: Required<MetricPriority> = {
     ...DEFAULT_SOURCE_PRIORITY,
     ...flat,
@@ -669,27 +697,28 @@ function buildResolved(
 }
 
 /**
- * v1.25.0 — sources we can currently surface a SLEEP-DEBT figure from. Only
- * the COMPUTED engine produces one today; a provider that ships a native
- * sleep-debt balance is added here (and ingested) and then wins per the
- * user's `sleepDebt` ladder with no change at the call site.
+ * The sources a sleep-debt figure can come from: the COMPUTED engine, which
+ * always has one, and the devices whose own debt is stored as `SLEEP_DEBT`.
+ * A device added here needs its mapper to write that type.
  */
 export const SLEEP_DEBT_SUPPLIERS: ReadonlySet<
   z.infer<typeof measurementSourceEnum>
-> = new Set(["COMPUTED"]);
+> = new Set(["WHOOP", "COMPUTED"]);
 
 /**
- * v1.25.0 — resolve the active sleep-debt source for a user: walk the
- * `sleepDebt` ladder and return the highest-ranked source we can actually
- * produce a debt for. Falls back to COMPUTED (always a supplier) when the
- * ladder lists no available native source — which is every user today, so the
- * UI knows to explain that the figure is our own computed estimate.
+ * The source of a user's sleep-debt figure: the first source on their
+ * `sleepDebt` ladder that supplies one right now. `available` names the
+ * devices with a current reading; COMPUTED is always available, so a user
+ * whose ladder puts it first keeps HealthLog's own balance, and one without a
+ * current device reading falls back to it.
  */
 export function resolveSleepDebtSource(
   resolved: ResolvedSourcePriority,
+  available: ReadonlySet<z.infer<typeof measurementSourceEnum>> = new Set(),
 ): z.infer<typeof measurementSourceEnum> {
   for (const source of resolved.metricPriority.sleepDebt) {
-    if (SLEEP_DEBT_SUPPLIERS.has(source)) return source;
+    if (!SLEEP_DEBT_SUPPLIERS.has(source)) continue;
+    if (source === "COMPUTED" || available.has(source)) return source;
   }
   return "COMPUTED";
 }
@@ -735,7 +764,7 @@ export function getDeviceTypeLadder(
   resolved: ResolvedSourcePriority,
   metricType: z.infer<typeof measurementTypeEnum> | string,
 ): readonly DeviceType[] {
-  const override = resolved.deviceTypePriority[metricType];
+  const override = ownValue(resolved.deviceTypePriority, metricType);
   if (override && override.length > 0) return override;
   const fallback = resolved.deviceTypePriority.default;
   if (fallback && fallback.length > 0) return fallback;

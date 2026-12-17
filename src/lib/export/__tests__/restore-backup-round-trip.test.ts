@@ -62,7 +62,11 @@ vi.mock("@/lib/logging/context", () => ({
   annotate: vi.fn(),
   getEvent: vi.fn(() => null),
 }));
-vi.mock("@/lib/cache/invalidate", () => ({ invalidateUserData: vi.fn() }));
+vi.mock("@/lib/cache/invalidate", () => ({
+  invalidateUserData: vi.fn(),
+  // The dose seam evicts these after a restore (`after-dose-change.ts`).
+  invalidateUserMedications: vi.fn(),
+}));
 vi.mock("@/lib/rollups/mood-rollups", () => ({
   recomputeUserMoodRollups: vi.fn(),
 }));
@@ -106,6 +110,7 @@ function sourceClient() {
     moodEntry: empty,
     moodTag: empty,
     nutrientIntakeDay: empty,
+    mealEntry: empty,
     // Cycle: one day-log whose symptom is one the ACCOUNT defined, which is
     // the case the payload assembly used to drop.
     cycleProfile: { findUnique: vi.fn().mockResolvedValue(null) },
@@ -142,6 +147,8 @@ function sourceClient() {
           symptomLinks: [
             {
               symptom: { key: "custom:jaw_tension" },
+              // A hand-logged link: every row carries its source (NOT NULL).
+              source: "MANUAL",
               createdAt: new Date("2026-07-19T08:00:00.000Z"),
             },
           ],
@@ -167,6 +174,8 @@ function sourceClient() {
     biomarker: empty,
     biomarkerAlias: empty,
     biomarkerMerge: empty,
+    labResultImportKey: empty,
+    fhirImportedResource: empty,
     illnessEpisode: empty,
     allergy: empty,
     familyHistoryEntry: empty,
@@ -292,6 +301,7 @@ function sourceClient() {
     // and an account with no visits is the ordinary case the builder must
     // still answer for.
     practitioner: { findMany: vi.fn().mockResolvedValue([]) },
+    treatmentSeries: { findMany: vi.fn().mockResolvedValue([]) },
     encounter: { findMany: vi.fn().mockResolvedValue([]) },
     encounterDocumentLink: { findMany: vi.fn().mockResolvedValue([]) },
     encounterLabLink: { findMany: vi.fn().mockResolvedValue([]) },
@@ -326,6 +336,11 @@ function sourceClient() {
     ecgRecording: { findMany: vi.fn().mockResolvedValue([]) },
     symptomDefinition: { findMany: vi.fn().mockResolvedValue([]) },
     lifeEvent: { findMany: vi.fn().mockResolvedValue([]) },
+    seizureTypeProfile: { findMany: vi.fn().mockResolvedValue([]) },
+    seizureEvent: { findMany: vi.fn().mockResolvedValue([]) },
+    seizureDiarySettings: { findUnique: vi.fn().mockResolvedValue(null) },
+    imagingExam: { findMany: vi.fn().mockResolvedValue([]) },
+    imagingExamDocumentLink: { findMany: vi.fn().mockResolvedValue([]) },
     labResultDocumentLink: { findMany: vi.fn().mockResolvedValue([]) },
     encounterMedicationLink: { findMany: vi.fn().mockResolvedValue([]) },
     encounterVaccinationLink: { findMany: vi.fn().mockResolvedValue([]) },

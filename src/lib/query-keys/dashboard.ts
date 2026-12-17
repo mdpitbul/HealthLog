@@ -6,7 +6,7 @@ export const dashboardKeys = {
   /**
    * v1.4.33 — the analytics queryKey now optionally carries a
    * `slice` discriminator so the dashboard tile-strip can subscribe to
-   * the slim `?slice=summaries` server slice (IW1 / C1) without
+   * the slim `?slice=summaries` server slice without
    * colliding with the thick-payload consumers on the Insights tree.
    * Calling `queryKeys.analytics()` without a slice keeps the legacy
    * shape `["analytics"]` so mutation invalidations and the bulk-key
@@ -25,6 +25,13 @@ export const dashboardKeys = {
   analyticsRange: (type: string, range: string) =>
     ["analytics", "range", type, range] as const,
 
+  /**
+   * The navigation's two counts (`GET /api/nav/counts`): doses and
+   * check-ups due now. Evicted with every dose write
+   * (`medicationDependentKeys`) and every check-up write
+   * (`invalidateReminderReads`, `vaccinationDependentKeys`).
+   */
+  navCounts: () => ["nav-counts"] as const,
   /**
    * v1.7.0 — unified dashboard first-paint snapshot. One client cell
    * hydrates every above-the-fold tile from `GET /api/dashboard/snapshot`,

@@ -19,7 +19,6 @@ import {
   type OperatorModuleAvailability,
 } from "../operator-availability";
 import {
-  isCoreDomain,
   isCodeDisabledModule,
   isModuleKey,
   isOptInModule,
@@ -378,7 +377,11 @@ describe("registry — opt-in marker", () => {
   // v1.42 — `timeline` joins them for a different reason: it opens no channel,
   // but it is a new way of reading the whole record, and the readiness
   // inventory shown when it is switched on is meant to be the first contact.
-  const OPT_IN_KEYS = new Set(["mcp", "nutrients", "timeline"]);
+  //
+  // The seizure diary (#1368) ships dark too: only a small share of records
+  // need it, and its quick log carries emergency guidance that should be met
+  // when somebody turns it on deliberately.
+  const OPT_IN_KEYS = new Set(["mcp", "nutrients", "timeline", "seizures"]);
 
   it("marks only the egress-surface modules opt-in (every other is default-on)", () => {
     for (const key of MODULE_KEYS) {
@@ -471,18 +474,21 @@ describe("normalisePrefs — fail-open coercion", () => {
   });
 });
 
+const isCore = (key: string) =>
+  (CORE_DOMAIN_KEYS as readonly string[]).includes(key);
+
 describe("registry — core domains can never be disabled", () => {
   it("the three core domains are not toggleable module keys", () => {
     for (const core of CORE_DOMAIN_KEYS) {
       expect(isModuleKey(core)).toBe(false);
-      expect(isCoreDomain(core)).toBe(true);
+      expect(isCore(core)).toBe(true);
     }
   });
 
   it("a crafted core-domain key is inert (never read as a module)", () => {
     // `weight: false` in the blob can't matter: weight is not a ModuleKey,
     // so the gate never consults it. The resolver only runs for the declared
-    // toggleable keys. v1.18.1 (D3) — medications graduated to a toggleable
+    // toggleable keys. v1.18.1 — medications graduated to a toggleable
     // module, so it IS a ModuleKey now (weight / bp / pulse stay core).
     expect(isModuleKey("weight")).toBe(false);
     expect(isModuleKey("medications")).toBe(true);
@@ -491,7 +497,7 @@ describe("registry — core domains can never be disabled", () => {
   it("every toggleable key is a known module and not a core domain", () => {
     for (const key of MODULE_KEYS) {
       expect(isModuleKey(key)).toBe(true);
-      expect(isCoreDomain(key)).toBe(false);
+      expect(isCore(key)).toBe(false);
     }
   });
 });

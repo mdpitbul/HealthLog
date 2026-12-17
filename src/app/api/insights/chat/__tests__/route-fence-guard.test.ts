@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 /**
- * v1.29.x (S7) — the tool route's DUAL fence guard (design §2.2, adversarial
+ * v1.29.x — the tool route's DUAL fence guard (design §2.2, adversarial
  * tests 2 + 5). A fenced conversation id can never reach the tool loop:
  *   - PRIMARY: the fetch narrows `documentScoped: false`, so a fenced thread is
  *     invisible → 404.
@@ -62,7 +62,6 @@ vi.mock("@/lib/ai/provider", () => ({
   resolveProviderChain: vi.fn(async () => [
     { providerType: "admin-openai", instance: { supportsTools: false } },
   ]),
-  resolveProvider: vi.fn(),
 }));
 vi.mock("@/lib/ai/consent-guard", () => ({
   assertConsentForChain: vi.fn(async () => undefined),

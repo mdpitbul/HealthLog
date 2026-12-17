@@ -108,8 +108,9 @@ export function forgetLastWorkingProvider(userId: string): void {
 
 function rememberWorkingProvider(
   userId: string,
-  providerType: ProviderChainType,
+  { providerType, pinned }: ProviderChainResolved,
 ): void {
+  if (pinned) return;
   lastWorkingCache.set(userId, {
     providerType,
     expiresAt: Date.now() + LAST_WORKING_TTL_MS,
@@ -164,6 +165,8 @@ export interface ProviderChainResolved {
   providerType: ProviderChainType;
   /** The constructed provider instance. */
   instance: AIProvider;
+  /** #1404 — from a capability's named chain: walked as given, never memoised. */
+  pinned?: true;
 }
 
 export interface FallbackHop {
@@ -175,9 +178,10 @@ export interface FallbackHop {
   /**
    * #1267 — what the call ran into (`failure-kind.ts`). Absent on a hop that
    * never called the provider (the operator cost cap); `paused` on one that
-   * background work skipped (#1279).
+   * background work skipped (#1279), the ledger's reason in `benchReason`.
    */
   failureKind?: ProviderFailureKind;
+  benchReason?: ProviderSkipHint["reason"];
   /**
    * #1279 — tokens the failed call spent upstream, when its reply said so
    * (an answer that never came still billed its reasoning).
@@ -267,22 +271,17 @@ export class AllProvidersFailedError extends Error {
   }
 }
 
-/**
- * Reorder the input chain so the cached "last working" provider is
- * tried first. Cold cache or unknown provider → original order.
- */
+/** Try the cached "last working" provider first. A cold cache, an unknown
+ *  provider or a capability's pinned chain (#1404) keeps the order. */
 function applyLastWorkingCache(
   userId: string,
   providers: ProviderChainResolved[],
 ): ProviderChainResolved[] {
   const cached = getLastWorkingProvider(userId);
-  if (!cached) return providers;
+  if (!cached || providers.some((p) => p.pinned)) return providers;
   const idx = providers.findIndex((p) => p.providerType === cached);
   if (idx <= 0) return providers; // not present, or already first
-  const reordered = [...providers];
-  const [hit] = reordered.splice(idx, 1);
-  reordered.unshift(hit);
-  return reordered;
+  return [providers[idx], ...providers.filter((_, i) => i !== idx)];
 }
 
 /**
@@ -574,12 +573,13 @@ async function runRawChain(
   // is sent. The skip is recorded after the walked hops, so a chain left
   // with nothing fails as `AllProvidersFailedError` like any other, and it
   // is logged once per window.
-  const benchedHops: FallbackHop[] = benched.map(({ candidate }, i) => ({
+  const benchedHops: FallbackHop[] = benched.map(({ candidate, hint }, i) => ({
     providerType: candidate.providerType,
     attempt: ordered.length + i + 1,
     failureReason: "benched-for-background-work",
     httpStatus: null,
     failureKind: "paused",
+    benchReason: hint.reason,
   }));
   for (const { candidate, hint } of benched) {
     annotate({
@@ -650,7 +650,7 @@ async function runRawChain(
     }
     try {
       const result = await invoke(candidate);
-      rememberWorkingProvider(userId, candidate.providerType);
+      rememberWorkingProvider(userId, candidate);
       void ledger.recordSuccess(userId, candidate.providerType);
       annotate({
         meta: {
@@ -764,7 +764,7 @@ export interface RunRawWithFallbackResult {
   /** Raw provider response — the legacy `/api/insights/generate` route
    *  consumes the rich shape from `result.content`, so the runner does
    *  not strict-parse it. The `provider-runner` integration test for
-   *  v1.4.16 B5b checks that fallback semantics still hold for the
+   *  v1.4.16 checks that fallback semantics still hold for the
    *  legacy code path. v1.4.17 will migrate this route to the strict
    *  wrapper (B5c work) — at that point this helper is removed. */
   result: CompletionResult;

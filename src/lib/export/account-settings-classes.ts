@@ -57,6 +57,14 @@ export const USER_COLUMNS_OUTSIDE_SETTINGS = {
   // Whether somebody else runs this record. Account shape, and the gate for
   // the guardian's reach: the wipe keeps it for the same reason.
   managedProfileAt: "IDENTITY",
+  // #1403 — which provider a managed profile's AI uses. The source names a
+  // guardian account of THIS host, which a copy restored elsewhere would point
+  // at nobody (or at the wrong person), and the choice is the guardian's act
+  // on this host, re-checked against their grant on every resolution. A
+  // restore leaves the profile on its current source.
+  managedAiSource: "OPERATIONAL",
+  managedAiGuardianId: "OPERATIONAL",
+  managedAiChainId: "OPERATIONAL",
   // The operator's per-account policy and quota, set by the operator and not
   // by the person; a file from Monday must not undo Tuesday's decision.
   mfaEnforced: "IDENTITY",
@@ -96,6 +104,8 @@ export const USER_COLUMNS_OUTSIDE_SETTINGS = {
   withingsClientSecretEncrypted: "CREDENTIAL",
   whoopClientIdEncrypted: "CREDENTIAL",
   whoopClientSecretEncrypted: "CREDENTIAL",
+  // The removed Fitbit integration's app credentials, emptied by migration
+  // 0503 and kept one release for rollback safety.
   fitbitClientIdEncrypted: "CREDENTIAL",
   fitbitClientSecretEncrypted: "CREDENTIAL",
   googleHealthClientIdEncrypted: "CREDENTIAL",
@@ -141,6 +151,18 @@ export const USER_COLUMNS_OUTSIDE_SETTINGS = {
   stravaAthleteId: "CREDENTIAL",
 
   // ── Operational ───────────────────────────────────────────────────────────
+  // The lock tokens of the settings documents (migration 0554): the database
+  // moves each when its document changes, and a restore that writes a
+  // document moves it again. Carrying one would hand a restored account a
+  // token nobody read.
+  dashboardWidgetsRevisedAt: "OPERATIONAL",
+  insightsLayoutRevisedAt: "OPERATIONAL",
+  medicationListLayoutRevisedAt: "OPERATIONAL",
+  moodTagLayoutRevisedAt: "OPERATIONAL",
+  modulePreferencesRevisedAt: "OPERATIONAL",
+  notificationPrefsRevisedAt: "OPERATIONAL",
+  coachPrefsRevisedAt: "OPERATIONAL",
+  healthScoreConfigRevisedAt: "OPERATIONAL",
   insightsCachedAt: "OPERATIONAL",
   insightsCachedTextEncrypted: "OPERATIONAL",
   insightsCachedLocale: "OPERATIONAL",
@@ -159,10 +181,20 @@ export const USER_COLUMNS_OUTSIDE_SETTINGS = {
   // Same for Garmin: a restored account reads its Garmin history again.
   garminBackfillProgress: "OPERATIONAL",
   garminBackfillCompletedAt: "OPERATIONAL",
+  // A note about this host's removal of a Fitbit connection; another host
+  // never held one, so the note does not travel.
+  fitbitRemovalNoticeAt: "OPERATIONAL",
   healthKitLastSyncedAt: "OPERATIONAL",
   healthKitLastSyncTrigger: "OPERATIONAL",
   healthKitLastBackgroundSyncAt: "OPERATIONAL",
   lastSyncedAt: "OPERATIONAL",
+  adminNoticesDismissed: "OPERATIONAL",
+  // Interface state of this host's Wallet prompt, like the admin notices.
+  walletRelayHintDismissed: "OPERATIONAL",
+  // The person's no to this host's Wallet ready push; the push is this
+  // host's, and so is the answer to it.
+  walletReadyPushDismissed: "OPERATIONAL",
+  dismissedHints: "OPERATIONAL",
   // The restore stamps its own: paired clients' cursors from before it must
   // be refused, which a carried value would undo.
   syncResetAt: "OPERATIONAL",

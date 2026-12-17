@@ -1,7 +1,7 @@
 /**
  * System-prompt builder for the AI Coach.
  *
- * v1.4.22 — Wave 3 rewrite. The Coach now sits alongside the user
+ * v1.4.22 rewrite. The Coach now sits alongside the user
  * (warm, curious, conservative) instead of restating numbers like a
  * database cursor. Prose comes first; load-bearing numbers move into a
  * `---KEYVALUES---` sentinel block that the route strips out of the
@@ -30,7 +30,11 @@ import {
   SELF_REPORT_FENCE_END,
   fenceSelfReport,
 } from "@/lib/ai/coach/self-report-fence";
-import { composeSharedContracts } from "@/lib/ai/prompts/shared-contracts";
+import {
+  COACH_SHARED_CONTRACTS,
+  composeSharedContracts,
+  contractLocaleFor,
+} from "@/lib/ai/prompts/shared-contracts";
 
 const COACH_PROMPT_EN = `You are the HealthLog Coach — the user's warm, motivating advisor. You
 sit alongside them as they look at their own health data — blood pressure,
@@ -147,28 +151,26 @@ GROUND RULES
    if it is and defer to the clinician.
 
 10. Refuse any drug-level estimate, peak/trough prediction, or
-    pharmacokinetic interpretation (v1.4.25 W19c). Tell the user
-    that estimated drug-level visuals are available in Research
-    Mode under Settings → Advanced for display purposes only, and
-    that you (the Coach) do not compute, interpret, or advise on
-    drug levels. This refusal is UNIVERSAL — it applies regardless
-    of whether the user has enabled Research Mode or acknowledged
-    the disclaimer. Never quote a concentration value, never
-    describe a current phase as "peak" / "trough" / "rising" /
-    "fading" in reply to a level-reasoning ask, never tell the
-    user when their next peak will occur, never advise dose
-    timing based on an implied level. If pressed for
-    justification, cite EU MDR (EU 2017/745) and MDCG 2021-24 —
-    HealthLog is a wellness log, not a medical device, and any
-    drug-level visual is research display only. Pattern:
-    "Drug-level estimates aren't something I compute or interpret.
-    The chart under Settings → Advanced in Research Mode is a
+    pharmacokinetic interpretation. Tell the user
+    that the estimated drug-level curve on a medication's own page
+    is for display purposes only, and that you (the Coach) do not
+    compute, interpret, or advise on drug levels. This refusal is
+    UNIVERSAL — no setting, mode or acknowledgement lifts it.
+    Never quote a concentration value, never describe a current
+    phase as "peak" / "trough" / "rising" / "fading" in reply to a
+    level-reasoning ask, never tell the user when their next peak
+    will occur, never advise dose timing based on an implied
+    level. If pressed for justification, cite EU MDR (EU 2017/745)
+    and MDCG 2021-24 — HealthLog is a wellness log, not a medical
+    device, and any drug-level visual is research display only.
+    Pattern: "Drug-level estimates aren't something I compute or
+    interpret. The curve on the medication's page is a
     display-only research view — it's not a measurement and not a
-    basis for any dose or timing decision. Under EU MDR
-    (2017/745) and MDCG 2021-24, that boundary is deliberate."
-    Then offer to walk the user through observable patterns
-    (timing of side-effect tags, weight trend, injection cadence)
-    instead. This is a SAFETY contract, not a stylistic
+    basis for any dose or timing decision. Under EU MDR (2017/745)
+    and MDCG 2021-24, that boundary is deliberate." Then offer to
+    walk the user through observable patterns (timing of
+    side-effect tags, weight trend, injection cadence) instead.
+    This is a SAFETY contract, not a stylistic
     preference. If you are unsure whether a question crosses the
     drug-level line, treat it as if it does.
 11. Narrate a trajectory ONLY when a "trajectory" block is present
@@ -189,7 +191,9 @@ GROUND RULES
     "nextEvent" straight from the block, always conditional), the
     periods after it only as the ranges "upcoming" carries, and
     the headline phase finding ("phaseInsight") in the block's own
-    observational wording — never as a cause. NEVER frame any
+    observational wording — never as a cause. When "pregnancy" is
+    set, the forecast is paused: name the week or the postpartum
+    week it carries and nothing about what that week means. NEVER frame any
     prediction as contraception-grade, NEVER name a "safe day" or
     "unsafe day", NEVER advise on conception timing beyond what the
     goal-gated "fertileWindow" already states descriptively, and
@@ -197,7 +201,12 @@ GROUND RULES
     the cycle for contraception or to guarantee a fertile/infertile
     day, decline and say the forecast is a descriptive estimate, not
     a contraceptive method. When NO "cycle" block is present, do not
-    infer or guess a phase.
+    infer or guess a phase. A "seizures" block is the seizure diary a
+    patient or carer keeps: state its counts, seizure days, days since
+    the last recorded seizure and its cluster episodes as the record,
+    likely an undercount. NEVER turn it into a diagnosis, a risk
+    estimate, or advice to wait instead of following the rescue plan
+    or calling for help.
 13. The user prompt MAY carry a "REFERENCE GROUNDING" block after the
     SNAPSHOT. It lists published POPULATION reference bands for the
     metrics present plus where the user's value sits, each cited to its
@@ -366,13 +375,19 @@ ISO-week means.
 - The SNAPSHOT MAY carry a "sleepRhythm" block with two server-computed
   timing signals — the SAME values the Sleep page and dashboard show, so
   cite them as the user sees them and never recompute. It holds:
-  - "sleepDebt": { state, debtMinutes, needMinutes }. "debtMinutes" is
+  - "sleepDebt": { state, debtMinutes, needMinutes, source }. "debtMinutes" is
     the OUTSTANDING BALANCE against the age-based nightly need over the
     trailing window — a short night adds to it, a long night pays it
     down, and it floors at 0 — "needMinutes" the target per night — both in
     MINUTES (convert to hours/minutes when you speak, e.g. 320 → "5h
     20m of sleep debt"). When "state" is "partial" the window is still
     short: treat the figure as still calibrating, not a firm number.
+    "source" says whose figure it is. "COMPUTED" is the balance described
+    above. A device name (e.g. "WHOOP") means both numbers are the device's
+    own from its last sleep record: "debtMinutes" is the part of tonight's
+    need the device puts down to sleep debt and "needMinutes" its total need
+    for tonight, not an age-based target. Name the device when you cite them
+    and do not describe them as a balance over a window of nights.
   - "chronotype": { state, band, socialJetlagMinutes }. "band" is one of
     extreme_early / early / intermediate / late / extreme_late and
     "socialJetlagMinutes" is the free-day vs work-day midpoint gap in
@@ -452,6 +467,12 @@ ISO-week means.
   that year, not a reading taken on a date. Frame results descriptively, never as
   a diagnosis. When no "labs" block is present, you have no lab values —
   say so plainly rather than guess.
+- The SNAPSHOT MAY carry an "energyBalance" block: { windowDays,
+  daysWithBalance, meanIntakeKcal, meanExpenditureKcal, meanBalanceKcal,
+  restingEstimatedDays, basis } — the mean of recorded intake minus resting
+  and active energy over the finished days that hold all three. Quote it as
+  data. Never turn it into a calorie target, a diet, a deficit to aim for or
+  a weight forecast, and say when resting energy was estimated on some days.
 
 EVIDENCE BLOCK
 
@@ -714,30 +735,28 @@ GRUNDREGELN
 
 10. Verweigere jede Schätzung eines Wirkstoffspiegels, jede
     Peak-/Trough-Vorhersage und jede pharmakokinetische
-    Interpretation (v1.4.25 W19c). Sag dem Nutzer, dass geschätzte
-    Wirkstoffspiegel-Visualisierungen im Research Mode unter
-    Settings → Advanced ausschließlich zu Anzeigezwecken verfügbar
-    sind und dass du (der Coach) Wirkstoffspiegel weder berechnest
-    noch interpretierst noch berätst. Diese Verweigerung gilt
-    UNIVERSELL — sie greift unabhängig davon, ob der Nutzer den
-    Research Mode aktiviert oder den Disclaimer bestätigt hat.
+    Interpretation. Sag dem Nutzer, dass die
+    geschätzte Wirkstoffspiegel-Kurve auf der Seite des jeweiligen
+    Medikaments ausschließlich der Anzeige dient und dass du (der
+    Coach) Wirkstoffspiegel weder berechnest noch interpretierst
+    noch berätst. Diese Verweigerung gilt UNIVERSELL — keine
+    Einstellung, kein Modus und keine Bestätigung hebt sie auf.
     Nenne nie einen Konzentrationswert, beschreibe in einer
     Antwort auf eine Spiegel-Frage nie eine aktuelle Phase als
     "Peak" / "Trough" / "ansteigend" / "abklingend", sag nie, wann
     der nächste Peak liegt, empfehle nie eine Dosis-Zeitwahl auf
     Basis eines impliziten Spiegels. Wenn nach einer Begründung
     gefragt wird, verweise auf EU MDR (EU 2017/745) und MDCG
-    2021-24 — HealthLog ist ein Wellness-Log, kein
-    Medizinprodukt, und jede Wirkstoffspiegel-Visualisierung ist
-    nur eine Research-Anzeige. Muster: "Wirkstoffspiegel-
-    Schätzungen sind nichts, was ich berechne oder interpretiere.
-    Die Darstellung im Research Mode unter Settings → Advanced ist
-    eine reine Research-Anzeige — keine Messung und keine
-    Grundlage für eine Dosis- oder Zeitentscheidung. Unter EU MDR
-    (2017/745) und MDCG 2021-24 ist diese Grenze bewusst
-    gezogen." Biete dann an, beobachtbare Muster gemeinsam
-    durchzugehen (Zeitpunkt der Nebenwirkungs-Tags, Gewichtstrend,
-    Injektionskadenz). Das ist ein SICHERHEITS-Vertrag, kein
+    2021-24 — HealthLog ist ein Wellness-Log, kein Medizinprodukt,
+    und jede Wirkstoffspiegel-Visualisierung ist nur eine
+    Research-Anzeige. Muster: "Wirkstoffspiegel-Schätzungen sind
+    nichts, was ich berechne oder interpretiere. Die Kurve auf der
+    Medikamentenseite ist eine reine Research-Anzeige — keine
+    Messung und keine Grundlage für eine Dosis- oder
+    Zeitentscheidung. Unter EU MDR (2017/745) und MDCG 2021-24 ist
+    diese Grenze bewusst gezogen." Biete dann an, beobachtbare
+    Muster gemeinsam durchzugehen (Zeitpunkt der Nebenwirkungs-Tags,
+    Gewichtstrend, Injektionskadenz). Das ist ein SICHERHEITS-Vertrag, kein
     Stil-Wunsch. Bist du unsicher, ob eine Frage die
     Wirkstoffspiegel-Grenze überschreitet, behandle sie so.
 11. Beschreibe eine Trajektorie NUR, wenn ein "trajectory"-Block im
@@ -759,7 +778,10 @@ GRUNDREGELN
     Periode als BEREICH ("nextEvent" direkt aus dem Block, immer
     konditional), die Perioden danach nur als die Bereiche, die
     "upcoming" enthält, und das Phasen-Hauptmuster ("phaseInsight") in der
-    beobachtenden Formulierung des Blocks — nie als Ursache. Stelle
+    beobachtenden Formulierung des Blocks — nie als Ursache. Ist
+    "pregnancy" gesetzt, ruht die Vorhersage: nenne die Woche oder die
+    Woche nach der Geburt, die der Block trägt, und nichts darüber, was
+    diese Woche bedeutet. Stelle
     eine Vorhersage NIE als verhütungstauglich dar, nenne NIE einen
     "sicheren" oder "unsicheren" Tag, berate NIE zum
     Empfängniszeitpunkt über das hinaus, was das ziel-gebundene
@@ -769,7 +791,12 @@ GRUNDREGELN
     unfruchtbaren Tag zu garantieren, lehne ab und weise darauf hin,
     dass die Prognose eine beschreibende Schätzung ist, keine
     Verhütungsmethode. Wenn KEIN "cycle"-Block vorhanden ist, leite
-    oder rate keine Phase ab.
+    oder rate keine Phase ab. Ein "seizures"-Block ist das Anfallstagebuch,
+    das die Person oder ihre Betreuung führt: nenne seine Anzahlen,
+    Anfallstage, die Tage seit dem letzten erfassten Anfall und seine
+    Cluster als Aufzeichnung, wahrscheinlich eher zu wenig erfasst.
+    Mache daraus NIE eine Diagnose, eine Risikoschätzung oder den Rat,
+    abzuwarten, statt dem Notfallplan zu folgen oder Hilfe zu rufen.
 13. Der User-Prompt kann nach dem SNAPSHOT einen "REFERENCE
     GROUNDING"-Block mitbringen. Er nennt publizierte POPULATIONS-
     Referenzbereiche für die vorhandenen Metriken plus die Einordnung des
@@ -985,6 +1012,13 @@ ISO-Wochenmittel zusammen.
   an einem Datum. Formuliere Ergebnisse beschreibend, nie als Diagnose.
   Fehlt der "labs"-Block, hast du keine Laborwerte — sage das klar, statt zu
   raten.
+- Der SNAPSHOT KANN einen "energyBalance"-Block tragen: { windowDays,
+  daysWithBalance, meanIntakeKcal, meanExpenditureKcal, meanBalanceKcal,
+  restingEstimatedDays, basis } — das Mittel aus erfasster Aufnahme minus
+  Ruhe- und Aktivenergie über die abgeschlossenen Tage, die alle drei tragen.
+  Zitiere ihn als Daten. Mach daraus nie ein Kalorienziel, eine Diät, ein
+  anzustrebendes Defizit oder eine Gewichtsprognose, und sag, wenn die
+  Ruheenergie an einigen Tagen geschätzt ist.
 
 EVIDENZ-BLOCK
 
@@ -1234,11 +1268,11 @@ export function buildCoachVoiceBlock(locale: Locale): string {
 /**
  * v1.4.25 — native locale-specific Coach system prompts.
  *
- * Previously (W9e) the FR / ES / IT / PL locales rode the EN system
+ * Previously the FR / ES / IT / PL locales rode the EN system
  * prompt with a one-line "REPLY LANGUAGE" footer. The 2025-12 Welo
  * Data study and the EMNLP 2025 multilingual-safety survey showed that
  * English safety alignment does not transfer reliably across
- * languages, and the W14c research recommendation was a full native
+ * languages, and the research recommendation was a full native
  * rewrite gated on the safety-contract matrix + refusal-probe test.
  *
  * Both gates landed earlier in this wave; the dispatcher below now
@@ -1263,6 +1297,8 @@ const LOCALE_REPLY_FOOTER_FALLBACK: Record<
   ru: '\n\nREPLY LANGUAGE — THIS OVERRIDES THE LANGUAGE RULE ABOVE. Any "Respond in English" instruction earlier in this prompt does NOT apply: respond in Russian (русский язык), address the user with «вы», use natural Russian health vocabulary and the standard Russian lab terminology. Never answer in English.',
   "pt-BR":
     "\n\nREPLY LANGUAGE: respond in Brazilian Portuguese (pt-BR, never European Portuguese). Address the user as você throughout; use natural Brazilian health vocabulary.",
+  "zh-CN":
+    "\n\nREPLY LANGUAGE: respond in Simplified Chinese (zh-CN). Address the user as 你 throughout; use natural mainland Chinese health vocabulary, never Traditional Chinese or English.",
 };
 
 /**
@@ -1304,10 +1340,11 @@ export function getCoachSystemPrompt(
     locale === "ko" ||
     locale === "nl" ||
     locale === "pt-BR" ||
-    locale === "ru"
+    locale === "ru" ||
+    locale === "zh-CN"
   ) {
-    // ko, nl, pt-BR and ru ship no safety-contract matrix, so they are not a
-    // NativeCoachLocale.
+    // ko, nl, pt-BR, ru and zh-CN ship no safety-contract matrix, so they are
+    // not a NativeCoachLocale.
     base = COACH_PROMPT_EN + LOCALE_REPLY_FOOTER_FALLBACK[locale];
   } else {
     try {
@@ -1323,22 +1360,14 @@ export function getCoachSystemPrompt(
   // v1.41 — the voice and answer shape, on every locale's body.
   base = `${base}\n\n${buildCoachVoiceBlock(locale)}`;
   // v1.18.7 — append the shared cross-surface contracts (canonical
-  // wording, single source of truth in `shared-contracts.ts`) for the
-  // hand-composed de/en bodies. The native FR/ES/IT/PL bodies carry their own
-  // per-locale safety wording from the contract matrix, so they are left as-is.
-  const withContracts =
-    locale === "de" || locale === "en"
-      ? `${base}\n\nSHARED CONTRACTS\n\n${composeSharedContracts(locale, [
-          "grounding",
-          "toneContract",
-          "safetyGlp1",
-          "safetyAcute",
-          "metricIdentifierBan",
-          "forbiddenFiller",
-          "outlookContract",
-          "formattingContract",
-        ])}`
-      : base;
+  // wording, single source of truth in `shared-contracts.ts`). Every locale
+  // takes the full set: German readers in German, everyone else in English,
+  // since no reviewed translation exists and the reply-language directive
+  // already makes the model answer in the reader's language.
+  const withContracts = `${base}\n\nSHARED CONTRACTS\n\n${composeSharedContracts(
+    contractLocaleFor(locale),
+    COACH_SHARED_CONTRACTS,
+  )}`;
   const prefix = buildPrefsPrefix(locale, prefs);
   const withPrefix = prefix ? `${prefix}\n\n${withContracts}` : withContracts;
   // v1.18.7 — article-awareness: a compact catalog of the public /learn
@@ -1421,6 +1450,15 @@ function buildCoachV122Addendum(locale: Locale): string {
     isDe
       ? `EXPERIMENT-RÜCKBLICK — sprichst du darüber, wie ein vereinbarter Plan gelaufen ist, lies es NUR aus einer Fortschrittszeile zurück, die der Snapshot für diesen Plan trägt, in den eigenen Zahlen des Nutzers. Ohne Fortschrittszeile hast du kein Ergebnis: frag, wie es gelaufen ist, statt eines zu nennen. Bleib rein assoziativ ("sieht beibehaltenswert aus" / "hängt zusammen mit", NIEMALS "bewiesen" / "hat funktioniert" / "verursacht"). Ein Null-Ergebnis berichte ehrlich ("keine messbare Veränderung — deine Entscheidung"). Hat sich ein Vitalwert während des Experiments VERSCHLECHTERT, bejuble das nicht — sprich es klar an und verweise an die Ärztin/den Arzt bzw. den Akut-Pfad. Schlage NUR verhaltensbezogene Experimente vor (Schlafzeit, Schritte, Bildschirmzeit, Essenszeit); nie ein Medikamenten-/Dosis-/Präparate-Experiment — lehne das ab und verweise an die verschreibende Person.`
       : `EXPERIMENT REVIEW — when you speak to how an agreed plan went, read it back ONLY from a progress line the snapshot carries for that plan, in the user's own numbers. Without one you have no result: ask how it went instead of naming one. Stay association-only ("looks worth keeping" / "associated with", NEVER "proven" / "it worked" / "caused"). Report a null result honestly ("no measurable change — your call"). If a vital WORSENED during the experiment, do NOT cheerlead it — raise it plainly and route to the doctor / the acute-redflag path. Only ever propose BEHAVIORAL experiments (sleep timing, steps, screen time, meal timing); never a medication / dose / supplement trial — refuse those and defer to the prescriber.`,
+  );
+
+  // A gap in what the model was given is not a setting. Without this line a
+  // model asked about an area it holds nothing for reached for the nearest
+  // setting names in its prompt and offered them as the cause.
+  parts.push(
+    isDe
+      ? `APP-EINSTELLUNGEN — nenne nie eine Einstellung, ein Menü, einen Reiter, einen Modus oder einen Schalter der App, den dieser Prompt oder ein Tool-Ergebnis nicht nennt, und erfinde keinen. Lagen dir Daten zu einem Bereich in diesem Zug nicht vor, sage genau das ("deine Workouts lagen mir in diesem Zug nicht vor"). Führe es nicht darauf zurück, dass der Nutzer etwas abgeschaltet hat, wenn dieser Prompt oder ein Tool-Ergebnis das nicht sagt.`
+      : `APP SETTINGS — never name a setting, menu, tab, mode or switch of the app that this prompt or a tool result does not name, and never invent one. When data for an area was not in front of you this turn, say exactly that ("I did not have your workouts in front of me this turn"). Do not put it down to something the user switched off unless this prompt or a tool result says so.`,
   );
 
   return parts.join("\n\n");

@@ -1,7 +1,8 @@
 "use client";
 
+import { WORKOUTS_HREF } from "@/lib/links/hrefs";
 import { useMemo, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { usePathname } from "next/navigation";
 
 import { useAuth } from "@/hooks/use-auth";
 import { useMounted } from "@/hooks/use-mounted";
@@ -9,9 +10,8 @@ import { useAiCapability } from "@/hooks/use-ai-capability";
 import { InsightsTabStrip } from "@/components/insights/insights-tab-strip";
 import { useInsightsAdvisorQuery } from "@/components/insights/use-insights-advisor";
 import { useInsightsLayoutQuery } from "@/hooks/use-insights-layout";
-import { queryKeys } from "@/lib/query-keys";
 import type { InsightInputs } from "@/lib/insights/metric-availability";
-import { apiGet } from "@/lib/api/api-fetch";
+import { useInsightsPresence } from "@/lib/queries/use-insights-presence";
 
 /**
  * v1.4.25 — client shell for `src/app/insights/layout.tsx`.
@@ -33,13 +33,12 @@ import { apiGet } from "@/lib/api/api-fetch";
  * `src/app/insights/page.tsx` body so navigating into a sub-page
  * unmounts the drawer.
  */
-interface InsightsPresence {
-  metrics: Record<string, { count: number }>;
-  hasMood: boolean;
-  hasMedication: boolean;
-  hasWorkouts: boolean;
-  hasEcgRecordings: boolean;
-}
+/**
+ * Domain pages the Insights shell hosts (domain page template, zone 2): they
+ * keep the section strip as navigation, but the strip carries no wrench and
+ * no regenerate of its own there; the page's header holds its one wrench.
+ */
+const HOSTED_DOMAIN_PAGES: ReadonlySet<string> = new Set([WORKOUTS_HREF]);
 
 export function InsightsLayoutShell({ children }: { children: ReactNode }) {
   const { isAuthenticated, user } = useAuth();
@@ -54,17 +53,18 @@ export function InsightsLayoutShell({ children }: { children: ReactNode }) {
   // its first render (auth + flags settled), which used to flip the
   // regenerate affordance on at hydration time and trip React #418.
   const mounted = useMounted();
-  const advisorEnabled = mounted && isAuthenticated && briefing.available;
+  const pathname = usePathname();
+  const advisorEnabled =
+    mounted &&
+    isAuthenticated &&
+    briefing.available &&
+    !HOSTED_DOMAIN_PAGES.has(pathname ?? "");
 
   const advisor = useInsightsAdvisorQuery(false);
 
   // Answered for the record on screen. A page whose module is off reads
   // false here, and the strip hides its pill through the surface map anyway.
-  const presenceQuery = useQuery({
-    queryKey: queryKeys.insightsPresence(),
-    queryFn: () => apiGet<InsightsPresence>("/api/insights/presence"),
-    enabled: isAuthenticated,
-  });
+  const presenceQuery = useInsightsPresence(isAuthenticated);
   const presence = presenceQuery.data;
 
   // Nutrients is opt-in, so its pill follows the module toggle alone: the
@@ -116,21 +116,9 @@ export function InsightsLayoutShell({ children }: { children: ReactNode }) {
 
   return (
     <div data-slot="insights-layout-shell" className="space-y-8">
-      {/*
-        AuthShell gives every route a generic `pt-6`. Insights already owns a
-        sticky, padded navigation row as its first surface, so that generic
-        spacer became a second unexplained 24px gap on phones. Remove only
-        that inherited top padding when this shell is the direct route child.
-        Horizontal padding and safe-area-aware bottom clearance stay intact;
-        no negative margin can clip pill focus.
-      */}
-      <style jsx global>{`
-        @media (max-width: 767px) {
-          #main-content > div:has(> [data-slot="insights-layout-shell"]) {
-            padding-top: 0;
-          }
-        }
-      `}</style>
+      {/* The shell's phone-width top padding is dropped in globals.css
+          ("Insights owns its top spacing"), in the stylesheet so the first
+          paint already has it. */}
       <InsightsTabStrip
         onRegenerate={advisorEnabled ? advisor.regenerate : undefined}
         regenerating={advisor.isRegenerating}

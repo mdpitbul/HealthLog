@@ -3,21 +3,27 @@ import {
   classifyBodyFat,
   classifyBP,
   classifySteps,
+  bmiOf,
   getBpTargetsByAge,
   getStepsRange,
   getWeightRange,
+  heightSquaredM2,
 } from "@/lib/analytics/classifications";
 import { isBpReadingInTarget } from "@/lib/analytics/bp-in-target";
 import { pairByTimestamp } from "@/lib/analytics/correlations";
 import {
   classifyPulseByTarget,
   getPersonalizedPulseTarget,
+  type PersonalizedPulseTarget,
 } from "@/lib/analytics/pulse-targets";
 import {
   mergeRestingWithProxy,
   type PulseSample,
 } from "@/lib/analytics/resting-pulse";
-import { getBodyFatTargetRange } from "@/lib/analytics/value-bands";
+import {
+  getBodyFatTargetRange,
+  type TrafficRange,
+} from "@/lib/analytics/value-bands";
 import { binaryReferenceSex, type ProfileSex } from "@/lib/profile/sex";
 import { userDayKey } from "@/lib/tz/resolver";
 import {
@@ -75,12 +81,24 @@ interface VitalTargetsInput {
    */
   bpTargetOverride?: BloodPressureTargetRange | null;
   /**
+   * The user's own resting-pulse band from `User.thresholdsJson`, resolved
+   * through `getEffectiveRange` (wings included). When present it replaces the
+   * CDC/NCHS percentile band on the card, its classification and its seven-day
+   * strip, and the source reads "Custom". Absent or `null` keeps the default.
+   */
+  pulseTargetOverride?: TrafficRange | null;
+  /**
    * Whether the adult WHO weight and BMI cut-offs apply. No band here knows a
    * child's age yet, so for a record under 18, or a managed one with no date
    * of birth, the weight card keeps only the record's own target, the BMI
    * card names no band, and neither names a category. Absent means they do.
    */
   adultBands?: boolean;
+  /**
+   * In a pregnancy or its postpartum weeks (`weightTargetFor`): no WHO weight
+   * or BMI band and no category; the caller passes no own target either.
+   */
+  pregnancy?: boolean;
 }
 
 export interface VitalTargetsResult {
@@ -165,6 +183,22 @@ function buildBpPairsByDay(
   return bands;
 }
 
+/** The category and colour a card shows, without the severity. */
+function categoryOf({ category, color }: { category: string; color: string }) {
+  return { category, color };
+}
+
+/** The user's own resting-pulse band, labelled Custom, else the default. */
+function pulseTargetFor(
+  override: TrafficRange | null,
+  age: number | null,
+  sex: ReturnType<typeof binaryReferenceSex>,
+): PersonalizedPulseTarget {
+  return override
+    ? { ...override, source: "Custom" }
+    : getPersonalizedPulseTarget(age, sex);
+}
+
 export function buildVitalTargets({
   recentMeasurements,
   restingPulseProxy,
@@ -177,7 +211,9 @@ export function buildVitalTargets({
   now,
   weightTargetOverride,
   bpTargetOverride = null,
+  pulseTargetOverride = null,
   adultBands = true,
+  pregnancy = false,
 }: VitalTargetsInput): VitalTargetsResult {
   const targets: TargetItem[] = [];
   const consistencyClock = { timezone, now };
@@ -186,18 +222,14 @@ export function buildVitalTargets({
   // answers a null with a neutral value, never with one of the two sides.
   const referenceSex = binaryReferenceSex(gender);
 
-  // v1.34 — a user-set target outranks the WHO BMI band. The BMI
-  // classification below stays WHO-derived either way: it names which BMI
-  // category a reading falls in, which is a reference fact and not a goal.
-  const whoHeightCm = adultBands ? heightCm : null;
+  // A user-set target outranks the WHO BMI band; the BMI category stays
+  // WHO-derived (a reference fact, not a goal). None in a pregnancy.
+  const whoHeightCm = adultBands && !pregnancy ? heightCm : null;
   const weightRange =
     weightTargetOverride ?? (whoHeightCm ? getWeightRange(whoHeightCm) : null);
   let weightClassification: TargetItem["classification"] = null;
   if (latestByType.WEIGHT != null && whoHeightCm) {
-    const heightM = whoHeightCm / 100;
-    const classification = classifyBMI(
-      latestByType.WEIGHT / (heightM * heightM),
-    );
+    const classification = classifyBMI(bmiOf(latestByType.WEIGHT, whoHeightCm));
     weightClassification = {
       category: classification.category,
       color: classification.color,
@@ -205,7 +237,7 @@ export function buildVitalTargets({
   }
   targets.push({
     type: "WEIGHT",
-    label: "Weight",
+    label: "serverText.targetLabels.weight",
     current: latestByType.WEIGHT ?? null,
     average30: average30ByType.WEIGHT ?? null,
     trend: computeTrend(recentMeasurements, "WEIGHT"),
@@ -242,7 +274,7 @@ export function buildVitalTargets({
   }
   targets.push({
     type: "BLOOD_PRESSURE",
-    label: "Blood pressure",
+    label: "serverText.targetLabels.bloodPressure",
     current: latestByType.BLOOD_PRESSURE_SYS ?? null,
     average30: average30ByType.BLOOD_PRESSURE_SYS ?? null,
     trend: computeTrend(recentMeasurements, "BLOOD_PRESSURE_SYS"),
@@ -283,7 +315,7 @@ export function buildVitalTargets({
         : null;
     targets.push({
       type: "BLOOD_PRESSURE_IN_TARGET",
-      label: "Blood pressure on target",
+      label: "serverText.targetLabels.bloodPressureOnTarget",
       current: rate,
       average30: rate,
       trend: null,
@@ -305,7 +337,7 @@ export function buildVitalTargets({
     });
   }
 
-  const pulseTarget = getPersonalizedPulseTarget(age, referenceSex);
+  const pulseTarget = pulseTargetFor(pulseTargetOverride, age, referenceSex);
   const restingResolved = mergeRestingWithProxy({
     restingSamples: recentMeasurements
       .filter((measurement) => measurement.type === "RESTING_HEART_RATE")
@@ -329,14 +361,10 @@ export function buildVitalTargets({
             10,
         ) / 10
       : null;
-  let pulseClassification: TargetItem["classification"] = null;
-  if (restingCurrent != null) {
-    const classification = classifyPulseByTarget(restingCurrent, pulseTarget);
-    pulseClassification = {
-      category: classification.category,
-      color: classification.color,
-    };
-  }
+  const pulseClassification: TargetItem["classification"] =
+    restingCurrent != null
+      ? categoryOf(classifyPulseByTarget(restingCurrent, pulseTarget))
+      : null;
   const pulseRange = {
     min: pulseTarget.greenMin,
     max: pulseTarget.greenMax,
@@ -363,7 +391,7 @@ export function buildVitalTargets({
   }
   targets.push({
     type: "PULSE",
-    label: "Resting pulse",
+    label: "serverText.targetLabels.restingPulse",
     current: restingCurrent,
     average30: restingAverage,
     trend: restingTrend,
@@ -385,8 +413,7 @@ export function buildVitalTargets({
   });
 
   if (heightCm) {
-    const heightM = heightCm / 100;
-    const heightSquared = heightM * heightM;
+    const heightSquared = heightSquaredM2(heightCm);
     const latestWeight = latestByType.WEIGHT ?? null;
     const currentBmi =
       latestWeight != null
@@ -398,17 +425,17 @@ export function buildVitalTargets({
         ? Math.round((averageWeight / heightSquared) * 10) / 10
         : null;
     let bmiClassification: TargetItem["classification"] = null;
-    if (currentBmi != null && adultBands) {
+    if (currentBmi != null && whoHeightCm) {
       const classification = classifyBMI(currentBmi);
       bmiClassification = {
         category: classification.category,
         color: classification.color,
       };
     }
-    const bmiRange = adultBands ? { min: 18.5, max: 24.9 } : null;
+    const bmiRange = whoHeightCm ? { min: 18.5, max: 24.9 } : null;
     targets.push({
       type: "BMI",
-      label: "BMI",
+      label: "serverText.targetLabels.bmi",
       current: currentBmi,
       average30: averageBmi,
       trend: computeTrend(recentMeasurements, "WEIGHT"),
@@ -444,7 +471,7 @@ export function buildVitalTargets({
   const bodyFatRange = age != null ? getBodyFatTargetRange(referenceSex) : null;
   targets.push({
     type: "BODY_FAT",
-    label: "Body fat",
+    label: "serverText.targetLabels.bodyFat",
     current: latestByType.BODY_FAT ?? null,
     average30: average30ByType.BODY_FAT ?? null,
     trend: computeTrend(recentMeasurements, "BODY_FAT"),
@@ -472,7 +499,7 @@ export function buildVitalTargets({
   }
   targets.push({
     type: "ACTIVITY_STEPS",
-    label: "Steps/day",
+    label: "serverText.targetLabels.stepsPerDay",
     current: latestByType.ACTIVITY_STEPS ?? null,
     average30: average30ByType.ACTIVITY_STEPS ?? null,
     trend: computeTrend(recentMeasurements, "ACTIVITY_STEPS"),

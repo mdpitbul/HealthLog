@@ -177,6 +177,12 @@
           "order": 28,
           "visible": false,
           "tileVisible": true
+        },
+        {
+          "id": "energyIntake",
+          "order": 29,
+          "visible": false,
+          "tileVisible": false
         }
       ],
       "comparisonBaseline": "lastMonth",
@@ -211,10 +217,12 @@
         "ecg_new_recording",
         "tension_window",
         "same_time_baseline",
-        "upcoming_visit"
+        "upcoming_visit",
+        "feature_offer"
       ],
       "hero": "reminders",
       "todayCardVisible": true,
+      "tilesExpanded": false,
       "updatedAt": "<updatedAt>"
     },
     "error": null
@@ -408,6 +416,12 @@
         "order": 28,
         "visible": false,
         "tileVisible": true
+      },
+      {
+        "id": "energyIntake",
+        "order": 29,
+        "visible": false,
+        "tileVisible": false
       }
     ],
     "heroRingOrder": [

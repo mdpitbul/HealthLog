@@ -8,13 +8,13 @@
  * buckets per type for the sparkline, the all-time counts from the DAY
  * rollups, and the set of local day keys with activity in the streak window.
  */
+import { pregnancyContextActive } from "@/lib/cycle/pregnancy-context";
 import { prisma } from "@/lib/db";
 import type { MeasurementType } from "@/generated/prisma/client";
 import { annotate } from "@/lib/logging/context";
 import { measurementTypeEnum } from "@/lib/validations/measurement";
 import { getServerTranslator } from "@/lib/i18n/server-translator";
 import { type Locale } from "@/lib/i18n/config";
-import { resolveJobLocale } from "@/lib/i18n/job-locale";
 import { userDayKey } from "@/lib/tz/resolver";
 import { startOfLocalDayKey } from "@/lib/tz/local-day";
 import { buildMedsTodayBlock } from "@/lib/dashboard/meds-today";
@@ -25,14 +25,13 @@ import {
   readLatestEver,
   readSparkBuckets,
 } from "@/lib/dashboard/summary-reads";
-import {
-  summarizeSleepNights,
-  type SleepStageRow,
-} from "@/lib/analytics/sleep-night";
+import { summarizeSleepNights } from "@/lib/analytics/sleep-night";
 import { loadUserSourcePriority } from "@/lib/rollups/measurement-read";
 import { loadBaselineProfile } from "@/lib/insights/derived/baseline";
 import { computeBmi } from "@/lib/insights/derived/bmi";
 import { isDerivedOk } from "@/lib/insights/derived/types";
+import { bmiOf } from "@/lib/analytics/classifications";
+import { roundTo } from "@/lib/stats/central";
 import { buildMoodDailySeries } from "@/lib/analytics/mood-series";
 import { loadFreeWeekdaySpans } from "@/lib/profile/life-circumstances";
 import {
@@ -43,8 +42,10 @@ import {
   computeSleepRhythmFromNights,
   type SleepRhythmDto,
 } from "@/lib/insights/derived/sleep-rhythm";
+import { loadNativeSleepDebt } from "@/lib/insights/derived/native-sleep-debt";
 
 import { plainCard, SPARK_DAYS, withVerdicts, type MetricCard } from "./cards";
+import { withMonthTrends } from "./month-trend";
 import { summaryLookups, type SummaryLookups } from "./lookups";
 import { measurementCards } from "./measurement-cards";
 
@@ -55,19 +56,16 @@ export interface SummaryBuilderContext {
   locale: Locale;
 }
 
-export async function buildSummaryContext(user: {
-  displayName: string | null;
-  username: string;
-  locale: string | null;
-}): Promise<SummaryBuilderContext> {
-  const greetingName = user.displayName ?? user.username;
+export function buildSummaryContext(
+  user: { displayName: string | null; username: string },
+  locale: Locale,
+): SummaryBuilderContext {
   // The greeting salutation and the streak label are the two strings this
-  // route still translates server-side, and the native client is its only
-  // caller: a Bearer request carries no locale cookie and no meaningful
-  // Accept-Language, so the stored column is the only per-user signal. That
-  // is exactly the shape `resolveJobLocale` exists for: stored user locale,
-  // then the operator's configured default, then English.
-  const locale: Locale = await resolveJobLocale(user.locale);
+  // route still translates server-side. `locale` is the request's, resolved
+  // by the route through `resolveServerLocale`, which hears Accept-Language.
+  // The stored column alone answered English for an account that never
+  // picked a language, whatever language the phone ran in.
+  const greetingName = user.displayName ?? user.username;
   return { greetingName, locale };
 }
 
@@ -102,27 +100,33 @@ function moodCard(
 }
 
 /**
- * BMI, derived from the latest weight at the profile height by
- * `computeBmi`, the single implementation the web vitals dashboard also
- * renders. Omitted when the derivation is insufficient (no height on the
- * profile, or no weight inside its window): the card shape has no "unknown"
+ * BMI, the weight card over the profile height squared. Omitted when
+ * `computeBmi` finds the derivation insufficient (no height on the profile, a
+ * pregnancy, or no weight inside its window): the card shape has no "unknown"
  * state to express honestly, and a card with a null value would read as a
  * logging gap rather than a missing profile field.
+ *
+ * Every figure comes from the weight card's own reads: the latest reading,
+ * the daily means of the sparkline, the instant. BMI is weight divided by a
+ * constant, so a second read of the weight rows could only ever disagree
+ * with the weight card, and did: a sparkline of single readings where weight
+ * draws daily means, and a trend the weight card did not show.
  */
 function bmiCard(
   bmiDerived: Awaited<ReturnType<typeof computeBmi>>,
   lookups: SummaryLookups,
 ): MetricCard | null {
   if (!isDerivedOk(bmiDerived)) return null;
-  const spark = bmiDerived.value.series.slice(-SPARK_DAYS);
-  // BMI moves exactly when weight does, so the weight metadata is the honest
-  // recency signal: there is no separate BMI reading.
+  const { heightCm } = bmiDerived.value;
+  const toBmi = (kg: number) => roundTo(bmiOf(kg, heightCm), 1);
+  const latest = lookups.latestOf("WEIGHT");
+  const meta = lookups.metaForType("WEIGHT");
   return plainCard("bmi", "bmi", {
-    latestValue: bmiDerived.value.bmi,
-    spark,
-    updatedAt: lookups.metaForType("WEIGHT").lastSeenAt,
-    allTimeCount: lookups.metaForType("WEIGHT").allTimeCount,
-    lastSeenAt: lookups.metaForType("WEIGHT").lastSeenAt,
+    latestValue: latest ? toBmi(latest.value) : null,
+    spark: lookups.sparkOf("WEIGHT").map(toBmi),
+    updatedAt: latest?.at.toISOString() ?? meta.lastSeenAt,
+    allTimeCount: meta.allTimeCount,
+    lastSeenAt: meta.lastSeenAt,
   });
 }
 
@@ -141,6 +145,7 @@ async function readSummaryInputs(
   const streakWindowStart = new Date(
     now.getTime() - STREAK_WINDOW_DAYS * 86_400_000,
   );
+  const profile = loadBaselineProfile(prisma, userId);
   // Derived from the canonical enum so a new measurement type is
   // auto-included. The card builders decide which types render as cards.
   const measurementTypes = [
@@ -155,6 +160,10 @@ async function readSummaryInputs(
     streakActivity,
     measurementStreakDays,
     sleepStageRows,
+    sleepPriorityJson,
+    sleepProfile,
+    moodSeries,
+    bmiDerived,
   ] = await Promise.all([
     // Both reads live in `@/lib/dashboard/summary-reads`: the SQL is a
     // contract the integration suite exercises directly against Postgres,
@@ -214,31 +223,28 @@ async function readSummaryInputs(
           value: true,
           measuredAt: true,
           sleepStage: true,
+          externalId: true,
           source: true,
           deviceType: true,
+          ingestTokenId: true,
         },
       }),
     ),
-  ]);
-
-  // The user's sleep source-priority ladder collapses a dual-source night
-  // (e.g. WHOOP + Apple Health) to one canonical source before the per-night
-  // reconstruction sums it. The baseline profile rides along (one read) so
-  // the sleep-rhythm block resolves the age-based sleep need.
-  const [sleepPriorityJson, sleepProfile, moodSeries] = await Promise.all([
+    // The user's sleep source-priority ladder collapses a dual-source night
+    // (e.g. WHOOP + Apple Health) to one canonical source before the
+    // per-night reconstruction sums it.
     loadUserSourcePriority(userId),
-    loadBaselineProfile(prisma, userId),
+    // The baseline profile resolves the sleep-rhythm block's age-based
+    // sleep need.
+    profile,
     // The mood card reads the SAME canonical daily series the web mood
     // analytics and the dashboard snapshot read, rollup fast-path included:
     // never a second aggregation.
     time("moodSeries", () => buildMoodDailySeries(userId, prisma)),
+    // BMI is derived, not measured: it needs the profile height, so it
+    // starts as soon as the profile is in, inside the same round.
+    profile.then((p) => time("bmi", () => computeBmi(userId, p, { now }))),
   ]);
-
-  // BMI is derived, not measured: it needs the profile height loaded above,
-  // so it cannot join the round before it.
-  const bmiDerived = await time("bmi", () =>
-    computeBmi(userId, sleepProfile, { now }),
-  );
 
   return {
     latestEver,
@@ -276,19 +282,44 @@ export async function buildDashboardSummary(
     return result;
   };
 
-  const {
-    latestEver,
-    sparkBuckets,
-    allTimeAggregate,
-    medsToday,
-    streakActivity,
-    measurementStreakDays,
-    sleepStageRows,
-    sleepPriorityJson,
-    sleepProfile,
-    moodSeries,
-    bmiDerived,
-  } = await readSummaryInputs(userId, userTz, now, time);
+  // Every read that does not depend on another starts here, in one round:
+  // the free weekdays and the verdict profile used to wait for the inputs.
+  const inputs = readSummaryInputs(userId, userTz, now, time);
+  const freeWeekdays = loadFreeWeekdaySpans(userId);
+  // The record's profile and own targets, for the card verdicts.
+  const verdictProfileRead = prisma.user.findUnique({
+    where: { id: userId },
+    select: {
+      dateOfBirth: true,
+      gender: true,
+      heightCm: true,
+      thresholdsJson: true,
+    },
+  });
+  // Settle the side reads with the inputs so a rejection is never unhandled.
+  const [
+    {
+      latestEver,
+      sparkBuckets,
+      allTimeAggregate,
+      medsToday,
+      streakActivity,
+      measurementStreakDays,
+      sleepStageRows,
+      sleepPriorityJson,
+      sleepProfile,
+      moodSeries,
+      bmiDerived,
+    },
+    freeWeekdaySpans,
+    verdictProfile,
+    pregnancy,
+  ] = await Promise.all([
+    inputs,
+    freeWeekdays,
+    verdictProfileRead,
+    pregnancyContextActive(prisma, userId, userTz, now),
+  ]);
 
   const lookups = summaryLookups({
     latestEver,
@@ -305,7 +336,7 @@ export async function buildDashboardSummary(
   }
   const streak = computeStreak(activityDays, userTz);
 
-  const sleepRows = sleepStageRows as SleepStageRow[];
+  const sleepRows = sleepStageRows;
   const sleepSummary = summarizeSleepNights(
     sleepRows,
     userTz,
@@ -316,11 +347,16 @@ export async function buildDashboardSummary(
   // SAME canonical reconstruction the Sleep page + Sleep Score read, so iOS
   // renders identical values. Both signals carry a calm partial / learning
   // state below their night thresholds, never an assertion off thin data.
+  // The debt in it is the one the sleep page shows: a device's own figure
+  // when the user's `sleepDebt` ladder selects it, else the computed balance.
+  const nativeSleepDebt = await time("nativeSleepDebt", () =>
+    loadNativeSleepDebt(userId, sleepPriorityJson, now),
+  );
   const sleepRhythm: SleepRhythmDto = computeSleepRhythmFromNights(
     reconstructNights(sleepRows, userTz, sleepPriorityJson),
     sleepNeedMinutes(sleepProfile.ageYears),
-    "COMPUTED",
-    await loadFreeWeekdaySpans(userId),
+    nativeSleepDebt,
+    freeWeekdaySpans,
   );
 
   const metrics = measurementCards(lookups, {
@@ -336,16 +372,14 @@ export async function buildDashboardSummary(
 
   const t = getServerTranslator(ctx.locale).t;
 
-  // The record's profile and own targets, for the card verdicts.
-  const verdictProfile = await prisma.user.findUnique({
-    where: { id: userId },
-    select: {
-      dateOfBirth: true,
-      gender: true,
-      heightCm: true,
-      thresholdsJson: true,
-    },
-  });
+  const monthTrended = await time("monthTrend", () =>
+    withMonthTrends(
+      userId,
+      metrics,
+      { timezone: userTz, priorityJson: sleepPriorityJson },
+      now,
+    ),
+  );
 
   annotate({ meta: timings });
 
@@ -367,11 +401,13 @@ export async function buildDashboardSummary(
       takenToday: medsToday.takenToday,
     },
     highlightInsight: null,
-    metrics: withVerdicts(metrics, {
+    metrics: withVerdicts(monthTrended, {
+      pregnancy,
       profile: {
         dateOfBirth: verdictProfile?.dateOfBirth ?? null,
         gender: verdictProfile?.gender ?? null,
         heightCm: verdictProfile?.heightCm ?? null,
+        timezone: userTz,
       },
       thresholdsJson: verdictProfile?.thresholdsJson ?? null,
     }),

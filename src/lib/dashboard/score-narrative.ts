@@ -5,7 +5,7 @@
  * Two server-resolved, DTO-only signals the `HealthScoreCard` renders but never
  * recomputes:
  *
- *   - `tension` (A5) — the honest "internal read" when the readiness composite's
+ *   - `tension` — the honest "internal read" when the readiness composite's
  *     contributors DISAGREE (good sleep but a rising resting pulse, …). Reuses
  *     the SAME readiness components the wellness ring grades + the SAME
  *     `deriveTension` disagreement detector the Coach snapshot uses, so the card
@@ -15,7 +15,7 @@
  *     SUPPRESSED (`null`) so the red-flag path dominates — a red-flag is never
  *     reconciled away into a calm verdict.
  *
- *   - `returnToBand` (A6) — present only when a salient metric has come BACK
+ *   - `returnToBand` — present only when a salient metric has come BACK
  *     inside the user's OWN personal range after a prior out-of-band run. Runs
  *     the pure `detectStreak` engine across the salient vitals and surfaces AT
  *     MOST ONE (the most salient return). Actively closes a worry rather than
@@ -46,6 +46,8 @@ import {
 } from "@/lib/ai/coach/derived-snapshot";
 import { detectStreak, type StreakPoint } from "@/lib/insights/streak-detector";
 import { probeRollupCoverage } from "@/lib/rollups/measurement-coverage";
+import type { HrvMeasure } from "@/lib/measurements/hrv-measure";
+import { readPrimaryHrvMeasure } from "@/lib/measurements/hrv-measure-read";
 
 /**
  * The Tension Verdict in its locale-agnostic DTO shape. `band` is the readiness
@@ -76,13 +78,18 @@ export interface ScoreNarrativeBlock {
   returnToBand: ScoreReturnToBandDto | null;
 }
 
-/** The deviation-from-baseline vitals worth a return-to-baseline surface. */
-const RETURN_SALIENT_TYPES: MeasurementType[] = [
-  "RESTING_HEART_RATE",
-  "HEART_RATE_VARIABILITY",
-  "RESPIRATORY_RATE",
-  "WEIGHT",
-];
+/**
+ * The deviation-from-baseline vitals worth a return-to-baseline surface. HRV
+ * is the account's one measure (`hrv-measure.ts`), absent without either.
+ */
+function returnSalientTypes(hrv: HrvMeasure | null): MeasurementType[] {
+  return [
+    "RESTING_HEART_RATE",
+    ...(hrv ? [hrv] : []),
+    "RESPIRATORY_RATE",
+    "WEIGHT",
+  ];
+}
 
 /** Trailing window the streak detector reads per metric (matches the band engine). */
 const RETURN_WINDOW_DAYS = 30;
@@ -210,8 +217,12 @@ async function buildReturnToBand(
   now: Date,
   coverage: Awaited<ReturnType<typeof probeRollupCoverage>>,
 ): Promise<ScoreReturnToBandDto | null> {
+  // The coverage map holds every type with a live reading.
+  const types = returnSalientTypes(
+    await readPrimaryHrvMeasure(userId, coverage),
+  );
   const candidates = await Promise.all(
-    RETURN_SALIENT_TYPES.map(async (type, order) => {
+    types.map(async (type, order) => {
       try {
         const { points } = await readDayMeanSeries(
           userId,

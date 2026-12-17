@@ -1,5 +1,5 @@
 /**
- * v1.27.33 (Document vault P4) / v1.29.x (S7) — chat about a document from the
+ * v1.27.33 (Document vault P4) / v1.29.x — chat about a document from the
  * document SHEET (path-keyed, single document).
  *
  * POST streams a grounded prose reply as Server-Sent Events; GET reads the
@@ -24,7 +24,7 @@
 import { type NextRequest } from "next/server";
 
 import { requireAiCapability } from "@/lib/ai/capabilities/gate";
-import { apiHandler, requireAuth, HttpError } from "@/lib/api-handler";
+import { apiHandler, requireRecordAuth, HttpError } from "@/lib/api-handler";
 import {
   apiError,
   apiSuccess,
@@ -73,7 +73,9 @@ export const POST = apiHandler(
   async (request: NextRequest, { params }: RouteParams) => {
     // Metered by the document chat's own bucket below, not the shared
     // ceiling.
-    const { user } = await requireAuth(undefined, { writeBucket: "own" });
+    const { user } = await requireRecordAuth("guardian", "documents", {
+      writeBucket: "own",
+    });
     const userId = user.id;
 
     const gate = await requireModuleEnabled(userId, "inboundDocuments");
@@ -221,7 +223,7 @@ export const POST = apiHandler(
 
 export const GET = apiHandler(
   async (request: NextRequest, { params }: RouteParams) => {
-    const { user } = await requireAuth();
+    const { user } = await requireRecordAuth("guardian", "documents");
     const userId = user.id;
 
     const gate = await requireModuleEnabled(userId, "inboundDocuments");

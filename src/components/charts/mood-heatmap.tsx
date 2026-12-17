@@ -12,7 +12,16 @@ import {
   useTranslations,
 } from "@/lib/i18n/context";
 import { heatmapDays } from "@/lib/charts/heatmap-days";
+import { useWeekStart } from "@/hooks/use-week-start";
+
+import {
+  type IsoWeekday,
+  weekdayName,
+  weekdayOrder,
+} from "@/lib/i18n/weekdays";
 import { moodLabelKeyForScore } from "@/lib/mood/labels";
+import { moodScaleColor } from "@/lib/mood/scale-color";
+import { ChartDotLegend } from "./chart-dot-legend";
 
 /**
  * v1.8.5 — mood calendar heatmap.
@@ -72,9 +81,13 @@ export function moodHeatmapStretchHeight(weeks: number): string {
   return `calc(${HEADER_PX + 6 * GAP}px + 7 * ${cell})`;
 }
 
-/** Monday-aligned columns a window of `days` spans, as the grid lays it out. */
-export function moodHeatmapWeeks(days: number, timeZone: string): number {
-  const dates = heatmapDays(new Date(), timeZone, days);
+/** Week columns a window of `days` spans, as the grid lays it out. */
+export function moodHeatmapWeeks(
+  days: number,
+  timeZone: string,
+  firstDay: IsoWeekday,
+): number {
+  const dates = heatmapDays(new Date(), timeZone, days, firstDay);
   const firstDow = dates[0]?.dow ?? 0;
   return Math.floor((dates.length - 1 + firstDow) / 7) + 1;
 }
@@ -112,13 +125,14 @@ export function MoodHeatmapBody({
  */
 export function MoodHeatmapSkeleton({ days = 56 }: { days?: number }) {
   const timeZone = useDisplayTimezone();
+  const firstDay = useWeekStart();
   return (
     <div
       data-slot="mood-heatmap-skeleton"
       aria-hidden="true"
       className="w-full"
     >
-      <MoodHeatmapBody weeks={moodHeatmapWeeks(days, timeZone)}>
+      <MoodHeatmapBody weeks={moodHeatmapWeeks(days, timeZone, firstDay)}>
         <div className="bg-muted/50 h-full w-full animate-pulse rounded-md motion-reduce:animate-none" />
       </MoodHeatmapBody>
       <div className="mt-2 h-4" />
@@ -129,17 +143,9 @@ export function MoodHeatmapSkeleton({ days = 56 }: { days?: number }) {
   );
 }
 
-/**
- * Mood score band → Dracula colour. Mirrors `mood-chart.tsx` VALUE_BANDS
- * (1–2 red, 2–3 orange, 3–5 green) and the green/orange thresholds in
- * `mood-aggregates.ts`. No score (no entry that day) → neutral fill.
- */
+/** The mood scale's colour for a day; a day without an entry is neutral. */
 function getColor(score: number | null): string {
-  if (score == null) return "var(--secondary)";
-  if (score < 2) return "var(--dracula-red)";
-  if (score < 3) return "var(--dracula-orange)";
-  if (score < 3.5) return "var(--dracula-yellow)";
-  return "var(--dracula-green)";
+  return score == null ? "var(--secondary)" : moodScaleColor(score);
 }
 
 export function MoodHeatmap({
@@ -147,7 +153,8 @@ export function MoodHeatmap({
   days = 90,
   stretch = false,
 }: MoodHeatmapProps) {
-  const { t } = useTranslations();
+  const { t, locale } = useTranslations();
+  const firstDay = useWeekStart();
   const fmt = useFormatters();
   const timeZone = useDisplayTimezone();
   // Day keys are calendar dates ("YYYY-MM-DD"), read as such in every zone.
@@ -161,15 +168,14 @@ export function MoodHeatmap({
   // dashed outline on the open day, and the data table for the keyboard.
   const heatmapDay = useHeatmapDay(containerRef);
 
-  const WEEKDAY_LABELS = [
-    t("charts.weekdays.mon"),
-    "",
-    t("charts.weekdays.wed"),
-    "",
-    t("charts.weekdays.fri"),
-    "",
-    t("charts.weekdays.sun"),
-  ];
+  // Every other row is named (first, third, fifth, seventh), as before.
+  const WEEKDAY_LABELS = useMemo(
+    () =>
+      weekdayOrder(firstDay).map((day, i) =>
+        i % 2 === 0 ? weekdayName(locale, day, "short") : "",
+      ),
+    [locale, firstDay],
+  );
 
   useEffect(() => {
     if (!stretch) return;
@@ -212,7 +218,7 @@ export function MoodHeatmap({
       cell: MoodHeatmapCell | null;
     }> = [];
 
-    const dates = heatmapDays(new Date(), timeZone, days);
+    const dates = heatmapDays(new Date(), timeZone, days, firstDay);
     const firstDow = dates[0]?.dow ?? 0;
 
     let col = 0;
@@ -242,7 +248,7 @@ export function MoodHeatmap({
     }
 
     return { cells: cellList, weeks: col + 1, monthMarkers: markers };
-  }, [cellData, days, t, timeZone]);
+  }, [cellData, days, t, timeZone, firstDay]);
 
   const loggedDays = cells.filter((cell) => cell.cell !== null).length;
   const summaryLabel =
@@ -272,14 +278,14 @@ export function MoodHeatmap({
   const svgHeight = headerHeight + 7 * cellSize + 6 * GAP;
 
   // Per-day text for the pointer tooltip; the data table below the grid
-  // prints the same score with the same label (M2).
+  // prints the same score with the same label.
   const describeCell = (cell: (typeof cells)[number]): string => {
     if (!cell.cell) {
       return `${formatDay(cell.dateKey)}: ${t("insights.mood.heatmapNoEntry")}`;
     }
     const labelKey = moodLabelKeyForScore(Math.round(cell.cell.score));
     const moodLabel = labelKey ? t(labelKey) : "";
-    return `${formatDay(cell.dateKey)}: ${fmt.number(cell.cell.score, 1)}${moodLabel ? ` · ${moodLabel}` : ""}`;
+    return `${formatDay(cell.dateKey)}: ${fmt.number(cell.cell.score, 1)}${moodLabel ? `, ${moodLabel}` : ""}`;
   };
   // Only the logged days go into the data table; the empty-tinted cells
   // are already covered by the aggregate summary on the SVG, so a rotor
@@ -383,34 +389,21 @@ export function MoodHeatmap({
 
       {heatmapDay.tooltipNode}
 
-      <div
-        className="text-muted-foreground mt-2 flex flex-wrap items-center gap-3 text-xs"
+      <ChartDotLegend
         style={{ marginLeft: stretch ? 0 : labelWidth }}
-      >
-        {[
+        items={[
           {
-            color: "var(--dracula-green)",
+            color: "var(--scale-good)",
             label: t("insights.mood.legendGreat"),
           },
+          { color: "var(--scale-mid)", label: t("insights.mood.legendGood") },
           {
-            color: "var(--dracula-yellow)",
-            label: t("insights.mood.legendGood"),
-          },
-          {
-            color: "var(--dracula-orange)",
+            color: "var(--scale-mid-low)",
             label: t("insights.mood.legendOkay"),
           },
-          { color: "var(--dracula-red)", label: t("insights.mood.legendLow") },
-        ].map(({ color, label }) => (
-          <span key={label} className="flex items-center gap-1">
-            <div
-              className="h-3 w-3 rounded-sm"
-              style={{ backgroundColor: color }}
-            />
-            {label}
-          </span>
-        ))}
-      </div>
+          { color: "var(--scale-low)", label: t("insights.mood.legendLow") },
+        ]}
+      />
       {loggedCells.length > 0 ? (
         <>
           {/* The keyboard and screen-reader way to each logged day's value,
@@ -425,7 +418,7 @@ export function MoodHeatmap({
             formatValue={(value) => {
               const labelKey = moodLabelKeyForScore(Math.round(value));
               return labelKey
-                ? `${fmt.number(value, 1)} · ${t(labelKey)}`
+                ? `${fmt.number(value, 1)}, ${t(labelKey)}`
                 : fmt.number(value, 1);
             }}
             formatDate={(date) => formatDay(dateOnlyKey(date))}

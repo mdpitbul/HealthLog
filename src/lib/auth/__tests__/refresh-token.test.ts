@@ -70,12 +70,28 @@ vi.mock("@/lib/db", () => ({
         dbState.refreshTokens.push(row);
         return row;
       }),
-      findUnique: vi.fn(async ({ where }: { where: { tokenHash: string } }) => {
-        return (
-          dbState.refreshTokens.find((r) => r.tokenHash === where.tokenHash) ??
-          null
-        );
-      }),
+      findUnique: vi.fn(
+        async ({ where }: { where: { tokenHash?: string; id?: string } }) => {
+          return (
+            dbState.refreshTokens.find((r) =>
+              where.id !== undefined
+                ? r.id === where.id
+                : r.tokenHash === where.tokenHash,
+            ) ?? null
+          );
+        },
+      ),
+      findFirst: vi.fn(
+        async ({ where }: { where: Record<string, unknown> }) => {
+          return (
+            dbState.refreshTokens.find((r) =>
+              Object.entries(where).every(
+                ([k, v]) => (r as unknown as Record<string, unknown>)[k] === v,
+              ),
+            ) ?? null
+          );
+        },
+      ),
       findMany: vi.fn(async ({ where }: { where: Record<string, unknown> }) => {
         return dbState.refreshTokens.filter((r) =>
           Object.entries(where).every(
@@ -158,8 +174,26 @@ vi.mock("@/lib/auth/issue-token", () => ({
   ),
 }));
 
+const auditLog = vi.fn(async (..._args: unknown[]) => {});
+vi.mock("@/lib/auth/audit", () => ({
+  auditLog: (...args: unknown[]) => auditLog(...args),
+}));
+
 vi.mock("@/lib/auth/hmac", () => ({
   hashToken: (raw: string) => `hash:${raw}`,
+}));
+
+const sendSecurityAlert = vi.fn();
+vi.mock("@/lib/auth/security-alert", () => ({
+  sendSecurityAlert: (...args: unknown[]) => sendSecurityAlert(...args),
+}));
+
+// The device side of a revocation has its own integration suite
+// (`tests/integration/device-signed-out-push.test.ts`); here it is only
+// checked that every revocation reaches it.
+const afterRefreshRevocation = vi.fn(async (_userId: string) => {});
+vi.mock("@/lib/devices/signed-out-push", () => ({
+  afterRefreshRevocation: (userId: string) => afterRefreshRevocation(userId),
 }));
 
 import {
@@ -260,7 +294,14 @@ describe("rotateRefreshToken", () => {
       policy: NATIVE_POLICY,
       deviceId: "dev-1",
     });
-    expect(first.ok).toBe(true);
+    if (!first.ok) throw new Error(first.reason);
+    // The device carried on with its new pair, so the old token's answer was
+    // not lost (that case is `tests/integration/refresh-lost-rotation.test.ts`).
+    await rotateRefreshToken({
+      refreshToken: first.bundle.refreshToken,
+      policy: NATIVE_POLICY,
+      deviceId: "dev-1",
+    });
 
     // Replay the original token — must be rejected as `already_used` AND
     // the device's replacement family must be revoked too (defence in
@@ -278,12 +319,19 @@ describe("rotateRefreshToken", () => {
       (r) => r.revokedAt === null && r.deviceId === "dev-1",
     );
     expect(liveDev1).toHaveLength(0);
+    // The owner hears about the signed-out family.
+    expect(sendSecurityAlert).toHaveBeenCalledWith("u1", "refresh_reuse");
+    // And the account's audit trail names it.
+    expect(auditLog).toHaveBeenCalledWith(
+      "auth.refresh.reuse",
+      expect.objectContaining({ userId: "u1" }),
+    );
   });
 
   it("v1.4.23 — per-device replay does NOT revoke another device's tokens", async () => {
     // Two-device legitimate scenario: an iPad and an iPhone both
     // refresh independently. A replay attempt on dev-1 must NOT sign
-    // dev-2 out — that was the v1.4.22 behaviour the W4 brief
+    // dev-2 out — that was the v1.4.22 behaviour the brief
     // explicitly called out as broken.
     const dev1 = await issueAccessAndRefresh({
       userId: "u1",
@@ -298,9 +346,16 @@ describe("rotateRefreshToken", () => {
       deviceId: "dev-2",
     });
 
-    // dev-1 rotates legitimately, then someone replays its stale token.
-    await rotateRefreshToken({
+    // dev-1 rotates legitimately and carries on with its new pair, then
+    // someone replays its stale token.
+    const moved = await rotateRefreshToken({
       refreshToken: dev1.refreshToken,
+      policy: NATIVE_POLICY,
+      deviceId: "dev-1",
+    });
+    if (!moved.ok) throw new Error(moved.reason);
+    await rotateRefreshToken({
+      refreshToken: moved.bundle.refreshToken,
       policy: NATIVE_POLICY,
       deviceId: "dev-1",
     });
@@ -414,8 +469,14 @@ describe("rotateRefreshToken", () => {
       deviceId: "dev-2",
     });
 
-    await rotateRefreshToken({
+    const moved = await rotateRefreshToken({
       refreshToken: dev1.refreshToken,
+      policy: NATIVE_POLICY,
+      deviceId: "dev-1",
+    });
+    if (!moved.ok) throw new Error(moved.reason);
+    await rotateRefreshToken({
+      refreshToken: moved.bundle.refreshToken,
       policy: NATIVE_POLICY,
       deviceId: "dev-1",
     });
@@ -582,6 +643,7 @@ describe("revokeBearerAccessToken (M-2 logout bearer revoke)", () => {
     expect(refreshRow?.revokedAt).toBeNull();
 
     const ok = await revokeBearerAccessToken(bundle.accessToken);
+    expect(afterRefreshRevocation).toHaveBeenCalledWith("u1");
     expect(ok).toBe(true);
 
     expect(

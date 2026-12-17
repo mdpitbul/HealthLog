@@ -4,23 +4,12 @@ import { localDateTimeValue } from "@/components/day/prefill";
 import { useId, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { ActionPair } from "@/components/ui/action-pair";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { DateTimeField } from "@/components/ui/date-time-field";
-import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import { Loader2, Pill, Plus } from "lucide-react";
+import { Loader2, Pill } from "lucide-react";
 import Link from "next/link";
-import { toast } from "sonner";
-import { useTranslations } from "@/lib/i18n/context";
-import { invalidateMedicationReads, queryKeys } from "@/lib/query-keys";
-import type { ScheduleWindowInput } from "@/lib/medications/window-status";
+import { useFormatters, useTranslations } from "@/lib/i18n/context";
+import { queryKeys } from "@/lib/query-keys";
 import {
   resolveMedicationSelectionId,
   type DefaultMedicationOption,
@@ -29,13 +18,16 @@ import { useAuth } from "@/hooks/use-auth";
 import { useActiveRecordName } from "@/hooks/use-record-capabilities";
 import { apiGet } from "@/lib/api/api-fetch";
 import { useIdempotentPost } from "@/lib/api/use-idempotent-post";
-import { localizedApiError } from "@/lib/api/localized-error";
 import {
-  intakeToastOptions,
-  runUndoIntake,
+  runLogIntake,
+  logIntakeUndo,
 } from "@/components/medications/use-medication-intake";
+import {
+  IntakeFormFields,
+  intakeWriteOf,
+  useIntakeFormState,
+} from "@/components/medications/intake-form/intake-form";
 import { DEFAULT_TIMEZONE } from "@/lib/tz/format";
-import { useMedicationDueThresholds } from "@/lib/queries/use-reminder-thresholds";
 
 /**
  * v1.4.37 — dashboard "Hinzufügen" → "Medikamenteneinnahme" quick-add.
@@ -76,7 +68,11 @@ import { useMedicationDueThresholds } from "@/lib/queries/use-reminder-threshold
  * button stays reachable above the mobile keyboard.
  */
 
-interface Schedule extends ScheduleWindowInput {
+interface Schedule {
+  windowStart: string;
+  windowEnd: string;
+  daysOfWeek: string | null;
+  timesOfDay?: string[];
   id: string;
   label: string | null;
   dose: string | null;
@@ -85,6 +81,8 @@ interface Schedule extends ScheduleWindowInput {
 export interface MedicationOption extends DefaultMedicationOption {
   dose: string;
   schedules: Schedule[];
+  /** #1784 — the sites the server offers for the medication. */
+  offeredInjectionSites?: string[];
   /**
    * The server's answer to "does this medication offer a dose today"
    * (active, intake tracked, course includes today; see
@@ -126,9 +124,6 @@ export function MedicationIntakeQuickAdd({
   // logged-out mounts behave unchanged.
   const { user } = useAuth();
   const userTz = user?.timezone || DEFAULT_TIMEZONE;
-  // The account's own late / missed thresholds decide which dose counts as
-  // due for the preselection, the same tiers the medication cards show.
-  const dueThresholds = useMedicationDueThresholds();
   // The record this dose lands in, or null in the caller's own.
   const recordName = useActiveRecordName();
 
@@ -175,124 +170,63 @@ export function MedicationIntakeQuickAdd({
   const [medicationOverride, setMedicationOverride] = useState<string | null>(
     null,
   );
-  // v1.16.4 — the dose field is editable: the intake POST body grew a
-  // `doseTaken` slot, so a half/double dose can be recorded per intake.
-  // `null` = untouched → the medication's configured dose flows through
-  // and nothing extra is sent; an edit that differs from the configured
-  // dose is persisted as the per-intake override.
-  const [doseOverride, setDoseOverride] = useState<string | null>(null);
-  const [takenAt, setTakenAt] = useState<string>(() =>
-    localDateTimeValue(defaultDate),
-  );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selectionNow] = useState(() => new Date());
-
-  const errorId = useId();
-  const errorDescriptor = error ? errorId : undefined;
   const formId = useId();
+  const fmt = useFormatters();
 
   const medicationId =
     resolveMedicationSelectionId(
       medications,
       medicationOverride,
       selectionNow,
-      dueThresholds,
       userTz,
     ) ?? "";
-  const selectedMedication = medications.find((m) => m.id === medicationId);
-  const dose = doseOverride ?? selectedMedication?.dose ?? "";
-
-  function handleMedicationChange(value: string) {
-    setMedicationOverride(value);
-    // Reset the dose override when the medication changes so the new
-    // medication's configured dose flows through on the next render.
-    setDoseOverride(null);
-  }
+  const selectedMedication = sortedMedications.find(
+    (m) => m.id === medicationId,
+  );
+  // The one intake form (`intake-form/intake-form.tsx`), the same fields the
+  // medications page and the dose history show.
+  const form = useIntakeFormState({
+    medication: selectedMedication,
+    initialTakenAt: localDateTimeValue(defaultDate),
+  });
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!medicationId || loading) return;
-    setError(null);
+    if (!selectedMedication || loading) return;
     setLoading(true);
-
+    setError(null);
+    const med = { id: selectedMedication.id, name: selectedMedication.name };
     try {
-      const timestamp = new Date(takenAt).toISOString();
-      // v1.16.4 — only a deliberate deviation travels: an untouched or
-      // configured-dose value sends nothing, so the row stays NULL and
-      // read paths fall back to the medication's dose.
-      const trimmedDose = dose.trim();
-      const doseDeviates =
-        trimmedDose.length > 0 &&
-        trimmedDose !== (selectedMedication?.dose ?? "").trim();
-      // v1.30.1 — the route returns the created event
-      // (`apiSuccess(event, 201)`), same shape the card's take/skip path
-      // already reads; the id drives the new Undo action below.
-      const created = await post<{ id?: string } | undefined>(
-        `/api/medications/${medicationId}/intake`,
-        {
-          takenAt: timestamp,
-          skipped: false,
-          ...(doseDeviates && { doseTaken: trimmedDose }),
-        },
-      );
-      const eventId = created?.id;
-
-      // v1.36.x — the shared decision, not a fourth copy of it. This surface
-      // was left out of the collapse that took the other three: it offered a
-      // delegate an Undo hitting `DELETE /api/medications/{id}/intake/{id}`,
-      // which is not delegable and refuses, and it confirmed with a bare
-      // "Saved" — the one confirmation a person acting for somebody else does
-      // not need. It is reachable by a write delegate from the capture picker
-      // and from the dashboard quick-add, so both mattered.
-      const options = intakeToastOptions({
-        recordName,
-        eventId,
+      // The idempotent post survives a retried tap; the toast, the Undo
+      // and the record naming are the shared ones.
+      const ok = await runLogIntake({
+        medication: med,
+        ...intakeWriteOf(form),
         t,
-        onUndo: selectedMedication
-          ? (id) =>
-              void runUndoIntake({
-                medication: {
-                  id: medicationId,
-                  name: selectedMedication.name,
-                },
-                eventId: id,
-                t,
-                queryClient,
-              })
-          : undefined,
+        queryClient,
+        recordName,
+        formatTime: (at) => fmt.time(at),
+        onFailure: setError,
+        post: (url, body) => post(url, body),
+        undoIntake: logIntakeUndo({ medication: med, t, queryClient, fmt }),
       });
-      if (options) {
-        toast.success(t("common.saved"), options);
-      } else {
-        toast.success(t("common.saved"));
-      }
-      onSuccess?.();
-      // The dose is stored; the sheet does not wait for the refetches. The
-      // bundle covers every inline compliance chart as well.
-      void invalidateMedicationReads(queryClient);
-    } catch (err) {
-      setError(
-        localizedApiError(
-          err,
-          t,
-          "dashboard.medicationIntakeQuickAdd.saveError",
-        ),
-      );
+      if (ok) onSuccess?.();
     } finally {
       setLoading(false);
     }
   }
 
   const footerNode = (
-    <div className="flex w-full items-center justify-end gap-2">
+    <ActionPair>
       {onCancel && (
         <Button
           type="button"
           variant="outline"
           onClick={onCancel}
           disabled={loading}
-          className="min-h-11 sm:min-h-9"
         >
           {t("common.cancel")}
         </Button>
@@ -301,16 +235,13 @@ export function MedicationIntakeQuickAdd({
         type="submit"
         form={formId}
         disabled={loading || !medicationId || medications.length === 0}
-        className="min-h-11 sm:min-h-9"
       >
         {loading ? (
           <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" />
-        ) : (
-          <Plus className="h-4 w-4" />
-        )}
+        ) : null}
         {t("common.save")}
       </Button>
-    </div>
+    </ActionPair>
   );
 
   // Empty-state branch: the user has no active medications. Render a
@@ -332,25 +263,20 @@ export function MedicationIntakeQuickAdd({
     const noneActionable =
       Array.isArray(medicationsRaw) && medicationsRaw.length > 0;
     const emptyFooter = (
-      <div className="flex w-full items-center justify-end gap-2">
+      <ActionPair>
         {onCancel && (
-          <Button
-            type="button"
-            variant="outline"
-            onClick={onCancel}
-            className="min-h-11 sm:min-h-9"
-          >
+          <Button type="button" variant="outline" onClick={onCancel}>
             {t("common.cancel")}
           </Button>
         )}
-        <Button asChild className="min-h-11 sm:min-h-9">
+        <Button asChild>
           <Link href="/medications">
             {noneActionable
               ? t("dashboard.medicationIntakeQuickAdd.noneActionableCta")
               : t("dashboard.medicationIntakeQuickAdd.emptyCta")}
           </Link>
         </Button>
-      </div>
+      </ActionPair>
     );
     return (
       <>
@@ -385,112 +311,17 @@ export function MedicationIntakeQuickAdd({
     <form
       id={formId}
       onSubmit={handleSubmit}
-      className="space-y-4"
       data-testid="medication-intake-quick-add-form"
     >
-      <div className="space-y-2">
-        <Label htmlFor="medication-intake-medication">
-          {t("dashboard.medicationIntakeQuickAdd.medicationLabel")}
-        </Label>
-        <Select
-          value={medicationId}
-          onValueChange={handleMedicationChange}
-          disabled={medicationsLoading || medications.length === 0}
-        >
-          <SelectTrigger
-            id="medication-intake-medication"
-            data-testid="medication-intake-quick-add-medication"
-          >
-            <SelectValue
-              placeholder={t(
-                "dashboard.medicationIntakeQuickAdd.medicationPlaceholder",
-              )}
-            >
-              {selectedMedication ? (
-                <span className="flex items-center gap-2">
-                  <Pill
-                    className="text-muted-foreground h-4 w-4"
-                    aria-hidden="true"
-                  />
-                  <span>{selectedMedication.name}</span>
-                  {selectedMedication.dose ? (
-                    <span className="text-muted-foreground text-xs">
-                      ({selectedMedication.dose})
-                    </span>
-                  ) : null}
-                </span>
-              ) : null}
-            </SelectValue>
-          </SelectTrigger>
-          <SelectContent>
-            {sortedMedications.map((m) => (
-              <SelectItem key={m.id} value={m.id}>
-                <span className="flex items-center gap-2">
-                  <Pill
-                    className="text-muted-foreground h-4 w-4"
-                    aria-hidden="true"
-                  />
-                  <span>{m.name}</span>
-                  {m.dose ? (
-                    <span className="text-muted-foreground text-xs">
-                      ({m.dose})
-                    </span>
-                  ) : null}
-                </span>
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </div>
-
-      <div className="space-y-2">
-        <Label htmlFor="medication-intake-dose">
-          {t("dashboard.medicationIntakeQuickAdd.doseLabel")}
-        </Label>
-        <Input
-          id="medication-intake-dose"
-          data-testid="medication-intake-quick-add-dose"
-          value={dose}
-          data-seed={selectedMedication?.dose ?? ""}
-          onChange={(e) => setDoseOverride(e.target.value)}
-          maxLength={50}
-          placeholder={
-            selectedMedication?.dose ??
-            t("dashboard.medicationIntakeQuickAdd.dosePlaceholder")
-          }
-          autoComplete="off"
-        />
-        <p className="text-muted-foreground text-xs">
-          {t("dashboard.medicationIntakeQuickAdd.doseHint")}
-        </p>
-      </div>
-
-      <div className="space-y-2">
-        <Label htmlFor="medication-intake-taken-at">
-          {t("dashboard.medicationIntakeQuickAdd.timeLabel")}
-        </Label>
-        <DateTimeField
-          id="medication-intake-taken-at"
-          data-testid="medication-intake-quick-add-taken-at"
-          value={takenAt}
-          onChange={setTakenAt}
-          required
-          aria-required="true"
-          aria-invalid={!!error || undefined}
-          aria-describedby={errorDescriptor}
-        />
-      </div>
-
-      {error && (
-        <div
-          id={errorId}
-          role="alert"
-          aria-live="assertive"
-          className="bg-destructive/10 text-destructive rounded-lg p-3 text-sm"
-        >
-          {error}
-        </div>
-      )}
+      <IntakeFormFields
+        form={form}
+        medication={selectedMedication}
+        medications={sortedMedications}
+        onMedicationChange={setMedicationOverride}
+        idPrefix="medication-intake"
+        testIdPrefix="medication-intake-quick-add"
+        error={error}
+      />
 
       {footerSlot ? createPortal(footerNode, footerSlot) : footerNode}
     </form>

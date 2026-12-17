@@ -65,8 +65,11 @@ export function recordActivityVerbLine(
   if (refused !== null) return refused;
   const medication = medicationManageVerb(t, action, name);
   if (medication !== null) return medication;
-  const cycle = cycleManageVerb(t, action, name);
+  const cycle =
+    cycleManageVerb(t, action, name) ?? seizureVerb(t, action, name);
   if (cycle !== null) return cycle;
+  const document = documentVerb(t, action, name) ?? visitVerb(t, action, name);
+  if (document !== null) return document;
   switch (action) {
     case "measurement.create":
       return t("recordSharing.activityVerb.measurementCreate", { name });
@@ -84,8 +87,8 @@ export function recordActivityVerbLine(
       return t("recordSharing.activityVerb.illnessEpisodeCreate", { name });
     case "symptoms.event.create":
       return t("recordSharing.activityVerb.symptomEventCreate", { name });
-    case "encounter.visit.create":
-      return t("recordSharing.activityVerb.encounterVisitCreate", { name });
+    case "symptoms.batch.ingest":
+      return t("recordSharing.activityVerb.symptomBatchIngest", { name });
     case "vaccination.record.create":
       return t("recordSharing.activityVerb.vaccinationRecordCreate", { name });
     case "vaccination.custom.create":
@@ -221,13 +224,9 @@ export function recordActivityVerbLine(
       return t("recordSharing.activityVerb.symptomEventUpdate", { name });
     case "symptoms.event.delete":
       return t("recordSharing.activityVerb.symptomEventDelete", { name });
+    case "symptoms.delete.by_external_ids":
+      return t("recordSharing.activityVerb.symptomImportDelete", { name });
 
-    case "encounter.visit.update":
-      return t("recordSharing.activityVerb.encounterVisitUpdate", { name });
-    case "encounter.visit.delete":
-      return t("recordSharing.activityVerb.encounterVisitDelete", { name });
-    case "encounter.visit.restore":
-      return t("recordSharing.activityVerb.encounterVisitRestore", { name });
     case "vaccination.record.update":
       return t("recordSharing.activityVerb.vaccinationRecordUpdate", { name });
     case "vaccination.record.delete":
@@ -306,15 +305,78 @@ export function recordActivityVerbLine(
       return t("recordSharing.activityVerb.customMetricUpdate", { name });
     case "customMetric.delete":
       return t("recordSharing.activityVerb.customMetricDelete", { name });
+
+    default:
+      return t("recordSharing.activity.acted", { name });
+  }
+}
+
+/** The visits and their treatment series, or null when `action` is not one. */
+function visitVerb(t: Translator, action: string, name: string): string | null {
+  switch (action) {
+    case "encounter.visit.create":
+      return t("recordSharing.activityVerb.encounterVisitCreate", { name });
+    case "treatment-series.create":
+      return t("recordSharing.activityVerb.treatmentSeriesCreate", { name });
+    case "encounter.visit.update":
+      return t("recordSharing.activityVerb.encounterVisitUpdate", { name });
+    case "encounter.visit.delete":
+      return t("recordSharing.activityVerb.encounterVisitDelete", { name });
+    case "encounter.visit.restore":
+      return t("recordSharing.activityVerb.encounterVisitRestore", { name });
+    case "treatment-series.update":
+      return t("recordSharing.activityVerb.treatmentSeriesUpdate", { name });
+    case "treatment-series.delete":
+      return t("recordSharing.activityVerb.treatmentSeriesDelete", { name });
+    case "treatment-series.restore":
+      return t("recordSharing.activityVerb.treatmentSeriesRestore", { name });
+    default:
+      return null;
+  }
+}
+
+/**
+ * The document vault's verbs, or null when `action` is not one. A managed
+ * profile's guardian uploads, files, deletes, restores, bulk-acts, and runs
+ * the document AI actions and the review that confirms their values (#1403).
+ */
+function documentVerb(
+  t: Translator,
+  action: string,
+  name: string,
+): string | null {
+  switch (action) {
     case "documents.inbound.store":
       return t("recordSharing.activityVerb.documentStore", { name });
     case "documents.inbound.update":
       return t("recordSharing.activityVerb.documentUpdate", { name });
     case "documents.inbound.discard":
       return t("recordSharing.activityVerb.documentDiscard", { name });
-
+    case "documents.inbound.restore":
+      return t("recordSharing.activityVerb.documentRestore", { name });
+    case "documents.inbound.bulk":
+      return t("recordSharing.activityVerb.documentBulk", { name });
+    case "documents.inbound.confirm":
+      return t("recordSharing.activityVerb.documentConfirm", { name });
+    case "documents.inbound.factEdit":
+      return t("recordSharing.activityVerb.documentFactEdit", { name });
+    case "documents.inbound.extract":
+      return t("recordSharing.activityVerb.documentExtract", { name });
+    case "documents.inbound.index":
+      return t("recordSharing.activityVerb.documentIndex", { name });
+    case "documents.inbound.reindex":
+      return t("recordSharing.activityVerb.documentReindex", { name });
+    case "documents.inbound.suggest":
+      return t("recordSharing.activityVerb.documentSuggest", { name });
+    case "documents.inbound.summary":
+      return t("recordSharing.activityVerb.documentSummary", { name });
+    // The two safety rows a document chat turn can file: the turn was the
+    // person asking, whatever the screen then withheld.
+    case "documents.chat.outbound_blocked":
+    case "documents.chat.replay_injection":
+      return t("recordSharing.activityVerb.documentChat", { name });
     default:
-      return t("recordSharing.activity.acted", { name });
+      return null;
   }
 }
 
@@ -429,8 +491,30 @@ function medicationManageVerb(
       return t("recordSharing.activityVerb.medicationUpdate", { name });
     case "medication.course.end":
       return t("recordSharing.activityVerb.medicationCourseEnd", { name });
+    case "medication.course.create":
+      return t("recordSharing.activityVerb.medicationCourseCreate", { name });
+    case "medication.course.update":
+      return t("recordSharing.activityVerb.medicationCourseUpdate", { name });
+    case "medication.course.delete":
+      return t("recordSharing.activityVerb.medicationCourseDelete", { name });
+    case "medication.efficacy.target.set":
+      return t("recordSharing.activityVerb.medicationEfficacyTargetSet", {
+        name,
+      });
+    case "medication.efficacy.target.clear":
+      return t("recordSharing.activityVerb.medicationEfficacyTargetClear", {
+        name,
+      });
     case "medication.category.custom.create":
       return t("recordSharing.activityVerb.medicationCategoryCreate", {
+        name,
+      });
+    case "medication.category.custom.update":
+      return t("recordSharing.activityVerb.medicationCategoryUpdate", {
+        name,
+      });
+    case "medication.category.custom.delete":
+      return t("recordSharing.activityVerb.medicationCategoryDelete", {
         name,
       });
     case "medication.delete":
@@ -441,6 +525,10 @@ function medicationManageVerb(
       });
     case "medication.glp1.update":
       return t("recordSharing.activityVerb.medicationGlp1Update", { name });
+    case "medication.glp1.doseChange.delete":
+      return t("recordSharing.activityVerb.medicationGlp1DoseChangeDelete", {
+        name,
+      });
     case "medication.schedule_revision.created":
       return t("recordSharing.activityVerb.medicationScheduleCreate", { name });
     case "medication.schedule_revision.updated":
@@ -509,6 +597,10 @@ function cycleManageVerb(
       return t("recordSharing.activityVerb.cyclePeriodBoundary", { name });
     case "cycle.symptom.custom.create":
       return t("recordSharing.activityVerb.cycleSymptomCreate", { name });
+    case "cycle.symptom.custom.update":
+      return t("recordSharing.activityVerb.cycleSymptomUpdate", { name });
+    case "cycle.symptom.custom.delete":
+      return t("recordSharing.activityVerb.cycleSymptomDelete", { name });
     case "cycle.feed.create":
       return t("recordSharing.activityVerb.cycleFeedCreate", { name });
     case "cycle.feed.update":
@@ -517,6 +609,58 @@ function cycleManageVerb(
       return t("recordSharing.activityVerb.cycleFeedRotate", { name });
     case "cycle.feed.revoke":
       return t("recordSharing.activityVerb.cycleFeedRevoke", { name });
+    default:
+      return null;
+  }
+}
+
+/** The seizure diary's verbs (#1368): recording is WRITE, the rest MANAGE. */
+function seizureVerb(
+  t: Translator,
+  action: string,
+  name: string,
+): string | null {
+  const line = (key: string) =>
+    t(`recordSharing.activityVerb.${key}`, { name });
+  switch (action) {
+    case "seizures.event.create":
+      return line("seizureEventCreate");
+    case "seizures.rescue.create":
+      return line("seizureRescueCreate");
+    case "seizures.event.update":
+      return line("seizureEventUpdate");
+    case "seizures.event.delete":
+      return line("seizureEventDelete");
+    case "seizures.rescue.update":
+      return line("seizureRescueUpdate");
+    case "seizures.rescue.delete":
+      return line("seizureRescueDelete");
+    case "seizures.type.create":
+      return line("seizureTypeCreate");
+    case "seizures.type.update":
+      return line("seizureTypeUpdate");
+    case "seizures.type.delete":
+      return line("seizureTypeDelete");
+    case "seizures.settings.update":
+      return line("seizureSettingsUpdate");
+    default:
+      return imagingVerb(t, action, name);
+  }
+}
+
+/** Imaging exams (#1672): recording is WRITE, editing and removing MANAGE. */
+function imagingVerb(
+  t: Translator,
+  action: string,
+  name: string,
+): string | null {
+  switch (action) {
+    case "imaging.exam.create":
+      return t("recordSharing.activityVerb.imagingExamCreate", { name });
+    case "imaging.exam.update":
+      return t("recordSharing.activityVerb.imagingExamUpdate", { name });
+    case "imaging.exam.delete":
+      return t("recordSharing.activityVerb.imagingExamDelete", { name });
     default:
       return null;
   }

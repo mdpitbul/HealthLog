@@ -21,6 +21,7 @@ import { toast } from "sonner";
 import { showErrorToast } from "@/lib/errors/error-toast";
 import { Loader2 } from "lucide-react";
 
+import { FieldGroup } from "@/components/ui/field-group";
 import { Button } from "@/components/ui/button";
 import { ResponsiveSheet } from "@/components/ui/responsive-sheet";
 import { DateField } from "@/components/ui/date-field";
@@ -113,9 +114,9 @@ export function AddInventoryDialog({
   const [containerType, setContainerType] =
     useState<ContainerType>(initialContainerType);
   const [expiry, setExpiry] = useState("");
-  // Carton labelling. Only offered for a PEN: the native pen list is the
-  // one surface that renders them, and asking for a maker + strength on a
-  // blister pack would be noise on the far commoner path.
+  // Carton labelling. The maker is asked for every container: a refill
+  // from a different maker is worth telling apart on any pack. The printed
+  // strength stays a PEN question, where the dose per click depends on it.
   const [manufacturer, setManufacturer] = useState("");
   const [doseStrength, setDoseStrength] = useState("");
   const [busy, setBusy] = useState(false);
@@ -142,7 +143,8 @@ export function AddInventoryDialog({
         // Trimmed to null so a field the user opened and left blank stores
         // absence rather than an empty string.
         manufacturer: manufacturer.trim() || null,
-        doseStrength: doseStrength.trim() || null,
+        doseStrength:
+          containerType === "PEN" ? doseStrength.trim() || null : null,
       });
       await invalidateSupplyQueries(queryClient, medicationId);
       toast.success(t("medications.detail.bestand.addSuccess"));
@@ -185,13 +187,10 @@ export function AddInventoryDialog({
       }
     >
       <form id={formId} onSubmit={submit} className="space-y-4">
-        <div className="space-y-2">
-          <label
-            htmlFor="inventory-add-container-type"
-            className="text-sm font-medium"
-          >
-            {t("medications.detail.bestand.containerTypeLabel")}
-          </label>
+        <FieldGroup
+          htmlFor="inventory-add-container-type"
+          label={t("medications.detail.bestand.containerTypeLabel")}
+        >
           <Select
             value={containerType}
             onValueChange={(v) => setContainerType(v as ContainerType)}
@@ -211,14 +210,11 @@ export function AddInventoryDialog({
               ))}
             </SelectContent>
           </Select>
-        </div>
-        <div className="space-y-2">
-          <label
-            htmlFor="inventory-add-quantity"
-            className="text-sm font-medium"
-          >
-            {t("medications.detail.bestand.addQuantityLabel")}
-          </label>
+        </FieldGroup>
+        <FieldGroup
+          htmlFor="inventory-add-quantity"
+          label={t("medications.detail.bestand.addQuantityLabel")}
+        >
           {unitsPerDose > 1 && (
             <Segmented
               mode="toggle"
@@ -275,51 +271,44 @@ export function AddInventoryDialog({
           >
             {t("medications.detail.bestand.addQuantityHelper")}
           </p>
-        </div>
-        <div className="space-y-2">
-          <label htmlFor="inventory-add-expiry" className="text-sm font-medium">
-            {t("medications.detail.bestand.addExpiryLabel")}
-          </label>
+        </FieldGroup>
+        <FieldGroup
+          htmlFor="inventory-add-expiry"
+          label={t("medications.detail.bestand.addExpiryLabel")}
+        >
           <DateField
             id="inventory-add-expiry"
             value={expiry}
             onChange={setExpiry}
           />
-        </div>
+        </FieldGroup>
+        <FieldGroup
+          htmlFor="inventory-add-manufacturer"
+          label={t("medications.detail.bestand.addManufacturerLabel")}
+        >
+          <Input
+            id="inventory-add-manufacturer"
+            value={manufacturer}
+            maxLength={120}
+            autoComplete="off"
+            onChange={(e) => setManufacturer(e.target.value)}
+          />
+        </FieldGroup>
         {containerType === "PEN" && (
-          <>
-            <div className="space-y-2">
-              <label
-                htmlFor="inventory-add-manufacturer"
-                className="text-sm font-medium"
-              >
-                {t("medications.detail.bestand.addManufacturerLabel")}
-              </label>
-              <Input
-                id="inventory-add-manufacturer"
-                value={manufacturer}
-                maxLength={120}
-                onChange={(e) => setManufacturer(e.target.value)}
-              />
-            </div>
-            <div className="space-y-2">
-              <label
-                htmlFor="inventory-add-dose-strength"
-                className="text-sm font-medium"
-              >
-                {t("medications.detail.bestand.addDoseStrengthLabel")}
-              </label>
-              <Input
-                id="inventory-add-dose-strength"
-                value={doseStrength}
-                maxLength={60}
-                onChange={(e) => setDoseStrength(e.target.value)}
-              />
-              <p className="text-muted-foreground text-sm">
-                {t("medications.detail.bestand.addDoseStrengthHint")}
-              </p>
-            </div>
-          </>
+          <FieldGroup
+            htmlFor="inventory-add-dose-strength"
+            label={t("medications.detail.bestand.addDoseStrengthLabel")}
+          >
+            <Input
+              id="inventory-add-dose-strength"
+              value={doseStrength}
+              maxLength={60}
+              onChange={(e) => setDoseStrength(e.target.value)}
+            />
+            <p className="text-muted-foreground text-sm">
+              {t("medications.detail.bestand.addDoseStrengthHint")}
+            </p>
+          </FieldGroup>
         )}
       </form>
     </ResponsiveSheet>
@@ -360,6 +349,8 @@ export function AdjustInventoryDialog({
   const initialOpened = toLocalDayInput(item.firstUseAt);
   const [expiry, setExpiry] = useState(initialExpiry);
   const [opened, setOpened] = useState(initialOpened);
+  const initialManufacturer = item.manufacturer ?? "";
+  const [manufacturer, setManufacturer] = useState(initialManufacturer);
   const [busy, setBusy] = useState(false);
   const formId = useId();
 
@@ -389,6 +380,9 @@ export function AdjustInventoryDialog({
         ...(opened !== initialOpened && {
           markAsFirstUseAt: fromLocalDayInput(opened),
         }),
+        ...(manufacturer.trim() !== initialManufacturer.trim() && {
+          manufacturer: manufacturer.trim() || null,
+        }),
       });
       await invalidateSupplyQueries(queryClient, medicationId);
       toast.success(t("medications.detail.bestand.adjustSuccess"));
@@ -407,7 +401,7 @@ export function AdjustInventoryDialog({
       open
       onOpenChange={(open) => !open && onClose()}
       title={t("medications.detail.bestand.adjustTitle")}
-      description={t("medications.detail.bestand.adjustDescription")}
+      note={t("medications.detail.bestand.adjustDescription")}
       footer={
         <>
           <Button type="button" variant="outline" onClick={onClose}>
@@ -431,13 +425,10 @@ export function AdjustInventoryDialog({
       }
     >
       <form id={formId} onSubmit={submit} className="space-y-4">
-        <div className="space-y-2">
-          <label
-            htmlFor="inventory-adjust-remaining"
-            className="text-sm font-medium"
-          >
-            {t("medications.detail.bestand.adjustQuantityLabel")}
-          </label>
+        <FieldGroup
+          htmlFor="inventory-adjust-remaining"
+          label={t("medications.detail.bestand.adjustQuantityLabel")}
+        >
           <Input
             id="inventory-adjust-remaining"
             type="number"
@@ -459,14 +450,11 @@ export function AdjustInventoryDialog({
               total: item.unitsTotal ?? t("medications.detail.bestand.unknown"),
             })}
           </p>
-        </div>
-        <div className="space-y-2">
-          <label
-            htmlFor="inventory-edit-expiry"
-            className="text-sm font-medium"
-          >
-            {t("medications.detail.bestand.editExpiryLabel")}
-          </label>
+        </FieldGroup>
+        <FieldGroup
+          htmlFor="inventory-edit-expiry"
+          label={t("medications.detail.bestand.editExpiryLabel")}
+        >
           <DateField
             id="inventory-edit-expiry"
             value={expiry}
@@ -480,14 +468,11 @@ export function AdjustInventoryDialog({
           >
             {t("medications.detail.bestand.editExpiryHelper")}
           </p>
-        </div>
-        <div className="space-y-2">
-          <label
-            htmlFor="inventory-edit-opened"
-            className="text-sm font-medium"
-          >
-            {t("medications.detail.bestand.editOpenedLabel")}
-          </label>
+        </FieldGroup>
+        <FieldGroup
+          htmlFor="inventory-edit-opened"
+          label={t("medications.detail.bestand.editOpenedLabel")}
+        >
           <DateField
             id="inventory-edit-opened"
             value={opened}
@@ -503,7 +488,19 @@ export function AdjustInventoryDialog({
               ? t("medications.detail.bestand.editOpenedHelperClock")
               : t("medications.detail.bestand.editOpenedHelper")}
           </p>
-        </div>
+        </FieldGroup>
+        <FieldGroup
+          htmlFor="inventory-edit-manufacturer"
+          label={t("medications.detail.bestand.addManufacturerLabel")}
+        >
+          <Input
+            id="inventory-edit-manufacturer"
+            value={manufacturer}
+            maxLength={120}
+            autoComplete="off"
+            onChange={(e) => setManufacturer(e.target.value)}
+          />
+        </FieldGroup>
       </form>
     </ResponsiveSheet>
   );
@@ -611,13 +608,10 @@ export function PackagingDialog({
       }
     >
       <form id={formId} onSubmit={submit} className="space-y-4">
-        <div className="space-y-2">
-          <label
-            htmlFor="packaging-units-per-dose"
-            className="text-sm font-medium"
-          >
-            {t("medications.detail.bestand.packagingUnitsPerDoseLabel")}
-          </label>
+        <FieldGroup
+          htmlFor="packaging-units-per-dose"
+          label={t("medications.detail.bestand.packagingUnitsPerDoseLabel")}
+        >
           <Input
             id="packaging-units-per-dose"
             type="text"
@@ -638,14 +632,11 @@ export function PackagingDialog({
           >
             {t("medications.detail.bestand.packagingUnitsPerDoseHelper")}
           </p>
-        </div>
-        <div className="space-y-2">
-          <label
-            htmlFor="packaging-default-pack"
-            className="text-sm font-medium"
-          >
-            {t("medications.detail.bestand.packagingDefaultPackLabel")}
-          </label>
+        </FieldGroup>
+        <FieldGroup
+          htmlFor="packaging-default-pack"
+          label={t("medications.detail.bestand.packagingDefaultPackLabel")}
+        >
           <Input
             id="packaging-default-pack"
             type="number"
@@ -664,7 +655,7 @@ export function PackagingDialog({
           >
             {t("medications.detail.bestand.packagingDefaultPackHelper")}
           </p>
-        </div>
+        </FieldGroup>
       </form>
     </ResponsiveSheet>
   );

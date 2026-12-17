@@ -11,10 +11,11 @@ import {
   coverage,
   failedPillar,
   insufficientPillar,
-  mean,
   okPillar,
   readingSpread,
 } from "./shared";
+import { mean } from "@/lib/stats/central";
+import { NBSP } from "@/lib/format/unit-join";
 
 export const SLEEP_WINDOW_DAYS = 28;
 export const SLEEP_MIN_NIGHTS = 14;
@@ -56,7 +57,8 @@ export function computeSleepPillar(
   }
 
   const asleepValues = nights.map((night) => night.asleepMinutes);
-  const observed = mean(asleepValues);
+  // The night floor above guarantees nights here.
+  const observed = mean(asleepValues)!;
   const need = sleepNeedMinutes(input.ageYears);
   const sufficiency = scoreSufficiency(observed, need) ?? 0;
   const midpoints = nights
@@ -97,7 +99,7 @@ export function computeSleepPillar(
       observed: {
         value: Math.round(observed),
         unit: "minutes/night",
-        label: `${Math.round(observed)} min/night${regularity == null ? "" : " + regularity"}`,
+        label: `${Math.round(observed)}${NBSP}min/night${regularity == null ? "" : " + regularity"}`,
         asOf: `${latest.night}T00:00:00.000Z`,
         sources: input.sources,
       },
@@ -105,7 +107,7 @@ export function computeSleepPillar(
         kind: "guideline-band",
         low: need,
         high: null,
-        label: `at least ${need} min/night; long sleep is not penalised`,
+        label: `at least ${need}${NBSP}min/night; long sleep is not penalised`,
         source: "NSF 2015; Ai 2021; Daghlas 2019; Windred 2024",
       },
       noiseFloor,

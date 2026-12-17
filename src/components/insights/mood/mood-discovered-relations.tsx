@@ -87,6 +87,7 @@ const CHANNEL_LABEL_KEY: Record<string, string> = {
   MINDFUL_MINUTES: "measurements.typeMindfulMinutes",
   HYDRATION: "nutrients.names.water",
   CAFFEINE: "nutrients.names.caffeine",
+  ENERGY_BALANCE: "nutrients.energyBalance.title",
   ALCOHOL: "insights.mood.discovery.channel.ALCOHOL",
   WORKOUT_MINUTES: "insights.mood.discovery.channel.WORKOUT_MINUTES",
   TRAINING_LOAD: "insights.mood.discovery.channel.TRAINING_LOAD",
@@ -138,9 +139,9 @@ export function MoodDiscoveredRelations({
         <span>{t("insights.mood.discovery.subheading")}</span>
         <MoodExplainerIcon
           label={t("insights.mood.discovery.explainerLabel")}
-          detail={`${t("insights.mood.discovery.footer", {
+          detail={t("insights.mood.discovery.footer", {
             tested: pairsTested,
-          })} ${t("insights.mood.discovery.disclaimer")}`}
+          })}
         />
       </div>
       <ul className="divide-border divide-y">

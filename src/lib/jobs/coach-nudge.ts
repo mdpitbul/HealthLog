@@ -102,16 +102,22 @@ import {
   type ComposeNudgeWithAI,
   type NudgeAiTickBudget,
 } from "@/lib/jobs/coach-nudge-ai";
-import { resolveCanonicalRecovery } from "@/lib/insights/derived/recovery-resolve";
+import {
+  recoveryLadder,
+  resolveCanonicalRecovery,
+} from "@/lib/insights/derived/recovery-resolve";
 import { resolveRestMode } from "@/lib/illness/rest-mode";
 import { reconstructSleepNights } from "@/lib/analytics/sleep-night";
 import { loadUserSourcePriority } from "@/lib/rollups/measurement-read";
 import { DEFAULT_TIMEZONE } from "@/lib/tz/resolver";
+import { weightFramingPaused } from "@/lib/cycle/pregnancy-context";
 import {
   DEFAULT_HEALTH_PROFILE_AI_SECTIONS,
   type HealthProfileAiSection,
 } from "@/lib/validations/health-profile-facts";
 import { TRACKED_INTAKE_EVENT_WHERE } from "@/lib/medications/intake-tracking";
+import { mean } from "@/lib/stats/central";
+import { SLEEP_STAGE_ROW_SELECT } from "@/lib/sleep/stage-row-select";
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const SELF_CONTEXT_AI_SECTIONS = [
@@ -236,9 +242,8 @@ export interface CoachNudgeSummary {
 export function evaluateComplianceTrigger(
   rows: { takenAt: Date | null; skipped: boolean; autoMissed: boolean }[],
 ): boolean {
-  // Deliberate skips are a planned break, not a compliance problem —
-  // exclude them from both numerator and denominator (the compliance
-  // engine's own semantics).
+  // Deliberate skips are a planned break, not a compliance problem: out of
+  // both numerator and denominator (the compliance engine's semantics).
   //
   // v1.16.1 — only RESOLVED slots count toward the denominator: taken
   // rows and auto-missed rows (the hourly auto-miss cron flips a pending
@@ -320,9 +325,7 @@ export function evaluateScoreTrigger(
   ) {
     return false;
   }
-  const mean = (values: number[]) =>
-    values.reduce((sum, v) => sum + v, 0) / values.length;
-  return mean(priorValues) - mean(recentValues) >= COACH_NUDGE_SCORE_DROP;
+  return mean(priorValues)! - mean(recentValues)! >= COACH_NUDGE_SCORE_DROP;
 }
 
 /**
@@ -349,12 +352,10 @@ export function evaluateWeightTrigger(
   ) {
     return false;
   }
-  const mean = (values: number[]) =>
-    values.reduce((sum, v) => sum + v, 0) / values.length;
   const distance = (v: number) =>
     Math.max(0, range.greenMin - v, v - range.greenMax);
-  const recentDistance = distance(mean(recentValues));
-  const priorDistance = distance(mean(priorValues));
+  const recentDistance = distance(mean(recentValues)!);
+  const priorDistance = distance(mean(priorValues)!);
   return (
     recentDistance > 0 &&
     recentDistance - priorDistance >= COACH_NUDGE_WEIGHT_DRIFT_KG
@@ -534,11 +535,7 @@ export async function findTriggerForUser(
   ) =>
     getEffectiveRange(
       metric,
-      {
-        heightCm: user.heightCm,
-        dateOfBirth: user.dateOfBirth,
-        gender: user.gender,
-      },
+      user,
       (user.thresholdsJson ?? null) as ThresholdOverridesJson | null,
     ).range;
 
@@ -599,7 +596,11 @@ export async function findTriggerForUser(
       },
       select: { value: true, measuredAt: true, source: true },
     });
-    const scores = resolveCanonicalRecovery(scoreRows, user.timezone ?? null);
+    const scores = resolveCanonicalRecovery(
+      scoreRows,
+      user.timezone ?? null,
+      recoveryLadder(await loadUserSourcePriority(user.id)),
+    );
     const recent = scores
       .filter((m) => m.measuredAt >= sevenDaysAgo)
       .map((m) => m.value);
@@ -608,9 +609,9 @@ export async function findTriggerForUser(
       .map((m) => m.value);
     if (evaluateScoreTrigger(recent, prior)) return "score";
 
-    // 4) Weight weekly mean drifting away from the effective range.
+    // 4) Weight weekly mean drifting away from the effective range; never in a pregnancy.
     const weightRange = effectiveRange("WEIGHT");
-    if (weightRange) {
+    if (weightRange && !(await weightFramingPaused(prisma, user, now))) {
       const weights = await prisma.measurement.findMany({
         where: {
           userId: user.id,
@@ -656,13 +657,7 @@ export async function findTriggerForUser(
         deletedAt: null,
         measuredAt: { gte: sevenDaysAgo, lte: now },
       },
-      select: {
-        value: true,
-        measuredAt: true,
-        sleepStage: true,
-        source: true,
-        deviceType: true,
-      },
+      select: SLEEP_STAGE_ROW_SELECT,
     });
     if (sleepRows.length > 0) {
       const sourcePriority = await loadUserSourcePriority(user.id);
@@ -936,7 +931,7 @@ export async function runCoachNudgeTick(
         continue;
       }
 
-      // Gate 7 — Rest Mode pause (v1.18.1 P4). A user with an active
+      // Gate 7 — Rest Mode pause. A user with an active
       // illness episode should not be told to measure more often; the
       // cadence-nudge pauses for the duration of the episode. A chronic
       // ongoing condition alone does not pause it (#1216): it never ends, so

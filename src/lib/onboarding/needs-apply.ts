@@ -84,10 +84,17 @@ export function applyOnboardingAnswer(
         needs: { ...state.needs, medication: input.medication },
       };
     case "sources":
+      // Additive (1.50): the answer is merged into what is recorded, never
+      // replaces it. The web records the services it connected and the app
+      // records Apple Health, each from its own device, and neither may erase
+      // the other's.
       return {
         ...state,
         steps,
-        needs: { ...state.needs, sources: unique(input.sources) },
+        needs: {
+          ...state.needs,
+          sources: unique([...state.needs.sources, ...input.sources]),
+        },
       };
     case "visit":
       return { ...state, steps, needs: { ...state.needs, visit: input.visit } };
@@ -109,6 +116,10 @@ export function applyOnboardingAnswer(
               input.units.unitPreference === undefined
                 ? state.needs.units.unitPreference
                 : input.units.unitPreference,
+            timezone: input.units.timezone ?? state.needs.units.timezone,
+            medicineRegistry:
+              input.units.medicineRegistry ??
+              state.needs.units.medicineRegistry,
           },
         },
       };
@@ -133,6 +144,8 @@ export function applyOnboardingAnswer(
       };
     }
     case "confirm":
+    case "reminders":
+    case "ai":
     case "done":
       return { ...state, steps };
   }

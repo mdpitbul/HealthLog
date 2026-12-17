@@ -6,6 +6,7 @@ import { readSyncTriggerBody } from "@/lib/integrations/sync-request";
 import { resolveSyncOutcome } from "@/lib/outcome/written-outcome";
 import { syncUserWhoop } from "@/lib/whoop/sync";
 import { NextRequest } from "next/server";
+import { withDataChangeOrigin } from "@/lib/push-relay/data-changed";
 
 /**
  * Manually trigger a WHOOP sync for the current user (v1.11.0).
@@ -13,7 +14,7 @@ import { NextRequest } from "next/server";
  * Mirrors the Withings manual-sync route: incremental by default, full
  * history when `{ fullSync: true }` is posted.
  *
- * Rate-limited on both arms, matching the Fitbit / Google Health siblings.
+ * Rate-limited on both arms, matching the Google Health sibling.
  * This route and the Withings one were the two that never got a limiter, while
  * `fullSync` drives the full four-resource history walk against WHOOP's
  * per-user budget: a tight loop or a stolen native token could exhaust it and
@@ -50,6 +51,9 @@ export const POST = apiHandler(async (request: NextRequest) => {
 
   // Resolved server-side so the card and the native client cannot disagree on
   // how the same run reads.
-  const result = await syncUserWhoop(user.id, { fullSync });
+  const result = await withDataChangeOrigin(
+    request.headers.get("x-device-id"),
+    () => syncUserWhoop(user.id, { fullSync }),
+  );
   return apiSuccess({ ...resolveSyncOutcome(result), fullSync });
 });

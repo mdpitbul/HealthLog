@@ -2,15 +2,34 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 
 // Day-mean reads fold per-day aggregates in SQL; the fake folds the mocked
 // `measurement.findMany` rows with the same rules.
+// The account's HRV measure (`hrv-measure.ts`); SDNN unless a test says so.
+const hrvMeasure = vi.hoisted(() => ({
+  read: vi.fn(),
+}));
+vi.mock("@/lib/measurements/hrv-measure-read", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/lib/measurements/hrv-measure-read")
+  >()),
+  readPrimaryHrvMeasure: hrvMeasure.read,
+}));
 vi.mock("@/lib/measurements/day-aggregates", async () => ({
   readDayAggregates: (
     await import("@/lib/measurements/__tests__/fake-day-aggregates")
   ).fakeReadDayAggregates,
 }));
 
+// Dense reads fold in SQL; the fake folds the rows the mocked `findMany` serves.
+vi.mock("@/lib/measurements/dense-bucket-read", async () => {
+  const { makeFakeDenseBucketRead } =
+    await import("@/lib/measurements/__tests__/fake-dense-bucket-read");
+  const { prisma } = await import("@/lib/db");
+  return makeFakeDenseBucketRead((args) =>
+    (prisma.measurement.findMany as (a: unknown) => never)(args),
+  );
+});
 vi.mock("@/lib/db", () => ({
   prisma: {
-    measurement: { findMany: vi.fn() },
+    measurement: { findMany: vi.fn(), findFirst: vi.fn() },
     moodEntry: { findMany: vi.fn() },
     // The folded Sleep Score now reads the user's source priority for the
     // canonical writer-dedup ladder; default to no override.
@@ -47,6 +66,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   measurementFindMany.mockResolvedValue([]);
   moodFindMany.mockResolvedValue([]);
+  hrvMeasure.read.mockResolvedValue("HEART_RATE_VARIABILITY");
 });
 
 describe("scoreDeviation", () => {
@@ -109,9 +129,9 @@ describe("computeReadiness gating", () => {
     const days = (type: string, base: number) =>
       Array.from({ length: 10 }, (_, i) => ({
         value: base,
-        // 10 distinct days within May (15..24) — all valid calendar days.
+        // 10 distinct days ending today (May 24..June 2).
         measuredAt: new Date(
-          `2026-05-${String(15 + i).padStart(2, "0")}T07:00:00Z`,
+          new Date("2026-06-02T07:00:00Z").getTime() - i * 86_400_000,
         ),
         type,
       }));
@@ -133,16 +153,16 @@ describe("computeReadiness gating", () => {
     }
   });
 
-  it("renormalises over the other components for an account whose only HRV is RMSSD", async () => {
-    // Fitbit and Google Health file nightly HRV as `HRV_RMSSD` (migration
-    // 0420). Readiness stays on SDNN by design, so such an account has no
-    // HRV component: it must drop out with weight 0 and the rest carry the
-    // score, never an error and never an RMSSD value read as SDNN.
+  it("reads RMSSD as the HRV part for an account whose only HRV is RMSSD", async () => {
+    // Fitbit, Google Health, Garmin, Oura and WHOOP file nightly HRV as
+    // `HRV_RMSSD`. Readiness reads the account's one HRV measure, so such an
+    // account has an HRV part, scored against its own RMSSD baseline.
+    hrvMeasure.read.mockResolvedValue("HRV_RMSSD");
     const days = (type: string, base: number) =>
       Array.from({ length: 10 }, (_, i) => ({
         value: base,
         measuredAt: new Date(
-          `2026-05-${String(15 + i).padStart(2, "0")}T07:00:00Z`,
+          new Date("2026-06-02T07:00:00Z").getTime() - i * 86_400_000,
         ),
         type,
       }));
@@ -159,12 +179,70 @@ describe("computeReadiness gating", () => {
     expect(result.status).toBe("ok");
     if (result.status !== "ok") return;
     const hrv = result.value.components.find((c) => c.key === "hrv");
-    expect(hrv).toMatchObject({ value: null, weight: 0 });
+    expect(hrv?.value).not.toBeNull();
+    expect(hrv?.weight).toBeGreaterThan(0);
     const present = result.value.components.filter((c) => c.value !== null);
-    expect(present.map((c) => c.key).sort()).toEqual(["respiratory", "rhr"]);
-    const total = present.reduce((sum, c) => sum + c.weight, 0);
-    expect(total).toBeCloseTo(1, 10);
-    expect(Number.isFinite(result.value.score)).toBe(true);
+    expect(present.map((c) => c.key).sort()).toEqual([
+      "hrv",
+      "respiratory",
+      "rhr",
+    ]);
+    expect(result.provenance.inputs).toContain("HRV_RMSSD");
+    expect(result.provenance.inputs).not.toContain("HEART_RATE_VARIABILITY");
+  });
+
+  it("never reads SDNN when the account's measure is RMSSD", async () => {
+    // An account with both: the HRV part is RMSSD's, and no SDNN row is read.
+    hrvMeasure.read.mockResolvedValue("HRV_RMSSD");
+    const days = (type: string, base: number) =>
+      Array.from({ length: 10 }, (_, i) => ({
+        value: base,
+        measuredAt: new Date(
+          new Date("2026-06-02T07:00:00Z").getTime() - i * 86_400_000,
+        ),
+        type,
+      }));
+    measurementFindMany.mockImplementation(
+      async (args: { where: { type: unknown } }) => {
+        const type = args.where.type;
+        if (type === "RESTING_HEART_RATE") return days(type, 58);
+        if (type === "HRV_RMSSD") return days(type, 42);
+        if (type === "HEART_RATE_VARIABILITY") return days(type, 60);
+        return [];
+      },
+    );
+    const result = await computeReadiness("u1", PROFILE, { now: NOW });
+    expect(result.status).toBe("ok");
+    const readTypes = measurementFindMany.mock.calls.map(
+      ([args]) => (args as { where: { type: unknown } }).where.type,
+    );
+    expect(readTypes).toContain("HRV_RMSSD");
+    expect(readTypes).not.toContain("HEART_RATE_VARIABILITY");
+  });
+
+  it("leaves the HRV part out for an account with neither measure", async () => {
+    hrvMeasure.read.mockResolvedValue(null);
+    const days = (type: string, base: number) =>
+      Array.from({ length: 10 }, (_, i) => ({
+        value: base,
+        measuredAt: new Date(
+          new Date("2026-06-02T07:00:00Z").getTime() - i * 86_400_000,
+        ),
+        type,
+      }));
+    measurementFindMany.mockImplementation(
+      async (args: { where: { type: unknown } }) => {
+        const type = args.where.type;
+        if (type === "RESTING_HEART_RATE") return days(type, 58);
+        if (type === "RESPIRATORY_RATE") return days(type, 14);
+        return [];
+      },
+    );
+    const result = await computeReadiness("u1", PROFILE, { now: NOW });
+    expect(result.status).toBe("ok");
+    if (result.status !== "ok") return;
+    const hrv = result.value.components.find((c) => c.key === "hrv");
+    expect(hrv).toMatchObject({ value: null, weight: 0 });
   });
 
   it("reports confidence reflecting REAL history depth, not the constant window", async () => {
@@ -176,9 +254,9 @@ describe("computeReadiness gating", () => {
     const days = (type: string, base: number, count: number) =>
       Array.from({ length: count }, (_, i) => ({
         value: base,
-        // i+1 days before NOW so each row lands on a distinct prior UTC day
-        // inside the 30-day window (valid calendar dates across the month).
-        measuredAt: new Date(NOW.getTime() - (i + 1) * DAY_MS),
+        // i days before NOW so each row lands on a distinct UTC day inside
+        // the 30-day window, the newest today so the blend is fresh.
+        measuredAt: new Date(NOW.getTime() - i * DAY_MS),
         type,
       }));
     measurementFindMany.mockImplementation(

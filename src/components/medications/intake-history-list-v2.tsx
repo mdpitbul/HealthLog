@@ -67,7 +67,7 @@ import { apiGet } from "@/lib/api/api-fetch";
  *  - Paginated 25/page via the existing `?limit=&offset=` query on
  *    `GET /api/medications/[id]/intake`. The route already supports
  *    `sortBy=takenAt|scheduledFor|createdAt|source` + `sortDir=asc|desc`.
- *  - v1.4.37 W3: filters server-side with `?status=completed` so the
+ *  - v1.4.37: filters server-side with `?status=completed` so the
  *    detail-page list shows only rows the user actually actioned
  *    (taken OR skipped). The ambiguous "missed / never confirmed"
  *    rows (`takenAt IS NULL AND skipped = false`) stay hidden here
@@ -293,10 +293,8 @@ export function IntakeHistoryListV2({
         ) : events.length === 0 ? (
           <EmptyState
             variant="plain"
-            size="compact"
             icon={<History className="size-6" />}
             title={t("medications.intakeHistoryEmptyTitle")}
-            description={t("medications.intakeHistoryEmptyDescription")}
             action={
               <Button asChild size="sm">
                 <Link href="/medications">
@@ -724,7 +722,7 @@ function IntakeStatusBadge({
         className="bg-success/15 text-success gap-1 text-xs"
       >
         <Check aria-hidden="true" className="h-3 w-3" />
-        {t("medications.intakeHistoryStatusTaken")}
+        {t("medications.dose.state.taken")}
       </Badge>
     );
   }
@@ -732,7 +730,7 @@ function IntakeStatusBadge({
     return (
       <Badge variant="outline" className="text-muted-foreground gap-1 text-xs">
         <SkipForward aria-hidden="true" className="h-3 w-3" />
-        {t("medications.intakeHistoryStatusSkipped")}
+        {t("medications.dose.state.skipped")}
       </Badge>
     );
   }

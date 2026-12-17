@@ -82,7 +82,6 @@ export function BreathingScreeningCard({
       <SectionHeading
         icon={Wind}
         title={t("insights.breathingScreening.sectionTitle")}
-        subtitle={t("insights.breathingScreening.subtitle")}
       />
       <InsightSectionCard slot="breathing-screening-card">
         {classificationLabel ? (
@@ -97,7 +96,7 @@ export function BreathingScreeningCard({
         <p className="text-muted-foreground text-xs leading-snug">
           {t("insights.breathingScreening.nights", { count: data.nights })}
           {data.recentMeanIndex != null
-            ? ` · ${t("insights.breathingScreening.indexLine", {
+            ? `, ${t("insights.breathingScreening.indexLine", {
                 value: data.recentMeanIndex,
               })}`
             : ""}

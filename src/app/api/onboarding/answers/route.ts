@@ -29,6 +29,12 @@ import { parseJsonBody } from "@/lib/api/body";
 import { auditLog } from "@/lib/auth/audit";
 import { prisma, toJson } from "@/lib/db";
 import { annotate } from "@/lib/logging/context";
+import { afterIdentityFieldsChanged } from "@/lib/auth/identity-change";
+import {
+  confirmWhenNothingOwed,
+  refuseManagedRecord,
+} from "@/lib/onboarding/confirm";
+import { loadOnboardingOffers } from "@/lib/onboarding/load-offers";
 import { applyOnboardingAnswer } from "@/lib/onboarding/needs-apply";
 import { readHeldUnitPreferences } from "@/lib/onboarding/needs";
 import {
@@ -37,6 +43,7 @@ import {
   toOnboardingStateDto,
 } from "@/lib/onboarding/needs-store";
 import { checkRateLimit } from "@/lib/rate-limit";
+import { computePlan, parsePinnedPlan } from "@/lib/onboarding/wizard-steps";
 import { onboardingAnswerSchema } from "@/lib/validations/onboarding-needs";
 
 export const dynamic = "force-dynamic";
@@ -72,9 +79,18 @@ export const PATCH = apiHandler(async (request: NextRequest) => {
   if (!parsed.ok) return parsed.error;
   const answer = parsed.data;
 
+  // Checked BEFORE anything is written, as the completion route does: a
+  // refused record leaves the flow exactly where it was.
+  const managedRecordId =
+    answer.step === "confirm" ? (answer.managedRecordId ?? null) : null;
+  if (managedRecordId !== null) {
+    const refusal = await refuseManagedRecord(user.id, managedRecordId);
+    if (refusal) return refusal;
+  }
+
   const existing = await prisma.onboardingRecord.findUnique({
     where: { userId: user.id },
-    select: ONBOARDING_RECORD_SELECT,
+    select: { ...ONBOARDING_RECORD_SELECT, planJson: true },
   });
   const next = applyOnboardingAnswer(
     readOnboardingRecordState(existing),
@@ -88,7 +104,17 @@ export const PATCH = apiHandler(async (request: NextRequest) => {
   // second source of truth. What is kept beside them in `needs.units` is the
   // answer as given, so a restart can show it back without re-deriving it from
   // a column Settings may have changed since.
-  const unitData: { glucoseUnit?: string; unitPreference?: string } = {};
+  //
+  // 1.49 adds the region half of the same screen, the time zone and the
+  // medicine registry, under the same rule: the columns every reader uses are
+  // written, the answer is kept beside them, and the audit rows carry the
+  // event names of their own settings routes.
+  const unitData: {
+    glucoseUnit?: string;
+    unitPreference?: string;
+    timezone?: string;
+    medicineRegistry?: string;
+  } = {};
   if (answer.step === "units" && answer.status !== "skipped") {
     if (answer.units.glucoseUnit) {
       unitData.glucoseUnit = answer.units.glucoseUnit;
@@ -96,7 +122,22 @@ export const PATCH = apiHandler(async (request: NextRequest) => {
     if (answer.units.unitPreference) {
       unitData.unitPreference = answer.units.unitPreference;
     }
+    if (answer.units.timezone) {
+      unitData.timezone = answer.units.timezone;
+    }
+    if (answer.units.medicineRegistry) {
+      unitData.medicineRegistry = answer.units.medicineRegistry;
+    }
   }
+
+  // 1.50 — the answer to "who" pins the flow's segments, so the stepper's
+  // count holds for the rest of the flow. Not on a demo deploy, whose one
+  // account every visitor shares.
+  const offers = await loadOnboardingOffers(user.id);
+  const plan =
+    answer.step === "who" && process.env.DEMO_MODE !== "true"
+      ? computePlan(answer.recordTarget, offers.ai)
+      : null;
 
   const upsert = prisma.onboardingRecord.upsert({
     where: { userId: user.id },
@@ -108,6 +149,7 @@ export const PATCH = apiHandler(async (request: NextRequest) => {
       needsJson: toJson(next.needs),
       stepsJson: toJson(next.steps),
       firstResultJson: next.firstResult ? toJson(next.firstResult) : undefined,
+      ...(plan ? { planJson: toJson(plan) } : {}),
     },
     update: {
       needsJson: toJson(next.needs),
@@ -115,6 +157,7 @@ export const PATCH = apiHandler(async (request: NextRequest) => {
       ...(next.firstResult
         ? { firstResultJson: toJson(next.firstResult) }
         : {}),
+      ...(plan ? { planJson: toJson(plan) } : {}),
     },
     select: ONBOARDING_RECORD_SELECT,
   });
@@ -130,14 +173,75 @@ export const PATCH = apiHandler(async (request: NextRequest) => {
         ])
       : await prisma.$transaction([upsert]);
 
+  // The zone feeds caches and day grids keyed by the local day; the same
+  // refresh every writer of the zone runs, after the write it follows.
+  const timezoneChanged =
+    unitData.timezone !== undefined && unitData.timezone !== user.timezone;
+  if (timezoneChanged) {
+    await afterIdentityFieldsChanged(user.id, {
+      anthropometrics: false,
+      timezone: true,
+    });
+  }
+
   const held = readHeldUnitPreferences({
     glucoseUnit: unitData.glucoseUnit ?? user.glucoseUnit,
     unitPreference: unitData.unitPreference ?? user.unitPreference,
   });
 
-  // Both columns have a dedicated settings route that writes an audit row, and
-  // the trail should not depend on which surface the person changed them from.
-  // Same event names, so the activity panel groups them.
+  await auditRegionWrites(request, user, unitData, timezoneChanged);
+
+  annotate({
+    action: { name: "onboarding.needs.save" },
+    meta: {
+      step: answer.step,
+      status: answer.status === "skipped" ? "skipped" : "done",
+    },
+  });
+
+  // 1.50 — the last owed screen confirms the flow on the server: the
+  // questions this flow does not show are passed, the account is stamped and
+  // the module map derived, so no client orchestrates a separate confirm.
+  const confirmed = await confirmWhenNothingOwed({
+    userId: user.id,
+    accountStamped: user.onboardingCompletedAt != null,
+    held,
+    plan:
+      process.env.DEMO_MODE === "true"
+        ? ["you"]
+        : (plan ?? parsePinnedPlan(existing?.planJson ?? null)),
+    request,
+    managedRecordId,
+  });
+
+  return apiSuccess({
+    onboarding: confirmed ?? toOnboardingStateDto(written, held, offers),
+  });
+});
+
+/**
+ * The audit rows of the region and unit columns the answer wrote. Each column
+ * has a dedicated settings route that writes one, and the trail should not
+ * depend on which surface the person changed it from: same event names, so
+ * the activity panel groups them.
+ */
+async function auditRegionWrites(
+  request: NextRequest,
+  user: {
+    id: string;
+    glucoseUnit: string | null;
+    unitPreference: string | null;
+    timezone: string | null;
+    medicineRegistry: string | null;
+  },
+  unitData: {
+    glucoseUnit?: string;
+    unitPreference?: string;
+    timezone?: string;
+    medicineRegistry?: string;
+  },
+  timezoneChanged: boolean,
+): Promise<void> {
   if (unitData.glucoseUnit !== undefined) {
     await auditLog("user.glucose-unit.update", {
       userId: user.id,
@@ -161,13 +265,29 @@ export const PATCH = apiHandler(async (request: NextRequest) => {
     });
   }
 
-  annotate({
-    action: { name: "onboarding.needs.save" },
-    meta: {
-      step: answer.step,
-      status: answer.status === "skipped" ? "skipped" : "done",
-    },
-  });
-
-  return apiSuccess({ onboarding: toOnboardingStateDto(written, held) });
-});
+  if (timezoneChanged) {
+    await auditLog("user.timezone.update", {
+      userId: user.id,
+      ipAddress: getClientIp(request),
+      details: {
+        previous: user.timezone,
+        next: unitData.timezone,
+        source: "onboarding",
+      },
+    });
+  }
+  if (
+    unitData.medicineRegistry !== undefined &&
+    unitData.medicineRegistry !== user.medicineRegistry
+  ) {
+    await auditLog("user.medicine-registry.update", {
+      userId: user.id,
+      ipAddress: getClientIp(request),
+      details: {
+        previous: user.medicineRegistry,
+        next: unitData.medicineRegistry,
+        source: "onboarding",
+      },
+    });
+  }
+}

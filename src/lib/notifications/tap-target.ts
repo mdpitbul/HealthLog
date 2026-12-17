@@ -28,6 +28,7 @@ import type {
   NotificationPayload,
   SentEventType,
 } from "@/lib/notifications/types";
+import { CARE_WIRE_PATH } from "@/lib/encounters/visit-links";
 import { isManagedGuardianDelivery } from "@/lib/notifications/managed-delivery";
 
 /**
@@ -47,12 +48,21 @@ export const NOTIFICATION_TAP_PATHS: Record<SentEventType, string | null> = {
   CYCLE_FERTILE_SOON: "/cycle",
   COACH_NUDGE: "/coach",
   MEDICATION_LOW_STOCK: "/medications",
-  MEASUREMENT_REMINDER: "/checkups",
+  // The wire spelling of the care page (`visit-links.ts` says when it changes).
+  MEASUREMENT_REMINDER: CARE_WIRE_PATH,
   MEDICATION_INTAKE_SYNC: null,
+  MEDICATION_INTAKE_RECORDED: "/medications",
   SECURITY_ALERT: "/settings/security",
   DAILY_BRIEFING: "/",
   SHARED_RECORD_INTAKE: "/medications",
   BACKUP_HEALTH: "/admin/backups",
+  SEIZURE_CLUSTER: "/seizures",
+  // The health-status card on the Insights overview shows the shift.
+  MEASUREMENT_ANOMALY: "/insights",
+  // The source's own card (`#apple-health`, `#garmin`, …) rides `metadata.url`.
+  SYNC_STALLED: "/settings/integrations",
+  // The card's Wallet section; the app opens its add-pass sheet instead.
+  EMERGENCY_CARD_WALLET_READY: "/emergency-card#wallet",
 };
 
 const MAX_PATH_LENGTH = 512;

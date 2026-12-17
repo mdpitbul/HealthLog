@@ -114,3 +114,29 @@ Visit search covers doctor, specialty, clinic, diagnoses, reason and outcome.
 The shared lab-style date filter includes both boundary dates in the profile's
 timezone. Search and dates combine, preserve list ordering, and clear through their
 own controls. No extra reset button or categorical dropdowns are added.
+
+## Upstream v1.50.1 integration
+
+The fork now builds v1.50.1 plus the document-to-visit extension. The official
+/care navigation, treatment series, imaging, local OCR, reader isolation and
+provider-task policies stay in place. The visit reader still sends the original
+page images to the selected document model, retaining a bounded 300 dpi / 3200 px,
+JPEG 95 mode for handwriting. Local OCR does not replace that vision read.
+
+The deployed migration `0499_document_visit_drafts` keeps its exact name and SQL.
+Upstream later introduced the independent `0499_user_nutrient_targets`; Prisma
+identifies migrations by their full names. The prefix guard excludes only our
+already-deployed migration, leaving every other duplicate-prefix check intact.
+Do not rename the existing ledger entry or reset the database during this update.
+
+Source-size baseline increases are limited to two lines in the existing encounter
+PATCH handler (legacy note cleanup), one line in the document detail sheet (the
+original preview URL), and nine lines in the day reader (encrypted metadata and
+legacy notes). The new date control and link options are extracted into small
+components/helpers to keep the form and record-links functions below the cap.
+
+Before changing the test app, stop its worker along with it, save a PostgreSQL dump
+and a fingerprint of visit notes, clinical metadata, original files and drafts.
+Keep the previous image and the matching dump: reverting across this upstream
+schema update requires restoring that dump. Allow 120 seconds for a clean stop.
+The main installation is independent and is not part of this deployment.

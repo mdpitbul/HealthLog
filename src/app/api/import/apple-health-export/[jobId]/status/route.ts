@@ -2,8 +2,7 @@
  * `GET /api/import/apple-health-export/[jobId]/status` — polling
  * endpoint for an in-flight Apple Health import.
  *
- * Returns the canonical `ImportJobStatusResponse` envelope (§8 of
- * `.planning/research/v1434-r-1-xml-import.md`). The polling cadence
+ * Returns the canonical `ImportJobStatusResponse` envelope. The polling cadence
  * the iOS client uses:
  *   - every 2 s while `queued | unpacking | parsing | upserting`
  *   - every 30 s once `done | failed` (last-known state is fine)
@@ -16,6 +15,7 @@ import type { NextRequest } from "next/server";
 import { prisma } from "@/lib/db";
 import { apiHandler, requireAuth } from "@/lib/api-handler";
 import { apiError, apiSuccess } from "@/lib/api-response";
+import { FHIR_LAB_IMPORT_REASONS } from "@/lib/labs/fhir-import/types";
 import { annotate } from "@/lib/logging/context";
 
 export const dynamic = "force-dynamic";
@@ -46,10 +46,12 @@ function privacySafeResult(
   value: Record<string, unknown> | null,
 ): Record<string, unknown> | null {
   if (!value) return null;
-  const ecg =
-    typeof value.ecg === "object" && value.ecg !== null
-      ? (value.ecg as Record<string, unknown>)
+  const block = (key: "ecg" | "labs"): Record<string, unknown> =>
+    typeof value[key] === "object" && value[key] !== null
+      ? (value[key] as Record<string, unknown>)
       : {};
+  const ecg = block("ecg");
+  const labs = block("labs");
   return {
     ...value,
     ecg: {
@@ -59,7 +61,31 @@ function privacySafeResult(
       skipped: boundedCount(ecg.skipped),
       failed: boundedCount(ecg.failed),
     },
+    labs: {
+      discovered: boundedCount(labs.discovered),
+      imported: boundedCount(labs.imported),
+      duplicate: boundedCount(labs.duplicate),
+      skipped: boundedCount(labs.skipped),
+      failed: boundedCount(labs.failed),
+      markersCreated: boundedCount(labs.markersCreated),
+      reasons: labReasons(labs.reasons),
+    },
   };
+}
+
+/**
+ * The skipped and failed lab results by reason: only the closed reasons, each
+ * a bounded positive count, so nothing else a stored result might hold is
+ * served.
+ */
+function labReasons(value: unknown): Partial<Record<string, number>> {
+  const out: Partial<Record<string, number>> = {};
+  if (typeof value !== "object" || value === null) return out;
+  for (const reason of FHIR_LAB_IMPORT_REASONS) {
+    const count = boundedCount((value as Record<string, unknown>)[reason]);
+    if (count > 0) out[reason] = count;
+  }
+  return out;
 }
 
 export const GET = apiHandler(

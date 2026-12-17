@@ -159,7 +159,7 @@ beforeEach(() => {
   });
   (prisma.moodEntry.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
   vi.mocked(readRestingPulseProxy).mockResolvedValue([]);
-  // The resting-pulse pairing (M-CS2) reads RESTING_HEART_RATE rows straight
+  // The resting-pulse pairing reads RESTING_HEART_RATE rows straight
   // from the measurement table (the raw-PULSE proxy is mocked above).
   (prisma.measurement.findMany as ReturnType<typeof vi.fn>).mockResolvedValue(
     [],
@@ -322,7 +322,11 @@ describe("GET /api/insights/comprehensive — envelope shape", () => {
     const res = await callGet(makeReq());
     const body = (await res.json()) as { data: { hasProvider: boolean } };
     expect(body.data.hasProvider).toBe(true);
-    expect(probeProviderPresence).toHaveBeenCalledWith("user-comp-1");
+    expect(probeProviderPresence).toHaveBeenCalledWith(
+      "user-comp-1",
+      "text",
+      "briefing",
+    );
   });
 
   it("computes BMI from aggregate WEIGHT.latest and user heightCm", async () => {

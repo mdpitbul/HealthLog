@@ -9,7 +9,6 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
-import { formatDate, formatDateTime } from "@/lib/format";
 import type { Formatters } from "@/lib/format-locale";
 import { SettingsCard } from "@/components/settings/settings-card";
 import { SettingsCardHeader } from "@/components/settings/_card-header";
@@ -132,7 +131,7 @@ function formatTokenName(name: string, fmt: Formatters): string {
   // `fmt.dateTime` emits "05.05.2026, 21:46" — strip the comma so the
   // suffix reads as a single date+time chunk.
   const stamp = fmt.dateTime(d).replace(",", "");
-  const formatted = `${prefix} · ${stamp}`;
+  const formatted = `${prefix}, ${stamp}`;
   return rest && rest.trim() ? `${formatted} ${rest.trim()}` : formatted;
 }
 
@@ -154,11 +153,7 @@ export function ApiTokenOverviewSection() {
 
   return (
     <SettingsCard className="overflow-hidden">
-      <SettingsCardHeader
-        icon={Key}
-        title={t("admin.apiTokens")}
-        description={t("admin.apiTokensDescription")}
-      />
+      <SettingsCardHeader icon={Key} title={t("admin.apiTokens")} />
 
       <div>
         {isLoading ? (
@@ -169,11 +164,7 @@ export function ApiTokenOverviewSection() {
           // v1.4.15: empty state explains where tokens come
           // from (native client sign-in / Settings → Account) so a
           // fresh admin doesn't think they need to create them here.
-          <EmptyState
-            icon={<Key className="size-6" />}
-            title={t("admin.tokensEmptyTitle")}
-            description={t("admin.tokensEmptyDescription")}
-          />
+          <EmptyState variant="plain" title={t("admin.tokensEmptyTitle")} />
         ) : (
           <>
             {/* Desktop table — verbatim layout for md+. The wrapping
@@ -188,12 +179,12 @@ export function ApiTokenOverviewSection() {
             <div className="relative hidden overflow-x-auto md:block">
               <table className="w-full table-fixed text-sm">
                 <colgroup>
-                  <col className="w-[18%]" />
-                  <col className="w-[28%]" />
-                  <col className="w-[24%]" />
+                  <col className="w-[17%]" />
+                  <col className="w-[26%]" />
+                  <col className="w-[22%]" />
                   <col className="w-[10%]" />
+                  <col className="w-[13%]" />
                   <col className="w-[12%]" />
-                  <col className="w-[8%]" />
                 </colgroup>
                 <thead>
                   <tr className="text-muted-foreground border-b text-xs">
@@ -255,7 +246,7 @@ export function ApiTokenOverviewSection() {
                         </td>
                         {/* v1.4.22 (5th attempt) — drop
                             `whitespace-nowrap` on the date cells. The
-                            v1.4.19 A7 probe confirmed `formatDateTime`
+                            v1.4.19 probe confirmed `formatDateTime`
                             renders "05.05.2026, 21:46" (~110px) which
                             exceeds the 12% `<col>` allotment (~84px on
                             a 700px content area); `whitespace-nowrap`
@@ -268,11 +259,11 @@ export function ApiTokenOverviewSection() {
                             one row of height but eliminates the bar. */}
                         <td className="text-muted-foreground px-3 py-2 text-right text-xs">
                           {token.lastUsedAt
-                            ? formatDateTime(token.lastUsedAt)
+                            ? fmt.dateTime(token.lastUsedAt)
                             : t("admin.tokenNeverUsed")}
                         </td>
                         <td className="text-muted-foreground px-3 py-2 text-right text-xs">
-                          {formatDate(token.createdAt)}
+                          {fmt.date(token.createdAt)}
                         </td>
                       </tr>
                     );
@@ -331,11 +322,11 @@ export function ApiTokenOverviewSection() {
                       <p className="text-muted-foreground mt-2 text-xs">
                         {t("admin.tokenLastUsed")}:{" "}
                         {token.lastUsedAt
-                          ? formatDateTime(token.lastUsedAt)
+                          ? fmt.dateTime(token.lastUsedAt)
                           : t("admin.tokenNeverUsed")}
                       </p>
                       <p className="text-muted-foreground text-xs">
-                        {t("admin.tokenCreated")}: {formatDate(token.createdAt)}
+                        {t("admin.tokenCreated")}: {fmt.date(token.createdAt)}
                       </p>
                     </li>
                   </ListRow>

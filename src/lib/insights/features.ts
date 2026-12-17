@@ -3,16 +3,11 @@
  * Extracts aggregated health metrics from the database.
  * No raw timestamps or exact values are sent in aggregated mode.
  */
+import { weightTargetFor } from "@/lib/cycle/pregnancy-context";
+import { ageInYears } from "@/lib/tz/date-only";
 import { prisma } from "@/lib/db";
 import { summarize } from "@/lib/analytics/trends";
 import type { DataPoint } from "@/lib/analytics/trends";
-import {
-  buildComplianceMedicationContext,
-  COURSES_COMPLIANCE_SELECT,
-  calculateCompliance,
-  lastNonSkippedTakenAt,
-  SCHEDULE_COMPLIANCE_SELECT,
-} from "@/lib/analytics/compliance";
 import { resolveUserTimezone } from "@/lib/tz/resolver";
 import {
   DEFAULT_TIMEZONE,
@@ -27,15 +22,13 @@ import { computeContextMoodComparison } from "@/lib/insights/mood-context-crosst
 import { readMoodPrognosis } from "@/lib/analytics/mood-prognosis/read";
 import { MOOD_DIMENSIONS } from "@/lib/mood/dimensions";
 import { getServerTranslator } from "@/lib/i18n/server-translator";
-import {
-  reconstructSleepNights,
-  type SleepStageRow,
-} from "@/lib/analytics/sleep-night";
+import { reconstructSleepNights } from "@/lib/analytics/sleep-night";
 import { loadUserSourcePriority } from "@/lib/rollups/measurement-read";
 import { isBpReadingInTarget } from "@/lib/analytics/bp-in-target";
 import { READING_SPREAD } from "@/lib/stats/spread";
 import {
   avgInWindow,
+  laterDate,
   roundedSpread,
   toDataPoints,
 } from "@/lib/insights/feature-window";
@@ -44,8 +37,6 @@ import {
   significantPearsonCorrelation,
   type CorrelationResult,
 } from "@/lib/analytics/correlations";
-import { getMedicationCategories } from "@/lib/medication-category";
-import { sanitizeForPrompt } from "@/lib/insights/sanitize";
 import {
   readAllTimeExtremes,
   readBucketedSeries,
@@ -56,6 +47,7 @@ import {
 } from "@/lib/insights/feature-blocks";
 import {
   computeHistoricalComparison,
+  canonicalSignalRows,
   computeSignalsOfDay,
   type SignalOfDay,
 } from "@/lib/insights/signals-of-day";
@@ -63,25 +55,23 @@ import type {
   MeasurementType,
   RollupGranularity,
 } from "@/generated/prisma/client";
-
 import {
-  resolveEffectiveBpTargets,
-  resolveWeightTargetOverride,
-} from "@/lib/analytics/effective-range";
+  readLiveMeasurementSpan,
+  readNewestRowsPerType,
+} from "@/lib/measurements/newest-per-type";
+
+import { resolveEffectiveBpTargets } from "@/lib/analytics/effective-range";
 import {
   buildWeightTargetFeature,
   type WeightTargetFeature,
 } from "@/lib/targets/weight-trend";
-import { TRACKED_INTAKE_WHERE } from "@/lib/medications/intake-tracking";
+import { bmiOf } from "@/lib/analytics/classifications";
+import { readMedicationFeatures } from "@/lib/insights/feature-medications";
 // The briefing read blocks and the signals-of-day builder moved to
 // sibling modules; re-exported so every existing call site keeps
 // importing from here.
 export * from "@/lib/insights/feature-blocks";
 export * from "@/lib/insights/signals-of-day";
-
-/** Max chars of the free-text medication name / dose that may enter the Coach prompt. */
-const MED_NAME_MAX_CHARS = 60;
-const MED_DOSE_MAX_CHARS = 40;
 
 interface DataCoverage {
   count: number;
@@ -239,10 +229,6 @@ async function buildMoodDimensionFeatures(
  * Bounded: the same 90-day window the dimensions use, and the comparison's own
  * cap on how many rows survive.
  */
-/** The later of `date` and an optional floor. */
-function laterDate(date: Date, floor: Date | null): Date {
-  return floor !== null && floor.getTime() > date.getTime() ? floor : date;
-}
 
 async function buildMoodContextBlock(
   userId: string,
@@ -705,7 +691,9 @@ export interface AggregatedFeatures {
   context: {
     heightCm: number | null;
     hasBpTargets: boolean;
+    /** Readings the blocks were built from (capped per type). */
     totalMeasurements: number;
+    /** First to last reading of any type inside the window. */
     dataSpanDays: number;
     oldestMeasurementDaysAgo: number | null;
     newestMeasurementDaysAgo: number | null;
@@ -1041,11 +1029,11 @@ async function readMoodFeature(
 
 /**
  * v1.25 — newest-first row cap on the bulk measurement read in
- * `extractFeatures`. Mirrors the Coach snapshot's `SNAPSHOT_MEASUREMENT_ROW_CAP`
- * (6000): the prompt / insights aggregates only ever fold this read into a
- * bounded set of summaries, so a year of dense PULSE / glucose rows is wasted
- * I/O on the shared pool for a heavy-data tenant. Full-history extremes come
- * from `readAllTimeExtremes`, not this read, so the cap stays correct.
+ * `extractFeatures`: the aggregates fold it into a bounded set of summaries,
+ * so a year of dense PULSE / glucose rows is wasted I/O. It applies to each
+ * type on its own (#1398): shared across types, a dense stream filled it
+ * within hours and every sparse type fell out of the read. Worst case: this
+ * times the 12 `FEATURE_ROW_TYPES`, 72,000 rows.
  */
 const FEATURE_MEASUREMENT_ROW_CAP = 6000;
 
@@ -1054,6 +1042,22 @@ const FEATURE_MEASUREMENT_ROW_CAP = 6000;
  * Each is built from exactly the reads the full extraction runs for it.
  */
 export type ScopedFeatureBlock = "weight" | "bloodPressure" | "pulse" | "mood";
+
+/** The types the blocks and the signals of the day read; nothing else is. */
+const FEATURE_ROW_TYPES: readonly MeasurementType[] = [
+  "WEIGHT",
+  "BLOOD_PRESSURE_SYS",
+  "BLOOD_PRESSURE_DIA",
+  "PULSE",
+  "BODY_FAT",
+  "GRIP_STRENGTH",
+  "WAIST_CIRCUMFERENCE",
+  "PAIN_NRS",
+  "SLEEP_DURATION",
+  "ACTIVITY_STEPS",
+  "BLOOD_GLUCOSE",
+  "RESTING_HEART_RATE",
+];
 
 const SCOPED_BLOCK_TYPES: Readonly<
   Record<ScopedFeatureBlock, readonly MeasurementType[]>
@@ -1071,9 +1075,10 @@ export async function extractFeatures(
     sinceDays?: number;
     /**
      * Build only these blocks (plus `context`) and return. Each block is
-     * identical to the one the full extraction builds: the bulk read keeps its
-     * all-type newest-first cap, so the rows a block sees do not change. Used
-     * by the single-metric Coach read, which reads one block and nothing else.
+     * identical to the one the full extraction builds: the bulk read caps
+     * each type on its own, so reading only the requested blocks' types
+     * leaves every one of them with the rows the full read gives it. Used by
+     * the single-metric Coach read, which reads one block and nothing else.
      */
     only?: ReadonlySet<ScopedFeatureBlock>;
     /**
@@ -1100,6 +1105,8 @@ export async function extractFeatures(
       dateOfBirth: true,
       gender: true,
       thresholdsJson: true,
+      timezone: true,
+      sourcePriorityJson: true,
     },
   });
 
@@ -1116,41 +1123,21 @@ export async function extractFeatures(
     typeof sinceDays === "number" && sinceDays > 0
       ? new Date(now - sinceDays * 24 * 60 * 60 * 1000)
       : null;
-  // v1.25 — newest-first cap on the bulk feature read, mirroring the Coach
-  // snapshot (`SNAPSHOT_MEASUREMENT_ROW_CAP`). Callers pass windows of 365-400
-  // days, and PULSE / glucose are 200k-row-class types, so an uncapped read
-  // pulled hundreds of thousands of rows per Coach turn and nightly briefing
-  // only to fold them into a handful of summaries. Read newest-first, cap, then
-  // reverse so every downstream consumer (`byType`, `summarize`, BP pairing,
-  // sleep reconstruction, oldest/newest span) still sees ascending order. The
-  // cap is safe even unbounded: the genuine all-time extremes are sourced
-  // separately via `readAllTimeExtremes` on the bounded branch, so capping only
-  // sheds the deepest rows of the bulk read and never relabels an extreme.
-  const measurements = !needsMeasurementRows
-    ? []
-    : await prisma.measurement
-        .findMany({
-          where: sinceCutoff
-            ? { userId, measuredAt: { gte: sinceCutoff }, deletedAt: null }
-            : { userId, deletedAt: null },
-          orderBy: { measuredAt: "desc" },
-          take: FEATURE_MEASUREMENT_ROW_CAP,
-          // Project only the columns every downstream consumer reads (`byType`,
-          // `summarize`, BP pairing, and `reconstructSleepNights`'s `SleepStageRow`).
-          // The PULSE / glucose windows are 200k-row-class; pulling every column
-          // (notes, externalId, …) is pure wasted I/O on the shared Prisma pool.
-          select: {
-            type: true,
-            value: true,
-            measuredAt: true,
-            sleepStage: true,
-            source: true,
-            deviceType: true,
-          },
-        })
-        // Restore ascending order so order-sensitive consumers (oldest/newest span,
-        // BP pairing, sleep reconstruction) see the same shape as before the cap.
-        .then((rows) => rows.reverse());
+  // Newest-first, capped per type (`FEATURE_MEASUREMENT_ROW_CAP`), oldest
+  // first on return. A scoped read asks for its blocks' types only and each
+  // gets the rows the full read gives it. The all-time extremes come from
+  // `readAllTimeExtremes`, so the cap never relabels an extreme.
+  const rowTypes = only ? allTimeTypes : FEATURE_ROW_TYPES;
+  const [measurements, span] = !needsMeasurementRows
+    ? [[], { oldest: null, newest: null }]
+    : await Promise.all([
+        readNewestRowsPerType(userId, rowTypes, {
+          perTypeCap: FEATURE_MEASUREMENT_ROW_CAP,
+          since: sinceCutoff,
+        }).then((read) => read.rows),
+        // The account's span, any type; capped rows shrink it to hours.
+        readLiveMeasurementSpan(userId, sinceCutoff),
+      ]);
 
   // v1.18.11 — when the bulk read is bounded to a recent window, the
   // windowed `summarize()` no longer covers the full history, so the `allTime*`
@@ -1180,12 +1167,8 @@ export async function extractFeatures(
     user && resolveEffectiveBpTargets(user, user.thresholdsJson);
 
   // Compute overall data span
-  const oldestMeasurement =
-    measurements.length > 0 ? measurements[0].measuredAt : null;
-  const newestMeasurement =
-    measurements.length > 0
-      ? measurements[measurements.length - 1].measuredAt
-      : null;
+  const oldestMeasurement = span.oldest;
+  const newestMeasurement = span.newest;
   const overallSpanDays =
     oldestMeasurement && newestMeasurement
       ? Math.round(
@@ -1195,16 +1178,10 @@ export async function extractFeatures(
       : 0;
 
   // Compute age
-  let ageYears: number | null = null;
-  if (user?.dateOfBirth) {
-    const dob = user.dateOfBirth;
-    const today = new Date();
-    ageYears = today.getFullYear() - dob.getFullYear();
-    const monthDiff = today.getMonth() - dob.getMonth();
-    if (monthDiff < 0 || (monthDiff === 0 && today.getDate() < dob.getDate())) {
-      ageYears--;
-    }
-  }
+  const ageYears = ageInYears(
+    user?.dateOfBirth,
+    user?.timezone ?? DEFAULT_TIMEZONE,
+  );
 
   const features: AggregatedFeatures = {
     context: {
@@ -1233,7 +1210,7 @@ export async function extractFeatures(
     const summary = summarize(toDataPoints(weightData));
     const bmi =
       user?.heightCm && summary.latest
-        ? parseFloat((summary.latest / (user.heightCm / 100) ** 2).toFixed(1))
+        ? parseFloat(bmiOf(summary.latest, user.heightCm).toFixed(1))
         : null;
 
     features.weight = {
@@ -1264,7 +1241,7 @@ export async function extractFeatures(
       coverage: computeCoverage(weightData, now),
     };
     const weightTarget = buildWeightTargetFeature(
-      resolveWeightTargetOverride(user?.thresholdsJson),
+      (await weightTargetFor(prisma, userId, user)).target,
       { avg7: summary.avg7, latest: summary.latest },
     );
     if (weightTarget) features.weight.target = weightTarget;
@@ -1484,7 +1461,7 @@ export async function extractFeatures(
       loadUserSourcePriority(userId),
     ]);
     const sleepNights = reconstructSleepNights(
-      sleepData as unknown as SleepStageRow[],
+      sleepData,
       sleepTz,
       sleepPriority,
     ).filter((n) => n.asleepMinutes > 0);
@@ -1657,131 +1634,18 @@ export async function extractFeatures(
     );
   }
 
-  // Medications
-  const medications = await prisma.medication.findMany({
-    // v1.16.11 — as-needed (PRN) medications never surface a compliance
-    // rate (no expected doses), so the insight features exclude them.
-    where: { userId, active: true, asNeeded: false, ...TRACKED_INTAKE_WHERE },
-    // v1.15.20 — schedules through the shared compliance select so the
-    // configured per-dose windows reach this surface like every other.
-    include: {
-      schedules: { select: SCHEDULE_COMPLIANCE_SELECT },
-      // v1.16.3 — archived schedule eras for era-aware compliance.
-      scheduleRevisions: { orderBy: [{ validFrom: "asc" }, { id: "asc" }] },
-      // v1.25 — pause eras so paused days drop out of the denominator.
-      pauseEras: { select: { pausedAt: true, resumedAt: true } },
-      // v1.40 (#1024) — the courses, so a gap between two expects nothing.
-      courses: COURSES_COMPLIANCE_SELECT,
-    },
-  });
+  const medicationFeatures = await readMedicationFeatures(userId, historyFloor);
+  if (medicationFeatures) features.medications = medicationFeatures;
 
-  if (medications.length > 0) {
-    const categoryMap = await getMedicationCategories(
-      medications.map((med) => med.id),
-    );
-
-    // Single batched fetch + in-memory grouping replaces the per-medication
-    // findMany loop. Same shape as the v1.3.0 fix to /api/insights/comprehensive
-    // (the previous N+1 the v3 audit closed). 90 days is the longest window
-    // calculateCompliance uses below, so we don't need the full intake history.
-    const ninetyDaysAgo = laterDate(
-      new Date(Date.now() - 90 * 86_400_000),
-      historyFloor,
-    );
-    const allEvents = await prisma.medicationIntakeEvent.findMany({
-      where: {
-        userId,
-        // v1.7.0 sync — exclude tombstoned rows.
-        deletedAt: null,
-        medicationId: { in: medications.map((med) => med.id) },
-        scheduledFor: { gte: ninetyDaysAgo },
-      },
-      orderBy: [{ scheduledFor: "desc" }, { id: "desc" }],
-      select: {
-        medicationId: true,
-        takenAt: true,
-        skipped: true,
-        scheduledFor: true,
-      },
-    });
-
-    const eventsByMed = new Map<
-      string,
-      { takenAt: Date | null; skipped: boolean; scheduledFor: Date }[]
-    >();
-    for (const e of allEvents) {
-      const list = eventsByMed.get(e.medicationId) ?? [];
-      list.push({
-        takenAt: e.takenAt,
-        skipped: e.skipped,
-        scheduledFor: e.scheduledFor,
-      });
-      eventsByMed.set(e.medicationId, list);
-    }
-
-    // v1.7.0 — resolve the user timezone once so every
-    // per-med compliance call can route its denominator through the
-    // canonical engine (RRULE / rolling / one-shot / PRN / cyclic).
-    const userTz = await resolveUserTimezone(userId);
-
-    features.medications = medications.map((med) => {
-      const mapped = eventsByMed.get(med.id) ?? [];
-      const medicationContext = buildComplianceMedicationContext(
-        med,
-        lastNonSkippedTakenAt(mapped),
-        userTz,
-      );
-      const c7 = calculateCompliance(mapped, med.schedules, 7, med.createdAt, {
-        medicationContext,
-      });
-      const c30 = calculateCompliance(
-        mapped,
-        med.schedules,
-        30,
-        med.createdAt,
-        {
-          medicationContext,
-        },
-      );
-      const c90 = calculateCompliance(
-        mapped,
-        med.schedules,
-        90,
-        med.createdAt,
-        {
-          medicationContext,
-        },
-      );
-
-      return {
-        // v1.30.25 — `name` / `dose` are free text and this struct lands in
-        // the Coach SNAPSHOT as `medications`. The category is resolved from
-        // `med.id` above, so sanitising the label cannot change any
-        // classification. Found by the snapshot free-text guard once its file
-        // list was derived from the import graph instead of hardcoded.
-        name: sanitizeForPrompt(med.name, MED_NAME_MAX_CHARS),
-        dose: sanitizeForPrompt(med.dose, MED_DOSE_MAX_CHARS),
-        category: categoryMap[med.id] ?? "OTHER",
-        compliance7: c7.rate,
-        compliance30: c30.rate,
-        compliance90: c90.rate,
-        streak: c30.streak,
-        missedLast7: c7.missed,
-      };
-    });
-  }
-
-  // v1.18.7 — present-focused "Signals of the day". Computed from the
-  // in-memory measurement set (no extra DB round-trip). Lands inside the
-  // compacted features payload, so it feeds both the briefing prompt AND the
-  // content-hash gate — a fresh daily signal forces the briefing to refresh.
-  // Each signal is a statement about today, which is a calendar day in the
-  // reader's own zone, so the zone is resolved for every account here, not
-  // only for the ones with pulse.
+  // v1.18.7 — "Signals of the day", from the in-memory rows; they feed the
+  // briefing prompt and the content-hash gate. Today is the reader's own
+  // calendar day, and each day reads its ladder-winning source, as the
+  // metric page does (`canonicalSignalRows`).
+  const signalTz = await resolveUserTimezone(userId);
   const signalsOfDay = computeSignalsOfDay(
-    byType,
+    canonicalSignalRows(byType, user?.sourcePriorityJson ?? null, signalTz),
     now,
-    await resolveUserTimezone(userId),
+    signalTz,
   );
   if (signalsOfDay.length > 0) {
     features.signalsOfDay = signalsOfDay;

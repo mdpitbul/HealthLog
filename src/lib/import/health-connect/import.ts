@@ -5,9 +5,8 @@
  * reads it (`reader.ts`), maps each record (`mapper.ts`) and writes HealthLog
  * rows under source `HEALTH_CONNECT`. Everything is bounded: the SQLite side
  * is walked in batches of 500 and aggregated in SQL, and every write is a
- * batch of at most 500 rows, so the heap holds one batch and a handful of
- * small per-import maps (apps, devices, sleep and exercise sessions), never a
- * table.
+ * batch of at most 500 rows, so the heap holds one batch and a few small
+ * per-import maps (apps, devices, sleep and exercise sessions), never a table.
  *
  * What becomes what:
  *   - Spot readings (weight, body fat, lean mass, blood pressure as two rows,
@@ -47,35 +46,13 @@
 import { importValue } from "@/lib/integrations/import-value";
 import type {
   FlowLevel,
-  GlucoseContext,
   MeasurementType,
-  Prisma,
   PrismaClient,
-  SleepStage,
 } from "@/generated/prisma/client";
-import { insertNewMeasurementRows } from "@/lib/export/measurement-bulk-insert";
-import {
-  measuredAtMatch,
-  MEASURED_AT_TOLERANCE_MS,
-  valuesMatch,
-} from "@/lib/measurements/cross-source-merge";
-import { reconcileExternalMeasurement } from "@/lib/measurements/reconcile-external-measurement";
-import {
-  FOLDED_WINDOW_REASON,
-  findFoldedWindowDuplicates,
-  isFoldedWindowCandidate,
-  loadFoldTimezone,
-} from "@/lib/measurements/folded-window";
-import {
-  canonicalDailyTimestamp,
-  foldBoundary,
-} from "@/lib/measurements/consolidation-tz";
-import { validateMeasurementRange } from "@/lib/validations/measurement";
+import { FOLDED_WINDOW_REASON } from "@/lib/measurements/folded-window";
+import { foldBoundary } from "@/lib/measurements/consolidation-tz";
 import { isModuleEnabled } from "@/lib/modules/gate";
 import { isCycleAvailableForUser } from "@/lib/cycle/gate";
-import { upsertCycleDayLog } from "@/lib/cycle/day-log-write";
-import { NUTRIENT_CATALOG, type NutrientCode } from "@/lib/nutrients/catalog";
-
 import {
   hcInt,
   hcNumber,
@@ -88,36 +65,42 @@ import {
   AppRanking,
   DAILY_SUM_SPECS,
   HC_CATEGORY,
-  HYDRATION_ML_PER_LITRE,
+  hcHydrationMl,
   INSTANT_OPTIONAL_COLUMNS,
   INSTANT_SPECS,
-  NUTRITION_COLUMNS,
   dayKeyFromEpochDay,
-  deviceClassFromHc,
-  hcDailyStatsExternalId,
+  hcFlowLevel,
+  hcPeriodEpochDays,
+  isHeavierFlow,
   hcExternalId,
   hcHourlyPulseExternalId,
-  hcUnit,
-  mapHealthConnectSportType,
+  HC_RAW_PULSE_WINDOW_MS,
 } from "./mapper";
+import {
+  HealthConnectSink,
+  roundPendingRow,
+  type PendingRow,
+  type RowOutcome,
+} from "./sink";
 import {
   isKnownSleepStage,
   mapHealthConnectSleepStage,
 } from "./sleep-stage-map";
 import { packagesToSkip, type DirectIntegration } from "./skip-packages";
+import { HcDeviceLookup } from "./devices";
+import { HcCycleWriter } from "./cycle-days";
+import { ownRecord } from "@/lib/own-key";
+import { importHealthConnectMeals } from "./meals";
+import {
+  refreshHealthConnectDayTotals,
+  writeHealthConnectDayTotals,
+  type HcDayTotal,
+} from "@/lib/nutrition/meals/day-totals";
 
-const SOURCE = "HEALTH_CONNECT" as const;
 const HOUR_MS = 3_600_000;
-const DAY_MS = 86_400_000;
-
-/** Heart-rate samples newer than this stay per-sample; older ones fold. */
-export const HC_RAW_PULSE_WINDOW_MS = 90 * DAY_MS;
 
 /** Rows written per statement batch. */
 const WRITE_BATCH = 500;
-
-/** A period longer than this many days is clipped, not trusted. */
-const MAX_PERIOD_DAYS = 15;
 
 /** Per-type outcome counts. */
 export interface HealthConnectTypeStat {
@@ -187,19 +170,6 @@ export interface ImportHealthConnectOptions {
   onProgress?: (snapshot: HealthConnectImportProgress) => Promise<void>;
 }
 
-/** One measurement on its way to the table. */
-interface PendingRow {
-  type: MeasurementType;
-  value: number;
-  valueMin?: number | null;
-  valueMax?: number | null;
-  measuredAt: Date;
-  externalId: string;
-  sleepStage: SleepStage | null;
-  glucoseContext?: GlucoseContext | null;
-  deviceType: string | null;
-}
-
 /**
  * Read `dbPath` and write it for `userId`. Throws `HealthConnectImportError`
  * for a file it refuses; any other throw is a database failure part-way, and
@@ -210,13 +180,13 @@ export async function importHealthConnectExport(
   options: ImportHealthConnectOptions,
 ): Promise<HealthConnectImportResult> {
   const startedAt = Date.now();
-  const hc = openHealthConnectDb(options.dbPath);
+  const hc = await openHealthConnectDb(options.dbPath);
   try {
     const run = new ImportRun(hc, options, startedAt);
     await run.execute();
     return run.result();
   } finally {
-    hc.close();
+    await hc.close();
   }
 }
 
@@ -225,15 +195,15 @@ class ImportRun {
   private readonly userId: string;
   private readonly tz: string;
   private readonly now: Date;
-  /** The account zone the fold keys its hours in, read once on first need. */
-  private foldTz: string | undefined;
+  /** The shared write path, which also holds the account's fold zone. */
+  private readonly sink: HealthConnectSink;
   private readonly apps = new Map<number, string>();
   private readonly leftOutApps = new Set<number>();
-  private readonly devices = new Map<number, string | null>();
+  private readonly devices = new HcDeviceLookup();
   private ranking = new AppRanking([]);
-  private readonly perType: Record<string, HealthConnectTypeStat> = {};
-  private readonly perApp: HealthConnectImportResult["perApp"] = {};
-  private readonly skipped: Record<string, number> = {};
+  private readonly perType = ownRecord<HealthConnectTypeStat>();
+  private readonly perApp = ownRecord<{ records: number; leftOut: boolean }>();
+  private readonly skipped = ownRecord<number>();
   private readonly workouts = {
     read: 0,
     inserted: 0,
@@ -270,18 +240,45 @@ class ImportRun {
     this.userId = options.userId;
     this.tz = options.userTimezone;
     this.now = options.now ?? new Date();
+    this.sink = new HealthConnectSink(this.prisma, this.userId);
   }
 
   async execute(): Promise<void> {
-    this.loadApps();
-    this.loadDevices();
-    this.loadRanking();
+    await this.loadApps();
+    await this.devices.load(this.hc);
+    await this.loadRanking();
     for (const spec of INSTANT_SPECS) await this.importInstant(spec);
     await this.importPulse();
     await this.importSleep();
     await this.importWorkouts();
     for (const spec of DAILY_SUM_SPECS) await this.importDailySum(spec);
     await this.importNutrients();
+    // Every `NutritionRecord` as a meal, and the nutrient day totals derived
+    // from them, as the Android sync does (#1116); see `./meals`.
+    if (!this.nutrients.moduleOff) {
+      const meals = await importHealthConnectMeals({
+        ...{ hc: this.hc, prisma: this.prisma, userId: this.userId },
+        ...{ admit: (id) => this.admit(id), timezone: this.tz },
+        ...{ batchSize: WRITE_BATCH, progress: () => this.progress() },
+        appPackage: (id) => this.apps.get(id) ?? null,
+        skip: (reason) => this.skip(reason, 1, "MEAL"),
+      });
+      const rankOf = new Map(
+        [...this.apps].map(([id, pkg]) => [
+          pkg,
+          this.ranking.rank(HC_CATEGORY.NUTRITION, id),
+        ]),
+      );
+      this.rowsUpserted +=
+        meals.written +
+        (await refreshHealthConnectDayTotals(
+          this.prisma,
+          this.userId,
+          this.tz,
+          meals.days,
+          { appRank: (pkg) => rankOf.get(pkg) ?? Number.MAX_SAFE_INTEGER },
+        ));
+    }
     await this.importCycle();
     await this.progress(true);
   }
@@ -315,9 +312,9 @@ class ImportRun {
 
   // ── Lookups ─────────────────────────────────────────────────────────────
 
-  private loadApps(): void {
+  private async loadApps(): Promise<void> {
     const skip = packagesToSkip(this.options.connectedIntegrations);
-    for (const row of this.hc.all(
+    for (const row of await this.hc.all(
       "SELECT row_id, package_name FROM application_info_table",
     )) {
       const id = hcInt(row.row_id);
@@ -328,19 +325,7 @@ class ImportRun {
     }
   }
 
-  private loadDevices(): void {
-    if (!this.hc.usable("device_info_table", ["row_id", "device_type"])) return;
-    for (const row of this.hc.all(
-      "SELECT row_id, device_type FROM device_info_table",
-    )) {
-      const id = hcInt(row.row_id);
-      if (id !== null) {
-        this.devices.set(id, deviceClassFromHc(hcInt(row.device_type)));
-      }
-    }
-  }
-
-  private loadRanking(): void {
+  private async loadRanking(): Promise<void> {
     if (
       !this.hc.usable("health_data_category_priority_table", [
         "health_data_category",
@@ -349,12 +334,11 @@ class ImportRun {
     ) {
       return;
     }
+    const rows = await this.hc.all(
+      "SELECT health_data_category AS category, app_id_priority_order AS ord FROM health_data_category_priority_table",
+    );
     this.ranking = new AppRanking(
-      this.hc
-        .all(
-          "SELECT health_data_category AS category, app_id_priority_order AS ord FROM health_data_category_priority_table",
-        )
-        .map((row) => ({ category: hcInt(row.category), order: row.ord })),
+      rows.map((row) => ({ category: hcInt(row.category), order: row.ord })),
     );
   }
 
@@ -379,8 +363,11 @@ class ImportRun {
   }
 
   private device(id: unknown): string | null {
-    const n = hcInt(id);
-    return n === null ? null : (this.devices.get(n) ?? null);
+    return this.devices.classOf(id);
+  }
+
+  private origin(appId: number | null, deviceId: unknown): string | null {
+    return this.devices.origin(this.apps.get(appId ?? -1), deviceId);
   }
 
   private stat(type: string): HealthConnectTypeStat {
@@ -436,7 +423,7 @@ class ImportRun {
     const sql = `SELECT ${select}${device} FROM ${spec.table} ORDER BY time, app_info_id`;
     const sink = new MeasurementSink(this, true);
     const collapse = new NaturalKeyCollapse(sink, this, spec.category);
-    for (const batch of this.hc.batches(sql)) {
+    for await (const batch of this.hc.batches(sql)) {
       for (const row of batch) {
         const appId = hcInt(row.app_info_id);
         if (!this.admit(appId)) continue;
@@ -458,6 +445,7 @@ class ImportRun {
               sleepStage: null,
               glucoseContext: mapped.glucoseContext ?? null,
               deviceType: this.device(row.device_info_id),
+              origin: this.origin(appId, row.device_info_id),
             },
             appId,
           );
@@ -492,11 +480,10 @@ class ImportRun {
     // `now - 90 days` itself got an hourly mean of its first part here and
     // raw samples for the rest, and the fold then overwrote the boundary
     // hour's mean with the mean of the raw part alone.
-    this.foldTz ??= await loadFoldTimezone(this.prisma, this.userId);
     const cutoff = foldBoundary(
       this.now,
       HC_RAW_PULSE_WINDOW_MS,
-      this.foldTz,
+      await this.sink.foldTimezone(),
     ).getTime();
     await this.importHourlyPulse(cutoff);
     await this.importRawPulse(cutoff);
@@ -558,7 +545,7 @@ class ImportRun {
         deviceType: null,
       });
     };
-    for (const batch of this.hc.batches(sql, [cutoff])) {
+    for await (const batch of this.hc.batches(sql, [cutoff])) {
       for (const row of batch) {
         const lh = hcInt(row.lh);
         if (lh === null) continue;
@@ -576,7 +563,7 @@ class ImportRun {
   /** Samples from `cutoff` on, one row each, from one app per local hour. */
   private async importRawPulse(cutoff: number): Promise<void> {
     const chosen = new Map<number, number>();
-    for (const row of this.hc.all(
+    for (const row of await this.hc.all(
       `SELECT (s.epoch_millis + p.start_zone_offset * 1000) / 3600000 AS lh,
               p.app_info_id AS app
        FROM heart_rate_record_series_table s
@@ -609,7 +596,7 @@ class ImportRun {
       ORDER BY s.epoch_millis, p.app_info_id`;
     const sink = new MeasurementSink(this, false);
     const collapse = new NaturalKeyCollapse(sink, this, HC_CATEGORY.VITALS);
-    for (const batch of this.hc.batches(sql, [cutoff])) {
+    for await (const batch of this.hc.batches(sql, [cutoff])) {
       for (const row of batch) {
         const appId = hcInt(row.app);
         if (!this.admit(appId)) continue;
@@ -634,6 +621,7 @@ class ImportRun {
             externalId: hcExternalId(uuid, t),
             sleepStage: null,
             deviceType: this.device(row.dev),
+            origin: this.origin(appId, row.dev),
           },
           appId,
         );
@@ -667,8 +655,9 @@ class ImportRun {
       start: number;
       end: number;
       device: string | null;
+      origin: string | null;
     }> = [];
-    for (const batch of this.hc.batches(
+    for await (const batch of this.hc.batches(
       `SELECT row_id, uuid, app_info_id, start_time, end_time${hasDevice ? ", device_info_id" : ""}
        FROM sleep_session_record_table ORDER BY start_time`,
     )) {
@@ -696,6 +685,7 @@ class ImportRun {
           start,
           end,
           device: this.device(row.device_info_id),
+          origin: this.origin(app, row.device_info_id),
         });
       }
     }
@@ -722,7 +712,7 @@ class ImportRun {
       "stage_type",
     ]);
     if (stagesUsable) {
-      for (const row of this.hc.all(
+      for (const row of await this.hc.all(
         "SELECT parent_key AS k, group_concat(DISTINCT stage_type) AS types FROM sleep_stages_table GROUP BY parent_key",
       )) {
         const key = hcInt(row.k);
@@ -751,6 +741,7 @@ class ImportRun {
           externalId: hcExternalId(s.uuid),
           sleepStage: "ASLEEP",
           deviceType: s.device,
+          origin: s.origin,
         },
         s.app,
       );
@@ -759,7 +750,7 @@ class ImportRun {
 
     if (stagesUsable) {
       const staged = new NaturalKeyCollapse(sink, this, HC_CATEGORY.SLEEP);
-      for (const batch of this.hc.batches(
+      for await (const batch of this.hc.batches(
         "SELECT parent_key AS k, stage_start_time AS s, stage_end_time AS e, stage_type AS t FROM sleep_stages_table ORDER BY stage_end_time, parent_key",
       )) {
         for (const row of batch) {
@@ -789,6 +780,7 @@ class ImportRun {
               externalId: hcExternalId(session.uuid, start),
               sleepStage: mapped.stage,
               deviceType: session.device,
+              origin: session.origin,
             },
             session.app,
           );
@@ -819,9 +811,10 @@ class ImportRun {
       start: number;
       end: number;
       exerciseType: number | null;
+      origin: string | null;
     }> = [];
-    for (const batch of this.hc.batches(
-      "SELECT uuid, app_info_id, start_time, end_time, exercise_type FROM exercise_session_record_table ORDER BY start_time",
+    for await (const batch of this.hc.batches(
+      `SELECT uuid, app_info_id, start_time, end_time, exercise_type${HcDeviceLookup.column(this.hc, "exercise_session_record_table")} FROM exercise_session_record_table ORDER BY start_time`,
     )) {
       for (const row of batch) {
         const app = hcInt(row.app_info_id);
@@ -840,6 +833,7 @@ class ImportRun {
           start,
           end,
           exerciseType: hcInt(row.exercise_type),
+          origin: this.origin(app, row.device_info_id),
         });
       }
     }
@@ -849,24 +843,14 @@ class ImportRun {
     this.workouts.overlapping = sessions.length - kept.length;
     for (let at = 0; at < kept.length; at += WRITE_BATCH) {
       const chunk = kept.slice(at, at + WRITE_BATCH);
-      const data: Prisma.WorkoutCreateManyInput[] = chunk.map((s) => ({
-        userId: this.userId,
-        sportType: mapHealthConnectSportType(s.exerciseType),
-        startedAt: new Date(s.start),
-        endedAt: new Date(s.end),
-        durationSec: Math.round((s.end - s.start) / 1000),
-        source: SOURCE,
-        externalId: hcExternalId(s.uuid),
-        // The raw Health Connect type, so the sport mapping stays reversible.
-        metadata: { healthConnectExerciseType: s.exerciseType },
-      }));
-      const created = await this.prisma.workout.createMany({
-        data,
-        skipDuplicates: true,
-      });
-      this.workouts.inserted += created.count;
-      this.workouts.unchanged += chunk.length - created.count;
-      this.rowsUpserted += created.count;
+      const outcomes = await this.sink.writeWorkouts(
+        chunk.map((s) => ({ ...s, externalId: hcExternalId(s.uuid) })),
+        "platform",
+      );
+      const created = outcomes.filter((o) => o.status === "inserted").length;
+      this.workouts.inserted += created;
+      this.workouts.unchanged += chunk.length - created;
+      this.rowsUpserted += created;
       for (const s of chunk) {
         this.widen(new Date(s.start));
         this.widen(new Date(s.end));
@@ -888,7 +872,7 @@ class ImportRun {
     const sql = `SELECT local_date AS day, app_info_id AS app, SUM(${spec.column}) AS total, COUNT(*) AS n
       FROM ${spec.table} GROUP BY local_date, app_info_id ORDER BY local_date, app_info_id`;
     const days: Array<{ dayKey: string; value: number }> = [];
-    for (const day of this.dailyGroups(sql, HC_CATEGORY.ACTIVITY)) {
+    for await (const day of this.dailyGroups(sql, HC_CATEGORY.ACTIVITY)) {
       this.stat(spec.type).read += 1;
       days.push({
         dayKey: day.dayKey,
@@ -905,10 +889,10 @@ class ImportRun {
    * Walk `sql` (rows of `day`, `app`, `total`, `n`, ordered by day) and yield
    * one total per day from the app the category's ranking picks.
    */
-  private *dailyGroups(
+  private async *dailyGroups(
     sql: string,
     category: number,
-  ): Generator<{ dayKey: string; total: number; app: number }> {
+  ): AsyncGenerator<{ dayKey: string; total: number; app: number }> {
     let day: number | null = null;
     let candidates: Array<{ appId: number; total: number }> = [];
     const pick = () => {
@@ -916,7 +900,7 @@ class ImportRun {
       candidates = [];
       return best;
     };
-    for (const batch of this.hc.batches(sql)) {
+    for await (const batch of this.hc.batches(sql)) {
       for (const row of batch) {
         const d = hcInt(row.day);
         const app = hcInt(row.app) ?? 0;
@@ -953,76 +937,18 @@ class ImportRun {
     days: ReadonlyArray<{ dayKey: string; value: number }>,
   ): Promise<void> {
     if (days.length === 0) return;
-    const ids = days.map((d) => hcDailyStatsExternalId(type, d.dayKey));
-    const existing = new Map(
-      (
-        await this.prisma.measurement.findMany({
-          where: {
-            userId: this.userId,
-            type,
-            source: SOURCE,
-            externalId: { in: ids },
-          },
-          select: { externalId: true, value: true, deletedAt: true },
-        })
-      ).map((row) => [row.externalId, row]),
+    const { outcomes, measuredAt } = await this.sink.writeDayTotals(
+      type,
+      days,
+      this.tz,
     );
-    const stat = this.stat(type);
-    for (let i = 0; i < days.length; i++) {
-      const { dayKey, value } = days[i];
-      if (validateMeasurementRange(type, value) !== null) {
-        this.skip("out_of_range", 1, type);
-        continue;
-      }
-      const prior = existing.get(ids[i]);
-      if (
-        prior &&
-        prior.deletedAt === null &&
-        valuesMatch(prior.value, value)
-      ) {
-        stat.unchanged += 1;
-        continue;
-      }
-      const measuredAt = canonicalDailyTimestamp(dayKey, this.tz);
-      const verdict = await this.prisma.$transaction((tx) =>
-        reconcileExternalMeasurement(
-          tx,
-          {
-            userId: this.userId,
-            type,
-            value,
-            unit: hcUnit(type),
-            source: SOURCE,
-            measuredAt,
-            externalId: ids[i],
-            externalSourceVersion: null,
-            sleepStage: null,
-            deviceType: null,
-          },
-          { exactExternalMatch: "update" },
-        ),
-      );
-      if (verdict.status === "inserted") {
-        stat.inserted += 1;
-      } else if (
-        verdict.status === "updated" ||
-        verdict.status === "resurrected"
-      ) {
-        stat.updated += 1;
-      } else if (verdict.status === "duplicate") {
-        stat.unchanged += 1;
-        continue;
-      } else {
-        this.skip(
-          verdict.status === "rejected_range" ? "out_of_range" : "write_failed",
-          1,
-          type,
-        );
-        continue;
-      }
-      this.rowsUpserted += 1;
-      this.widen(measuredAt);
-    }
+    this.countOutcomes(
+      outcomes.map((outcome, i) => ({
+        type,
+        measuredAt: measuredAt[i]!,
+        outcome,
+      })),
+    );
     await this.progress();
   }
 
@@ -1047,7 +973,7 @@ class ImportRun {
         "nutrition_record_table",
       ] as const) {
         if (!this.hc.columns(table)) continue;
-        const [row] = this.hc.all(`SELECT COUNT(*) AS n FROM ${table}`);
+        const [row] = await this.hc.all(`SELECT COUNT(*) AS n FROM ${table}`);
         const n = hcInt(row?.n) ?? 0;
         this.recordsRead += n;
         if (n > 0) this.skip("nutrients_module_off", n);
@@ -1055,15 +981,14 @@ class ImportRun {
       return;
     }
 
-    const entries: Array<{ day: string; code: NutrientCode; amount: number }> =
-      [];
+    const entries: HcDayTotal[] = [];
     const flushIfFull = async () => {
       if (entries.length >= WRITE_BATCH)
         await this.writeNutrients(entries.splice(0));
     };
 
     if (hydration) {
-      for (const day of this.dailyGroups(
+      for await (const day of this.dailyGroups(
         `SELECT local_date AS day, app_info_id AS app, SUM(volume) AS total, COUNT(*) AS n
          FROM hydration_record_table GROUP BY local_date, app_info_id ORDER BY local_date, app_info_id`,
         HC_CATEGORY.NUTRITION,
@@ -1071,136 +996,38 @@ class ImportRun {
         entries.push({
           day: day.dayKey,
           code: "water",
-          amount: day.total * HYDRATION_ML_PER_LITRE,
+          amount: hcHydrationMl(day.total),
         });
         await flushIfFull();
       }
     }
 
-    if (nutritionBase) {
-      const cols = this.hc.columns("nutrition_record_table")!;
-      const present = (
-        Object.entries(NUTRITION_COLUMNS) as Array<
-          [NutrientCode, { column: string; factor: number }]
-        >
-      ).filter(([, def]) => cols.has(def.column));
-      if (present.length > 0) {
-        // One app per day (the one with the most meals logged that day, after
-        // the priority list), then that app's sum per nutrient.
-        const sums = present
-          .map(([code, def]) => `SUM(${def.column}) AS "${code}"`)
-          .join(", ");
-        const sql = `SELECT local_date AS day, app_info_id AS app, COUNT(*) AS n, ${sums}
-          FROM nutrition_record_table GROUP BY local_date, app_info_id ORDER BY local_date, app_info_id`;
-        let day: number | null = null;
-        let rows: HcRow[] = [];
-        const settle = async () => {
-          if (day === null || rows.length === 0) return;
-          const best = this.ranking.pickDaily(
-            HC_CATEGORY.NUTRITION,
-            rows.map((r) => ({
-              appId: hcInt(r.app) ?? 0,
-              total: hcInt(r.n) ?? 0,
-              row: r,
-            })),
-          );
-          rows = [];
-          if (!best) return;
-          for (const [code, def] of present) {
-            const grams = hcNumber(best.row[code]);
-            if (grams === null || grams <= 0) continue;
-            entries.push({
-              day: dayKeyFromEpochDay(day),
-              code,
-              amount: grams * def.factor,
-            });
-          }
-          await flushIfFull();
-        };
-        for (const batch of this.hc.batches(sql)) {
-          for (const row of batch) {
-            const d = hcInt(row.day);
-            if (d === null) continue;
-            if (d !== day) {
-              await settle();
-              day = d;
-            }
-            if (!this.admit(hcInt(row.app), hcInt(row.n) ?? 0)) continue;
-            rows.push(row);
-          }
-        }
-        await settle();
-      }
-    }
+    // The nutrition records' day totals are derived from the meals after
+    // this (`importHealthConnectMeals`), one path with the Android sync.
     await this.writeNutrients(entries);
   }
 
-  private async writeNutrients(
-    entries: ReadonlyArray<{ day: string; code: NutrientCode; amount: number }>,
-  ): Promise<void> {
+  private async writeNutrients(entries: readonly HcDayTotal[]): Promise<void> {
     if (entries.length === 0) return;
-    const valid = entries.filter((e) => {
-      const amount = importValue(e.amount, 3);
-      if (amount > NUTRIENT_CATALOG[e.code].plausibleDailyMax) {
-        this.nutrients.outOfRange += 1;
-        this.skip("out_of_range", 1, `nutrient:${e.code}`);
-        return false;
-      }
-      return true;
-    });
     this.nutrients.entries += entries.length;
-    if (valid.length === 0) return;
-    const existing = new Map(
-      (
-        await this.prisma.nutrientIntakeDay.findMany({
-          where: {
-            userId: this.userId,
-            source: SOURCE,
-            OR: valid.map((e) => ({ day: e.day, nutrient: e.code })),
-          },
-          select: { day: true, nutrient: true, amount: true },
-        })
-      ).map((r) => [`${r.day}|${r.nutrient}`, r.amount]),
+    // Hydration only: a day without water has no figure, not 0.
+    const outcomes = await writeHealthConnectDayTotals(
+      this.prisma,
+      this.userId,
+      entries,
+      { zeroRemoves: true },
     );
-    const fresh: Prisma.NutrientIntakeDayCreateManyInput[] = [];
-    for (const e of valid) {
-      const amount = importValue(e.amount, 3);
-      const prior = existing.get(`${e.day}|${e.code}`);
-      if (prior === undefined) {
-        fresh.push({
-          userId: this.userId,
-          day: e.day,
-          nutrient: e.code,
-          amount,
-          unit: NUTRIENT_CATALOG[e.code].unit,
-          source: SOURCE,
-        });
-      } else if (valuesMatch(prior, amount)) {
+    outcomes.forEach((o, i) => {
+      if (o.status === "skipped") {
+        this.nutrients.outOfRange += 1;
+        this.skip("out_of_range", 1, `nutrient:${entries[i]!.code}`);
+      } else if (o.status === "unchanged") {
         this.nutrients.unchanged += 1;
       } else {
-        await this.prisma.nutrientIntakeDay.update({
-          where: {
-            userId_day_nutrient_source: {
-              userId: this.userId,
-              day: e.day,
-              nutrient: e.code,
-              source: SOURCE,
-            },
-          },
-          data: { amount },
-        });
         this.nutrients.written += 1;
         this.rowsUpserted += 1;
       }
-    }
-    if (fresh.length > 0) {
-      const created = await this.prisma.nutrientIntakeDay.createMany({
-        data: fresh,
-        skipDuplicates: true,
-      });
-      this.nutrients.written += created.count;
-      this.rowsUpserted += created.count;
-    }
+    });
     await this.progress();
   }
 
@@ -1222,32 +1049,23 @@ class ImportRun {
     if (!flowUsable && !periodUsable) return;
 
     const flowByDay = new Map<number, FlowLevel>();
-    const order: Record<FlowLevel, number> = {
-      NONE: 0,
-      SPOTTING: 1,
-      LIGHT: 2,
-      MEDIUM: 3,
-      HEAVY: 4,
-    };
     const raise = (day: number, level: FlowLevel) => {
-      const current = flowByDay.get(day);
-      if (!current || order[level] > order[current]) flowByDay.set(day, level);
+      if (isHeavierFlow(level, flowByDay.get(day) ?? null)) {
+        flowByDay.set(day, level);
+      }
     };
     if (flowUsable) {
-      for (const row of this.hc.all(
+      for (const row of await this.hc.all(
         "SELECT local_date AS day, app_info_id AS app, MAX(flow) AS flow, COUNT(*) AS n FROM menstruation_flow_record_table GROUP BY local_date, app_info_id",
       )) {
         if (!this.admit(hcInt(row.app), hcInt(row.n) ?? 0)) continue;
         const day = hcInt(row.day);
         if (day === null) continue;
-        // 1 light, 2 medium, 3 heavy; 0 is "flow of unknown amount", which
-        // is at least light, the way the Apple Health mapping reads it.
-        const flow = hcInt(row.flow);
-        raise(day, flow === 3 ? "HEAVY" : flow === 2 ? "MEDIUM" : "LIGHT");
+        raise(day, hcFlowLevel(hcInt(row.flow)));
       }
     }
     if (periodUsable) {
-      for (const batch of this.hc.batches(
+      for await (const batch of this.hc.batches(
         "SELECT app_info_id AS app, local_date AS day, end_time AS e, end_zone_offset AS eo FROM menstruation_period_record_table",
       )) {
         for (const row of batch) {
@@ -1255,14 +1073,7 @@ class ImportRun {
           const first = hcInt(row.day);
           const end = hcInt(row.e);
           if (first === null || end === null) continue;
-          const last = Math.floor(
-            (end + (hcInt(row.eo) ?? 0) * 1000 - 1) / DAY_MS,
-          );
-          for (
-            let d = first;
-            d <= Math.min(last, first + MAX_PERIOD_DAYS - 1);
-            d++
-          ) {
+          for (const d of hcPeriodEpochDays(first, end, hcInt(row.eo) ?? 0)) {
             if (!flowByDay.has(d)) raise(d, "LIGHT");
           }
         }
@@ -1282,23 +1093,7 @@ class ImportRun {
         dayKey: dayKeyFromEpochDay(d),
         flow: flowByDay.get(d)!,
       }));
-    const cycles = await this.prisma.menstrualCycle.findMany({
-      where: { userId: this.userId, deletedAt: null },
-      orderBy: { startDate: "asc" },
-      select: { id: true, startDate: true },
-    });
-    const owningCycle = (date: string): string | null => {
-      let id: string | null = null;
-      for (const c of cycles) {
-        if (c.startDate <= date) id = c.id;
-        else break;
-      }
-      return id;
-    };
-    const profile = await this.prisma.cycleProfile.findUnique({
-      where: { userId: this.userId },
-      select: { sensitiveCategoryEncryption: true },
-    });
+    const writer = await HcCycleWriter.load(this.prisma, this.userId, this.tz);
     for (let at = 0; at < days.length; at += WRITE_BATCH) {
       const chunk = days.slice(at, at + WRITE_BATCH);
       const logged = new Map(
@@ -1315,25 +1110,15 @@ class ImportRun {
       for (const { dayKey, flow } of chunk) {
         const prior = logged.get(dayKey);
         // A day already logged by hand or by another source is theirs.
-        if (prior !== undefined && prior !== SOURCE) {
+        if (!HcCycleWriter.mayWrite(prior)) {
           this.cycle.keptExisting += 1;
           continue;
         }
         try {
-          const written = await upsertCycleDayLog(
-            this.userId,
-            {
-              date: dayKey,
-              flow,
-              source: SOURCE,
-              externalId: `hccycle:${dayKey}`,
-              loggedAt: `${dayKey}T12:00:00.000Z`,
-            } as Parameters<typeof upsertCycleDayLog>[1],
-            this.tz,
-            owningCycle(dayKey),
-            profile?.sensitiveCategoryEncryption ?? true,
-          );
-          if (!written.existed || written.changed) {
+          const written = await writer.write(dayKey, flow, `hccycle:${dayKey}`);
+          // A day the person deleted in HealthLog stays deleted.
+          if (written.refused) this.cycle.keptExisting += 1;
+          else if (!written.existed || written.changed) {
             this.cycle.written += 1;
             this.rowsUpserted += 1;
           }
@@ -1353,232 +1138,63 @@ class ImportRun {
     sameReadingCheck: boolean,
     hourlyPulse: boolean,
   ): Promise<void> {
-    let batch = rows.filter((row) => {
-      if (validateMeasurementRange(row.type, row.value) !== null) {
-        this.skip("out_of_range", 1, row.type);
-        return false;
-      }
-      return true;
+    const outcomes = await this.sink.writeRows(rows, {
+      sameReadingCheck,
+      hourlyPulse,
     });
-    if (sameReadingCheck) batch = await this.withoutOtherSourceTwins(batch);
-    if (hourlyPulse) batch = await this.withoutRawPulseHours(batch);
-    else batch = await this.withoutFoldedHours(batch);
-    if (batch.length === 0) return;
-
-    const inserted = await insertNewMeasurementRows(
-      this.prisma,
-      batch.map((row) => ({
-        userId: this.userId,
+    this.countOutcomes(
+      rows.map((row, i) => ({
         type: row.type,
-        value: row.value,
-        valueMin: row.valueMin ?? null,
-        valueMax: row.valueMax ?? null,
-        unit: hcUnit(row.type),
-        source: SOURCE,
         measuredAt: row.measuredAt,
-        externalId: row.externalId,
-        externalSourceVersion: null,
-        glucoseContext: row.glucoseContext ?? null,
-        sleepStage: row.sleepStage,
-        deviceType: row.deviceType,
+        outcome: outcomes[i]!,
       })),
     );
-    const landed = new Set(inserted.map((r) => `${r.type}|${r.externalId}`));
-    const rest: PendingRow[] = [];
-    for (const row of batch) {
-      if (landed.has(`${row.type}|${row.externalId}`)) {
-        this.stat(row.type).inserted += 1;
-        this.rowsUpserted += 1;
-        this.widen(row.measuredAt);
-      } else {
-        rest.push(row);
-      }
-    }
-    if (rest.length > 0) await this.reconcileExisting(rest);
     await this.progress();
   }
 
   /**
-   * Rows the insert skipped: either this record was imported before (update
-   * it when its value changed, leave it when the person deleted it), or
-   * another row already holds the same instant.
+   * Fold the sink's outcomes into the counters. The filter skips first, in
+   * the order the write path applies its filters, then the rest in row order,
+   * so the `skipped` map keeps the key order the stored result has always had.
    */
-  private async reconcileExisting(rows: PendingRow[]): Promise<void> {
-    const found = await this.prisma.measurement.findMany({
-      where: {
-        userId: this.userId,
-        source: SOURCE,
-        type: { in: [...new Set(rows.map((r) => r.type))] },
-        externalId: { in: [...new Set(rows.map((r) => r.externalId))] },
-      },
-      select: {
-        id: true,
-        type: true,
-        externalId: true,
-        value: true,
-        valueMin: true,
-        valueMax: true,
-        deletedAt: true,
-      },
-    });
-    const byKey = new Map(found.map((r) => [`${r.type}|${r.externalId}`, r]));
-    for (const row of rows) {
-      const prior = byKey.get(`${row.type}|${row.externalId}`);
-      if (!prior) {
-        this.skip("same_instant_exists", 1, row.type);
-        continue;
+  private countOutcomes(
+    items: ReadonlyArray<{
+      type: MeasurementType;
+      measuredAt: Date;
+      outcome: RowOutcome;
+    }>,
+  ): void {
+    const filterReasons = [
+      "out_of_range",
+      "same_reading_other_source",
+      "hour_already_raw",
+      FOLDED_WINDOW_REASON,
+    ];
+    for (const reason of filterReasons) {
+      for (const { type, outcome } of items) {
+        if (outcome.status === "skipped" && outcome.reason === reason) {
+          this.skip(reason, 1, type);
+        }
       }
-      if (prior.deletedAt !== null) {
-        this.skip("deleted_in_healthlog", 1, row.type);
-        continue;
+    }
+    for (const { type, measuredAt, outcome } of items) {
+      switch (outcome.status) {
+        case "skipped":
+          if (!filterReasons.includes(outcome.reason)) {
+            this.skip(outcome.reason, 1, type);
+          }
+          break;
+        case "unchanged":
+          this.stat(type).unchanged += 1;
+          break;
+        case "inserted":
+        case "updated":
+          this.stat(type)[outcome.status] += 1;
+          this.rowsUpserted += 1;
+          this.widen(measuredAt);
+          break;
       }
-      const same =
-        valuesMatch(prior.value, row.value) &&
-        (prior.valueMin ?? null) === (row.valueMin ?? null) &&
-        (prior.valueMax ?? null) === (row.valueMax ?? null);
-      if (same) {
-        this.stat(row.type).unchanged += 1;
-        continue;
-      }
-      await this.prisma.measurement.update({
-        where: { id: prior.id },
-        data: {
-          value: row.value,
-          valueMin: row.valueMin ?? null,
-          valueMax: row.valueMax ?? null,
-          syncVersion: { increment: 1 },
-        },
-      });
-      this.stat(row.type).updated += 1;
-      this.rowsUpserted += 1;
-      this.widen(row.measuredAt);
     }
-  }
-
-  /**
-   * The same reading already stored under another source (same type and
-   * value within two seconds) is left out. The connected-integration skip
-   * removes the known duplicates by app; this catches what it cannot name,
-   * such as a reading typed into HealthLog and into a phone app alike.
-   */
-  private async withoutOtherSourceTwins(
-    rows: PendingRow[],
-  ): Promise<PendingRow[]> {
-    if (rows.length === 0) return rows;
-    let from = Infinity;
-    let to = -Infinity;
-    for (const row of rows) {
-      const t = row.measuredAt.getTime();
-      if (t < from) from = t;
-      if (t > to) to = t;
-    }
-    // Spot types only: the dense types (heart rate, sleep) never take this
-    // check, so the read is bounded by one batch's window of sparse readings.
-    const spotTypes = [...new Set(rows.map((r) => r.type))];
-    const others = await this.prisma.measurement.findMany({
-      where: {
-        userId: this.userId,
-        source: { not: SOURCE },
-        deletedAt: null,
-        type: { in: spotTypes },
-        measuredAt: {
-          gte: new Date(from - MEASURED_AT_TOLERANCE_MS),
-          lte: new Date(to + MEASURED_AT_TOLERANCE_MS),
-        },
-      },
-      select: { type: true, value: true, measuredAt: true },
-      orderBy: { measuredAt: "asc" },
-    });
-    if (others.length === 0) return rows;
-    const byType = new Map<string, typeof others>();
-    for (const o of others) {
-      const list = byType.get(o.type);
-      if (list) list.push(o);
-      else byType.set(o.type, [o]);
-    }
-    return rows.filter((row) => {
-      const list = byType.get(row.type);
-      if (!list) return true;
-      const twin = list.some(
-        (o) =>
-          measuredAtMatch(o.measuredAt, row.measuredAt) &&
-          valuesMatch(o.value, row.value),
-      );
-      if (twin) this.skip("same_reading_other_source", 1, row.type);
-      return !twin;
-    });
-  }
-
-  /**
-   * An hourly mean is left out for an hour that already holds raw samples of
-   * this import's source. A sample imported raw while it was recent falls
-   * past the 90-day window by the next import; folding it then would put the
-   * mean beside the samples it summarises.
-   */
-  private async withoutRawPulseHours(
-    rows: PendingRow[],
-  ): Promise<PendingRow[]> {
-    if (rows.length === 0) return rows;
-    let from = Infinity;
-    let to = -Infinity;
-    for (const row of rows) {
-      const t = row.measuredAt.getTime();
-      if (t < from) from = t;
-      if (t > to) to = t;
-    }
-    const hours = await this.prisma.$queryRaw<Array<{ h: bigint }>>`
-      SELECT DISTINCT floor(extract(epoch FROM measured_at) / 3600)::bigint AS h
-      FROM measurements
-      WHERE user_id = ${this.userId}
-        AND type = 'PULSE'::measurement_type
-        AND source = 'HEALTH_CONNECT'::measurement_source
-        AND external_id LIKE 'hc:%'
-        AND deleted_at IS NULL
-        AND measured_at >= ${new Date(from - HOUR_MS)}
-        AND measured_at < ${new Date(to + HOUR_MS)}`;
-    if (hours.length === 0) return rows;
-    const taken = new Set(hours.map((r) => Number(r.h)));
-    return rows.filter((row) => {
-      // The mean sits mid-hour; its hour spans half an hour either side.
-      const start = row.measuredAt.getTime() - HOUR_MS / 2;
-      const clash =
-        taken.has(Math.floor(start / HOUR_MS)) ||
-        taken.has(Math.floor((start + HOUR_MS - 1) / HOUR_MS));
-      if (clash) this.skip("hour_already_raw", 1, row.type);
-      return !clash;
-    });
-  }
-
-  /**
-   * A raw sample of a folded type is left out when the nightly fold has
-   * already turned its hour into a `stats:` mean under this source. The fold
-   * deletes the samples it summarises, so without this a later import of an
-   * export that still holds them would put them back beside their own mean.
-   * Same rule as the Apple Health batch route and ZIP import
-   * (`folded-window.ts`); rows too young to have been folded cost no query.
-   */
-  private async withoutFoldedHours(rows: PendingRow[]): Promise<PendingRow[]> {
-    if (rows.length === 0) return rows;
-    const candidates = rows.map((row) => ({
-      type: row.type,
-      source: SOURCE,
-      externalId: row.externalId,
-      measuredAt: row.measuredAt,
-    }));
-    if (!candidates.some((row) => isFoldedWindowCandidate(row))) return rows;
-    this.foldTz ??= await loadFoldTimezone(this.prisma, this.userId);
-    const folded = await findFoldedWindowDuplicates(
-      this.prisma,
-      this.userId,
-      candidates,
-      { tz: this.foldTz },
-    );
-    if (folded.size === 0) return rows;
-    return rows.filter((row, index) => {
-      if (!folded.has(index)) return true;
-      this.skip(FOLDED_WINDOW_REASON, 1, row.type);
-      return false;
-    });
   }
 
   /** Called by the collapse when two apps write the same instant. */
@@ -1608,12 +1224,7 @@ class MeasurementSink {
    * binary noise that would otherwise be stored and compared as is.
    */
   async push(row: PendingRow): Promise<void> {
-    this.rows.push({
-      ...row,
-      value: importValue(row.value),
-      valueMin: row.valueMin == null ? row.valueMin : importValue(row.valueMin),
-      valueMax: row.valueMax == null ? row.valueMax : importValue(row.valueMax),
-    });
+    this.rows.push(roundPendingRow(row));
     if (this.rows.length >= WRITE_BATCH) await this.flush();
   }
 

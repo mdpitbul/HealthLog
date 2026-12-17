@@ -34,6 +34,7 @@ import {
   holdStatusNoteWhileBenched,
   statusNoteCoolingDown,
 } from "./status-negative-window";
+import { plainSeparators } from "@/lib/ai/plain-separators";
 
 /**
  * v1.41 — the fallback ceiling for a status-path call that reasons. Thinking
@@ -60,8 +61,8 @@ export function statusRunBoundMs(effectiveTimeoutMs: number): number {
 /**
  * Shared provider plumbing for the seven `*-status.ts` generators.
  *
- * Before this, each generator resolved a single provider via
- * `resolveProvider()` and raced one `generateCompletion()` call against
+ * Before this, each generator resolved a single provider, outside the
+ * chain, and raced one `generateCompletion()` call against
  * a 20 s cap. A degraded primary provider could not cascade, and the
  * cap fired below the providers' own 60 s floor — converting healthy-
  * but-slow generations into the generic fallback.
@@ -139,7 +140,7 @@ interface RunStatusCompletionArgs {
 export async function hasUsableStatusProvider(
   userId: string,
 ): Promise<boolean> {
-  return probeProviderPresence(userId, "text");
+  return probeProviderPresence(userId, "text", "statusText");
 }
 
 /**
@@ -168,7 +169,7 @@ export async function runStatusCompletion(
     return { kind: "none", reason };
   }
 
-  const chain = await resolveProviderChain(userId);
+  const chain = await resolveProviderChain(userId, args.capability);
   if (chain.length === 0) {
     return { kind: "none", reason: "no_provider" };
   }
@@ -359,7 +360,7 @@ export async function runStatusCompletion(
 
   return {
     kind: "ok",
-    content,
+    content: plainSeparators(content),
     providerType: workingProvider.providerType,
     model: result.model ?? "unknown",
     tokensUsed: result.tokensUsed ?? null,

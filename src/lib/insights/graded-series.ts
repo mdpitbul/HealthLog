@@ -1,8 +1,7 @@
 /**
  * Shared graded-series compressor for AI insight snapshots.
  *
- * Background — see `.planning/research/ai-payload-compression-audit.md`.
- * The seven per-card status generators embedded the FULL daily array
+ * Background: the seven per-card status generators embedded the FULL daily array
  * per metric (`bucketSeries`, up to ~360 daily buckets + ~24 monthly)
  * plus correlation pair arrays, and originally never touched the WEEK /
  * MONTH / YEAR rollup tier. A daily-weigher's `weight-status` snapshot ran
@@ -386,6 +385,8 @@ async function readGradedDayAggregates(
     // Future-dated readings were skipped by the in-memory fold.
     until: now,
     timeZone,
+    // One source per day, as the monthly and yearly slices from the tier.
+    sourcePriority: await loadUserSourcePriority(userId),
     // `readDayAggregates` puts a row at segment k when it is older than k
     // starts (`measured_at < start`). The in-memory fold treats an age of
     // exactly the window as the older bucket, so shift each start by 1 ms.

@@ -8,6 +8,10 @@ import { ChartDataTable } from "./chart-data-table";
 import { useState, useMemo, useEffect, useRef } from "react";
 import { useDisplayTimezone, useTranslations } from "@/lib/i18n/context";
 import { heatmapDays } from "@/lib/charts/heatmap-days";
+import { useWeekStart } from "@/hooks/use-week-start";
+
+import { weekdayName, weekdayOrder } from "@/lib/i18n/weekdays";
+import { ChartDotLegend } from "./chart-dot-legend";
 
 interface DailyData {
   expected: number;
@@ -43,7 +47,7 @@ function getColor(data: DailyData): string {
   if (data.expected === 0) return "var(--secondary)";
 
   const taken = data.taken;
-  if (taken === 0) return "var(--dracula-red)";
+  if (taken === 0) return "var(--scale-low)";
 
   // When timing data is available, use it for color selection
   const hasTimingData =
@@ -61,21 +65,21 @@ function getColor(data: DailyData): string {
     // routes proactive logs into the `early` bucket (counted as
     // compliant by the API) instead of flushing them to `very_late`.
     // Any missed doses → red
-    if (missed > 0) return "var(--dracula-red)";
+    if (missed > 0) return "var(--scale-low)";
     // Any very late → deep orange
-    if (veryLate > 0) return "var(--dracula-orange)";
+    if (veryLate > 0) return "var(--scale-mid-low)";
     // Any late → yellow
-    if (late > 0) return "var(--dracula-yellow)";
+    if (late > 0) return "var(--scale-mid)";
     // All on time (incl. early) → green
-    return "var(--dracula-green)";
+    return "var(--scale-good)";
   }
 
   // Fallback: rate-based coloring when no timing data is supplied.
   const rate = (taken / data.expected) * 100;
-  if (rate >= 100) return "var(--dracula-green)";
-  if (rate >= 50) return "var(--dracula-yellow)";
-  if (rate > 0) return "var(--dracula-orange)";
-  return "var(--dracula-red)";
+  if (rate >= 100) return "var(--scale-good)";
+  if (rate >= 50) return "var(--scale-mid)";
+  if (rate > 0) return "var(--scale-mid-low)";
+  return "var(--scale-low)";
 }
 
 export function ComplianceHeatmap({
@@ -83,7 +87,8 @@ export function ComplianceHeatmap({
   days = 90,
   stretch = false,
 }: ComplianceHeatmapProps) {
-  const { t } = useTranslations();
+  const { t, locale } = useTranslations();
+  const firstDay = useWeekStart();
   const timeZone = useDisplayTimezone();
   // Day keys are calendar dates ("YYYY-MM-DD"), read as such in every zone.
   // A noon-UTC instant formatted in the reader's zone was a day late from
@@ -96,15 +101,14 @@ export function ComplianceHeatmap({
   // dashed outline on the open day, and the data table for the keyboard.
   const heatmapDay = useHeatmapDay(containerRef);
 
-  const WEEKDAY_LABELS = [
-    t("charts.weekdays.mon"),
-    "",
-    t("charts.weekdays.wed"),
-    "",
-    t("charts.weekdays.fri"),
-    "",
-    t("charts.weekdays.sun"),
-  ];
+  // Every other row is named (first, third, fifth, seventh), as before.
+  const WEEKDAY_LABELS = useMemo(
+    () =>
+      weekdayOrder(firstDay).map((day, i) =>
+        i % 2 === 0 ? weekdayName(locale, day, "short") : "",
+      ),
+    [locale, firstDay],
+  );
   useEffect(() => {
     if (!stretch) return;
     const element = containerRef.current;
@@ -147,7 +151,7 @@ export function ComplianceHeatmap({
     }> = [];
 
     // Oldest to newest, one entry per local day in the user's zone.
-    const dates = heatmapDays(new Date(), timeZone, days);
+    const dates = heatmapDays(new Date(), timeZone, days, firstDay);
     const firstDow = dates[0]?.dow ?? 0;
 
     let col = 0;
@@ -182,7 +186,7 @@ export function ComplianceHeatmap({
     }
 
     return { cells: cellList, weeks: col + 1, monthMarkers: markers };
-  }, [dailyCompliance, days, t, timeZone]);
+  }, [dailyCompliance, days, t, timeZone, firstDay]);
 
   const activeDays = cells.filter((cell) => cell.data.expected > 0).length;
   const summaryLabel =
@@ -215,7 +219,7 @@ export function ComplianceHeatmap({
   const svgHeight = headerHeight + 7 * cellSize + 6 * GAP;
 
   // Per-day text for the pointer tooltip; the data table below the grid
-  // carries each active day's rate (M2).
+  // carries each active day's rate.
   const describeCell = (cell: (typeof cells)[number]): string => {
     const rate =
       cell.data.expected > 0
@@ -345,26 +349,15 @@ export function ComplianceHeatmap({
 
       {heatmapDay.tooltipNode}
 
-      {/* Legend */}
-      <div
-        className="text-muted-foreground mt-2 flex flex-wrap items-center gap-3 text-xs"
+      <ChartDotLegend
         style={{ marginLeft: stretch ? 0 : labelWidth }}
-      >
-        {[
-          { color: "var(--dracula-green)", label: t("charts.legendOnTime") },
-          { color: "var(--dracula-yellow)", label: t("charts.legendLate") },
-          { color: "var(--dracula-orange)", label: t("charts.legendVeryLate") },
-          { color: "var(--dracula-red)", label: t("charts.legendMissed") },
-        ].map(({ color, label }) => (
-          <span key={label} className="flex items-center gap-1">
-            <div
-              className="h-3 w-3 rounded-sm"
-              style={{ backgroundColor: color }}
-            />
-            {label}
-          </span>
-        ))}
-      </div>
+        items={[
+          { color: "var(--scale-good)", label: t("charts.legendOnTime") },
+          { color: "var(--scale-mid)", label: t("charts.legendLate") },
+          { color: "var(--scale-mid-low)", label: t("charts.legendVeryLate") },
+          { color: "var(--scale-low)", label: t("charts.legendMissed") },
+        ]}
+      />
       {activeCells.length > 0 ? (
         <>
           {/* The keyboard and screen-reader way to each active day's doses,
@@ -384,7 +377,7 @@ export function ComplianceHeatmap({
                   : undefined,
             }))}
             columns={[
-              { key: "taken", label: t("medications.taken") },
+              { key: "taken", label: t("medications.dose.state.taken") },
               { key: "expected", label: t("doctorReport.colExpected") },
               {
                 key: "rate",

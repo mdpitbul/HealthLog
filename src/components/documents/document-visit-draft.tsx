@@ -7,6 +7,7 @@ import { Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { QueryErrorRow } from "@/components/ui/query-error-row";
 import { useEncounters } from "@/hooks/use-encounters";
+import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
 import { FieldGroup } from "@/components/ui/field-group";
 import { NativeSelect } from "@/components/ui/native-select";
@@ -24,7 +25,7 @@ import { resolveAiRun } from "@/hooks/use-ai-run";
 import { useRecordCapabilities } from "@/hooks/use-record-capabilities";
 import { queryKeys } from "@/lib/query-keys";
 import { useTranslations, useFormatters } from "@/lib/i18n/context";
-import { visitPath } from "@/lib/encounters/visit-links";
+import { careVisitPath } from "@/lib/encounters/visit-links";
 import type { AiRunAccepted } from "@/lib/documents/ai-runs/types";
 import type { EncounterDTO } from "@/lib/encounters/dto";
 import type { VisitDraft } from "@/lib/validations/visit-extraction";
@@ -44,12 +45,7 @@ export function DocumentVisitDraft({
   if (inSharedRecord) return null;
   return (
     <>
-      <Button
-        type="button"
-        variant="outline"
-        className="min-h-11"
-        onClick={() => setOpen(true)}
-      >
+      <Button type="button" variant="outline" onClick={() => setOpen(true)}>
         <Sparkles className="size-4" aria-hidden />
         {t("visitExtraction.action")}
       </Button>
@@ -119,7 +115,7 @@ function DraftSheet({
         <div className="space-y-4">
           <p>{t("visitExtraction.saved")}</p>
           <Button asChild>
-            <Link href={visitPath(draft.savedEncounterId)}>
+            <Link href={careVisitPath(draft.savedEncounterId)}>
               {t("visitExtraction.openVisit")}
             </Link>
           </Button>
@@ -247,7 +243,7 @@ function ReviewDraft({
       <div className="mt-4 space-y-4">
         <p role="status">{t("visitExtraction.saved")}</p>
         <Button asChild>
-          <Link href={visitPath(save.data.encounterId)}>
+          <Link href={careVisitPath(save.data.encounterId)}>
             {t("visitExtraction.openVisit")}
           </Link>
         </Button>
@@ -459,7 +455,7 @@ function ReviewSaveControls({
   const { t } = useTranslations();
   return (
     <>
-      <label className="flex items-start gap-2 text-sm">
+      <Label className="flex items-start gap-2 text-sm">
         <input
           type="checkbox"
           className="mt-1 size-4 shrink-0"
@@ -467,17 +463,13 @@ function ReviewSaveControls({
           onChange={(e) => onReviewed(e.target.checked)}
         />
         {t("visitExtraction.reviewed")}
-      </label>
+      </Label>
       {error ? (
         <p role="alert" className="text-destructive text-sm">
           {t("visitExtraction.saveFailed")} {error.message}
         </p>
       ) : null}
-      <Button
-        type="submit"
-        className="min-h-11"
-        disabled={!reviewed || pending || !canSave}
-      >
+      <Button type="submit" disabled={!reviewed || pending || !canSave}>
         {pending
           ? t("visitExtraction.saving")
           : existing

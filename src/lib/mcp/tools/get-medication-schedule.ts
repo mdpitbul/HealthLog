@@ -1,4 +1,7 @@
 import { z } from "zod/v4";
+import { isMedicationActiveAt } from "@/lib/medications/medication-active";
+import { resolveDosesAt } from "@/lib/medications/dose-state/today";
+import { wireDoseState } from "@/lib/medications/dose-state/resolve";
 import { fenceUserText } from "@/lib/ai/coach/data-fence";
 import { medicationWindow } from "@/lib/medications/course-window";
 
@@ -52,6 +55,12 @@ const getMedicationScheduleOutput: z.ZodRawShape = {
         note: z.string().nullable(),
         nextDueAt: z.string().nullable(),
         overdue: z.boolean(),
+        // The next dose's resolved state (`dose-state/resolve.ts`), the same
+        // value the app's today list and card show.
+        doseState: z
+          .enum(["upcoming", "due", "overdue", "taken", "skipped", "missed"])
+          .nullable(),
+        takenLate: z.boolean(),
         asNeeded: z.boolean(),
         intakeTracked: z.boolean(),
         links: z.array(recordLinkSchema),
@@ -65,7 +74,7 @@ export const getMedicationScheduleTool: McpToolDefinition = {
   name: "get_medication_schedule",
   title: "Get the medication schedule",
   description:
-    "Fetch when the user's active medications are next due, and which are overdue right now. Reuses the same server-authoritative recurrence engine the medication cards render (open overdue slots win over future ones). Returns one row per active medication: its id (med:<id>, which fetch accepts), name, dose, the person's own note on it (directions such as when to take it relative to food; null when none), next-due instant, an overdue flag, an as-needed (PRN) flag, an intakeTracked flag, and its directly linked records (links: conditions, documents and visits, each with an id fetch accepts, a label, a date, and for a document imported from Paperless-ngx or Papra its sourceSystem and sourceId; [] when none; at most 25 with linksTruncated; documents only while the Documents module is on). As-needed medications and medications whose intake tracking is off (intakeTracked: false, kept as a record only) have no due time (nextDueAt: null). Returns { present: false } when no medications are tracked, and { present: false, reason: \"module_disabled\" } when the medications module is switched off.",
+    "Fetch when the user's active medications are next due, and which are overdue right now. Reuses the same server-authoritative recurrence engine the medication cards render (an open dose, due or overdue, wins over a future one). Returns one row per active medication: its id (med:<id>, which fetch accepts), name, dose, the person's own note on it (directions such as when to take it relative to food; null when none), next-due instant, an overdue flag (the resolver's overdue: past the on-time window), the next dose's resolved state (doseState: upcoming, due, overdue, taken, skipped or missed, with takenLate for a late take; a missed dose taken now still counts, late), an as-needed (PRN) flag, an intakeTracked flag, and its directly linked records (links: conditions, documents and visits, each with an id fetch accepts, a label, a date, and for a document imported from Paperless-ngx or Papra its sourceSystem and sourceId; [] when none; at most 25 with linksTruncated; documents only while the Documents module is on). As-needed medications and medications whose intake tracking is off (intakeTracked: false, kept as a record only) have no due time (nextDueAt: null). Returns { present: false } when no medications are tracked, and { present: false, reason: \"module_disabled\" } when the medications module is switched off.",
   inputShape: {},
   annotations: READ_ONLY_ANNOTATIONS,
   outputShape: getMedicationScheduleOutput,
@@ -82,7 +91,7 @@ export const getMedicationScheduleTool: McpToolDefinition = {
       return MODULE_DISABLED;
     }
     const now = new Date();
-    const [user, medications] = await Promise.all([
+    const [user, switchedOn] = await Promise.all([
       prisma.user.findUnique({
         where: { id: ctx.userId },
         select: { timezone: true },
@@ -93,6 +102,11 @@ export const getMedicationScheduleTool: McpToolDefinition = {
         orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       }),
     ]);
+    const userTz = user?.timezone || DEFAULT_TIMEZONE;
+    // #1952 — a course whose end date has passed is not an active medication.
+    const medications = switchedOn.filter((m) =>
+      isMedicationActiveAt(m, now, userTz),
+    );
 
     if (medications.length === 0) {
       annotate({
@@ -101,8 +115,6 @@ export const getMedicationScheduleTool: McpToolDefinition = {
       });
       return { present: false };
     }
-
-    const userTz = user?.timezone || DEFAULT_TIMEZONE;
 
     // Same feeder reads + horizon the medications list route / dashboard
     // builder use, so the open-overdue detection matches the in-app cards.
@@ -208,10 +220,32 @@ export const getMedicationScheduleTool: McpToolDefinition = {
       };
     });
 
+    // The next dose's resolved state, from each medication's dose ledger.
+    const nextDue = new Map<string, Date>();
+    medications.forEach((m, i) => {
+      const at = rows[i].nextDueAt;
+      if (at) nextDue.set(m.id, new Date(at));
+    });
+    const states = await resolveDosesAt({
+      userId: ctx.userId,
+      userTz,
+      at: nextDue,
+      now,
+    });
+    const withState = rows.map((row, i) => {
+      const resolved = states.get(medications[i].id);
+      const wire = resolved ? wireDoseState(resolved.state) : null;
+      return {
+        ...row,
+        doseState: wire?.state ?? null,
+        takenLate: wire?.takenLate ?? false,
+      };
+    });
+
     annotate({
       action: { name: "mcp.tool.invoked" },
       meta: { tool: "get_medication_schedule", present: true },
     });
-    return { present: true, medications: rows };
+    return { present: true, medications: withState };
   },
 };

@@ -34,6 +34,8 @@ import {
   injectionSitePrefsPatchSchema,
   labsLocalOcrPatchSchema,
   workoutRoutesPatchSchema,
+  showNavCountsPatchSchema,
+  dismissedHintsPatchSchema,
   unitPreferencePatchSchema,
   glucoseUnitPatchSchema,
   useCentralCodexPatchSchema,
@@ -351,6 +353,14 @@ const notificationPrefsResolved = z
         .describe(
           "Reorder lead time in days (0–60) the low-stock alert assumes. The alert fires this lead plus one dose-interval before the supply runs out so a refill arrives before the last dose. Default 10; a per-medication reorderLeadDays overrides it.",
         ),
+      snoozeMinutes: z
+        .number()
+        .int()
+        .min(5)
+        .max(240)
+        .describe(
+          'How long "Remind me later" defers a dose reminder, in minutes (5–240, default 30). One value for every surface: the web card, Telegram and the app\'s notification action show it as "Remind me later (30 min)". A snooze written without `snoozedUntil` defers by this much.',
+        ),
     }),
     mood: z.object({
       reminderHour: z
@@ -575,7 +585,23 @@ export const profileUpdateRequest = z
       .string()
       .nullable()
       .optional()
-      .describe("German KVNR. Empty/null clears it; mod-10 check enforced."),
+      .describe(
+        "The insurance number, checked under the rule of `insuranceNumberCountry` (sent in the same request, else stored, else DE) and stored normalised. Empty/null clears it. A value that fails the rule is not written and comes back in `rejectedFields` with code `invalid_kvnr`, `invalid_svnr`, `invalid_ahv`, `invalid_bsn`, `invalid_nir` or `invalid_member_id`.",
+      ),
+    insuranceNumberCountry: z
+      .string()
+      .nullable()
+      .optional()
+      .describe(
+        "ISO 3166-1 alpha-2 country whose rule the insurance number follows: DE (KVNR), AT (SVNR), CH (AHV number), NL (BSN) and FR (NIR) are checked against their check digit; every other country takes 3 to 30 letters, digits, spaces, hyphens or dots, as entered. A number stored without a country follows DE. Case-insensitive; empty/null clears it. A change the stored number would fail, sent without a new number, is refused with the stored number's rejection code.",
+      ),
+    insuranceGroupNumber: z
+      .string()
+      .nullable()
+      .optional()
+      .describe(
+        "The plan's group number beside a US member ID: 3 to 30 letters, digits, spaces, hyphens or dots. Kept only while the country is US; any other country clears it. Empty/null clears it.",
+      ),
     insurerIkNumber: z
       .string()
       .nullable()
@@ -594,7 +620,7 @@ export const profileUpdateRequest = z
   .meta({
     id: "ProfileUpdateRequest",
     description:
-      "Partial profile update. Every field is optional and an omitted field is left untouched. An explicit null clears any nullable field; an empty string also clears `displayName`, `dateOfBirth`, `gender`, `fullName`, `insurerName`, `insuranceNumber` and `insurerIkNumber`. `email` is not among them — it is validated as an address, so send null to clear it. `locale`, `timezone`, `timeFormat` and `dateFormat` are not clearable. `userId` is never accepted — it is narrowed from the session/token.",
+      "Partial profile update. Every field is optional and an omitted field is left untouched. An explicit null clears any nullable field; an empty string also clears `displayName`, `dateOfBirth`, `gender`, `fullName`, `insurerName`, `insuranceNumber`, `insuranceNumberCountry`, `insuranceGroupNumber` and `insurerIkNumber`. `email` is not among them — it is validated as an address, so send null to clear it. `locale`, `timezone`, `timeFormat` and `dateFormat` are not clearable. `userId` is never accepted — it is narrowed from the session/token.",
   });
 
 const profileResponse = z
@@ -631,7 +657,27 @@ const profileResponse = z
     insuranceNumber: z
       .string()
       .nullable()
-      .describe("German KVNR, decrypted for the form prefill."),
+      .describe(
+        "The insurance number as stored (compact for a checked country), decrypted for the form prefill.",
+      ),
+    insuranceNumberCountry: z
+      .string()
+      .nullable()
+      .describe(
+        "ISO 3166-1 alpha-2 country whose rule the insurance number follows: DE (KVNR), AT (SVNR), CH (AHV number), NL (BSN) and FR (NIR) are checked against their check digit; every other country takes 3 to 30 letters, digits, spaces, hyphens or dots, as entered. A number stored without a country follows DE. Null when no number and no country is stored.",
+      ),
+    insuranceNumberDisplay: z
+      .string()
+      .nullable()
+      .describe(
+        "The number written the way its country writes it (AT `NNNN DDMMYY`, CH `756.XXXX.XXXX.XX`, FR `S AA MM DD CCC OOO KK`, every other country as stored). Show this, never a format of the client's own.",
+      ),
+    insuranceGroupNumber: z
+      .string()
+      .nullable()
+      .describe(
+        "The plan's group number beside a US member ID: 3 to 30 letters, digits, spaces, hyphens or dots. Kept only while the country is US; any other country clears it. Null for every other country.",
+      ),
     // v1.18.0 — resolved module enable/disable map, identical to the
     // /api/auth/me projection. The native client reads this alias, so it
     // must carry the same server-authoritative module flags.
@@ -678,7 +724,19 @@ const profileUpdateResponse = z
       .describe("German insurer institution number (IKNR), 9 digits."),
     hasInsuranceNumber: z
       .boolean()
-      .describe("Whether a KVNR is on file (the value itself is not echoed)."),
+      .describe(
+        "Whether an insurance number is on file (the value itself is not echoed).",
+      ),
+    insuranceNumberCountry: z
+      .string()
+      .nullable()
+      .describe(
+        "The country the stored number follows, as GET reports it: DE for a number stored without one, null when there is neither.",
+      ),
+    insuranceGroupNumber: z
+      .string()
+      .nullable()
+      .describe("The US plan's group number; null for every other country."),
     rejectedFields: z
       .array(validationIssue)
       .optional()
@@ -689,7 +747,7 @@ const profileUpdateResponse = z
   .meta({
     id: "ProfileUpdateResponse",
     description:
-      "Profile echo returned by PATCH /api/user/profile. Reports KVNR presence as a boolean rather than re-emitting the decrypted value. NOT the shape `PUT /api/auth/profile` returns — the two share a handler but project it differently (see `AuthProfileUpdateResponse`), which is why this is no longer described as covering both.",
+      "Profile echo returned by PATCH /api/user/profile. Reports insurance-number presence as a boolean rather than re-emitting the decrypted value. NOT the shape `PUT /api/auth/profile` returns — the two share a handler but project it differently (see `AuthProfileUpdateResponse`), which is why this is no longer described as covering both.",
   });
 
 // v1.16.16 — AI-provider read surface. iOS gates Coach visibility off
@@ -699,6 +757,15 @@ const profileUpdateResponse = z
 // ever surfaced. `managedBy` reports the resolved provider origin: `user`
 // (BYOK), `local` (self-hosted Ollama/LM Studio), `server` (operator's
 // shared key), or null when no provider can serve the caller.
+const coachBudgetView = z
+  .object({
+    snapshotChars: z.number().int().optional(),
+    turnTokens: z.number().int().optional(),
+    maxRounds: z.number().int().optional(),
+    turnSeconds: z.number().int().optional(),
+  })
+  .nullable();
+
 const aiProviderResponse = z
   .object({
     provider: z
@@ -711,11 +778,24 @@ const aiProviderResponse = z
       ])
       .nullable()
       .describe("The user's selected provider, or null when none is set."),
-    model: z.string().nullable(),
+    model: z
+      .string()
+      .nullable()
+      .describe(
+        "The selected provider's model: Local's own model when `provider` is LOCAL, the shared model of the OpenAI and Anthropic providers otherwise.",
+      ),
     baseUrl: z
       .string()
       .nullable()
-      .describe("Custom base URL (LOCAL provider only); null otherwise."),
+      .describe(
+        "The LOCAL provider's base URL, whichever provider is selected (#1417). Read only for Local; no other provider is ever sent to it.",
+      ),
+    localModel: z
+      .string()
+      .nullable()
+      .describe(
+        "The LOCAL provider's own model, whichever provider is selected (#1417). Null runs Local on its client default.",
+      ),
     aiAvailable: z
       .boolean()
       .describe(
@@ -767,6 +847,12 @@ const aiProviderResponse = z
     ),
     compatReasoningEffort: reasoningEffortSchema.describe(
       "#1126 — the same for the OpenAI-compatible gateway entry.",
+    ),
+    localCoachBudget: coachBudgetView.describe(
+      "The Coach budget of the Local provider as a turn applies it (clamped to its bounds): snapshot characters, tokens, rounds and seconds. A field left out runs on the built-in value; null when none is set.",
+    ),
+    compatCoachBudget: coachBudgetView.describe(
+      "The same for the OpenAI-compatible gateway.",
     ),
     // v1.38.19 — the setup flow's last screen used to promise
     // that insights "work for you right away" as soon as `managedBy` read
@@ -965,7 +1051,9 @@ const deviceInfo = z
       .describe(
         "Which push transports this device row can currently be reached on. Derived from which token columns are populated, not from a stored list.",
       ),
-    lastSeenAt: isoDateTime(),
+    lastSeenAt: isoDateTime().describe(
+      "When the device was last seen. Moves when the app registers the device (`POST /api/devices`) and, since v1.48.0, on any request made with the app's sign-in token for that device, at most once an hour. The device is the one the token's refresh family names, never one a request header claims. A token with no device link (one from before the app sent `X-Device-Id`) moves it only through registration.",
+    ),
     createdAt: isoDateTime(),
     isCurrent: z
       .boolean()
@@ -988,7 +1076,7 @@ const devicePatchRequest = z
   .meta({
     id: "DevicePatchRequest",
     description:
-      "Per-device medication-reminder delivery override. `server` forces server-side dispatch to this device, `client` leaves it to the app's own local reminders, and `null` CLEARS the override so the device inherits the account default.",
+      "Per-device medication-reminder delivery override. `server` forces server-side dispatch to this device, `client` leaves it to the app's own local reminders, and `null` CLEARS the override so the device inherits the account-wide switch (`notificationPrefs.medication.clientManaged` or `deliveryDefault: \"client\"`). Since v1.48.0 the server's APNs send honours it per device, so a reminder can go to an iPad and not to the iPhone that reminds locally. It covers the reminder that announces a dose only: follow-ups for a dose still open, other pushes and the non-APNs channels are unaffected.",
   });
 
 const labsLocalOcrPatchRequest = labsLocalOcrPatchSchema.meta({
@@ -1010,6 +1098,26 @@ const workoutRoutesPatchRequest = workoutRoutesPatchSchema.meta({
 const workoutRoutesResponse = z
   .object({ storeWorkoutRoutes: z.boolean() })
   .meta({ id: "WorkoutRoutesResponse" });
+
+const showNavCountsPatchRequest = showNavCountsPatchSchema.meta({
+  id: "ShowNavCountsPatchRequest",
+  description:
+    "Show or hide the counts in the navigation (doses due, check-ups due). On by default.",
+});
+
+const showNavCountsResponse = z
+  .object({ showNavCounts: z.boolean() })
+  .meta({ id: "ShowNavCountsResponse" });
+
+const dismissedHintsPatchRequest = dismissedHintsPatchSchema.meta({
+  id: "DismissedHintsPatchRequest",
+  description:
+    "Put one-time hints away (`dismiss`) or bring them back (`restore`). An id is a hint family (`timeline-readiness`, `ai-setup`, `ai-consent-request`, `correlation-seasonal`, `i18n-banner`, `labs-changes`) or `family.member` (`i18n-banner.fr`, `labs-changes.<YYYY-MM-DD>` with the newest lab panel's day, so a new panel brings the hint back). Restoring a family restores its members too.",
+});
+
+const dismissedHintsResponse = z
+  .object({ dismissedHints: z.array(z.string()) })
+  .meta({ id: "DismissedHintsResponse" });
 
 const useCentralCodexPatchRequest = useCentralCodexPatchSchema.meta({
   id: "UseCentralCodexPatchRequest",
@@ -1089,14 +1197,20 @@ const aiTestResponse = z
       reason: z
         .string()
         .describe(
-          "English fallback prose for the code. Secret-free by construction — the provider's own error body is logged server-side and never returned.",
+          "English fallback prose for the code. Secret-free by construction: the provider's error body is logged server-side and never returned here.",
         ),
       httpStatus: z
         .number()
         .int()
         .nullable()
         .describe(
-          "The upstream status, when there was one. Null for a transport failure.",
+          "The upstream status, when there was one. Null for a transport failure or an answer without text.",
+        ),
+      providerMessage: z
+        .string()
+        .optional()
+        .describe(
+          "The provider's own error message, sanitised (secrets redacted, at most 300 characters). Only to an admin on a cookie session, the one caller who can fix the operator's key; absent for everyone else and whenever the provider gave none.",
         ),
     }),
   ])
@@ -1148,7 +1262,7 @@ const profileSummaryResponse = z
  * over the cap 413, and one that does not parse 400. All three are answered
  * before validation, and nothing is written.
  */
-const cappedScalarBodyRefusals = {
+export const cappedScalarBodyRefusals = {
   "400": {
     description: "The request body is not parseable JSON. Nothing was written.",
     content: { "application/json": { schema: errorEnvelope } },
@@ -1193,7 +1307,7 @@ export const profilePaths: NonNullable<ZodOpenApiObject["paths"]> = {
       tags: ["Auth"],
       summary: "Probe the AI provider connection",
       description:
-        "Sends a tiny fixed prompt to the resolved provider and reports whether it answered. The body is OPTIONAL: with no body the saved configuration is tested; with one, the unsaved selection is tested without touching the user row, so the settings surface can verify a credential before persisting it. Plaintext keys sent this way are never stored.\n\n**This route never returns 5xx, and that is deliberate.** A 5xx from the origin is rewritten to an HTML error page by a reverse proxy or CDN, and the client's `res.json()` then dies on `<!DOCTYPE`. So a provider failure comes back as **200 with `ok: false`** plus a categorised, secret-free `reasonCode`. Branch on `ok`, not on the status. The provider's own error text and body excerpt are logged for the operator and never put on the wire.\n\nThe probe is metered on the same daily AI budget every other AI surface writes to, because with an empty body it can resolve the OPERATOR's shared key — unmetered, that would be invisible spend on a surface that exists to answer 'are my settings right?'. A probe that fails is refunded.\n\nTwo ceilings: 5 per minute and 50 per day, per user.\n\nWith the operator\'s master AI switch off the probe is refused (403 `assistant.disabled.enabled`, `meta.reason = \"operator_disabled\"`): no AI call leaves the server then, and this is an AI call. When the switches cannot be read the answer fails closed with 403 `ai.unavailable` (`meta.reason = \"check_failed\"`) rather than the usual 503, for the no-5xx reason above.",
+        "Sends a tiny fixed prompt to the resolved provider and reports whether it answered. The body is OPTIONAL: with no body the saved configuration is tested; with one, the unsaved selection is tested without touching the user row, so the settings surface can verify a credential before persisting it. Plaintext keys sent this way are never stored.\n\n**This route never returns 5xx, and that is deliberate.** A 5xx from the origin is rewritten to an HTML error page by a reverse proxy or CDN, and the client's `res.json()` then dies on `<!DOCTYPE`. So a provider failure comes back as **200 with `ok: false`** plus a categorised, secret-free `reasonCode`. Branch on `ok`, not on the status. The provider's body excerpt is logged for the operator and never put on the wire; its sanitised error message reaches an admin on a cookie session as `providerMessage`.\n\nThe probe is metered on the same daily AI budget every other AI surface writes to, because with an empty body it can resolve the OPERATOR's shared key — unmetered, that would be invisible spend on a surface that exists to answer 'are my settings right?'. A probe that fails is refunded.\n\nTwo ceilings: 5 per minute and 50 per day, per user.\n\nWith the operator\'s master AI switch off the probe is refused (403 `assistant.disabled.enabled`, `meta.reason = \"operator_disabled\"`): no AI call leaves the server then, and this is an AI call. When the switches cannot be read the answer fails closed with 403 `ai.unavailable` (`meta.reason = \"check_failed\"`) rather than the usual 503, for the no-5xx reason above.",
       requestBody: {
         required: false,
         content: { "application/json": { schema: aiTestRequest } },
@@ -1258,7 +1372,7 @@ export const profilePaths: NonNullable<ZodOpenApiObject["paths"]> = {
       tags: ["Auth"],
       summary: "Update the calling user's AI-provider configuration",
       description:
-        "Partial update — an omitted key is left untouched, an explicit `null` (or an empty string, on the string fields) clears the column. Key material is write-only: it is encrypted at rest on the way in and the read never gives it back, only presence plus a four-character preview.\n\nOne implicit write is worth knowing about: switching `provider` to anything other than LOCAL, without naming `baseUrl` in the same request, CLEARS the stored base URL. The column is shared across providers, so leaving it would send a cloud key to a host that was configured for a self-hosted backend.\n\nA base URL — for LOCAL or for the OpenAI-compatible gateway — runs the SSRF floor: a private or internal host is refused unless the operator allowlisted that exact hostname on this instance.\n\nThe response is a bare `{ updated: true }` acknowledgement. It does not echo the resolved configuration, so a client that needs the new state re-reads the GET.\n\nA wrongly-typed value is refused, not skipped. Until this release the route inspected the body field by field with `typeof` guards, so a numeric `model` or a boolean `baseUrl` was dropped in silence and the write went ahead without it; a body of nothing but such keys came back as 'No valid fields' naming none of them. It runs the standard Zod parse now and answers the multi-issue 422 with the offending path.",
+        "Partial update — an omitted key is left untouched, an explicit `null` (or an empty string, on the string fields) clears the column. Key material is write-only: it is encrypted at rest on the way in and the read never gives it back, only presence plus a four-character preview.\n\n`baseUrl` is the LOCAL provider's base URL. It is kept when another provider is selected (until v1.48.2 it was cleared, which wiped a working Local setup); only the Local resolution ever reads it, so a cloud key is never sent to it. `model` is the model of the provider the request saves: Local's own model when `provider` (or, when the body names none, the saved provider) is LOCAL, the shared OpenAI / Anthropic model otherwise.\n\nA base URL — for LOCAL or for the OpenAI-compatible gateway — runs the SSRF floor: a private or internal host is refused unless the operator allowlisted that exact hostname on this instance.\n\nThe response is a bare `{ updated: true }` acknowledgement. It does not echo the resolved configuration, so a client that needs the new state re-reads the GET.\n\nA wrongly-typed value is refused, not skipped. Until this release the route inspected the body field by field with `typeof` guards, so a numeric `model` or a boolean `baseUrl` was dropped in silence and the write went ahead without it; a body of nothing but such keys came back as 'No valid fields' naming none of them. It runs the standard Zod parse now and answers the multi-issue 422 with the offending path.",
       requestBody: {
         required: true,
         content: { "application/json": { schema: aiProviderPatchRequest } },
@@ -1315,7 +1429,7 @@ export const profilePaths: NonNullable<ZodOpenApiObject["paths"]> = {
       tags: ["Auth"],
       summary: "Replace per-user Coach prompt-tuning preferences",
       description:
-        "Persists the supplied prefs. Body is validated against `CoachPrefs`; missing keys fall back to the documented defaults. Supports optimistic concurrency: echo the `updatedAt` from the last read as `baseUpdatedAt` and the write is refused with 409 if the row changed since; omit it for the legacy unconditional write.",
+        "Persists the supplied prefs. Body is validated against `CoachPrefs`; missing keys fall back to the documented defaults. Supports optimistic concurrency: echo the `updatedAt` from the last read as `baseUpdatedAt` and the write is refused with 409 if the prefs changed since; omit it for the legacy unconditional write.",
       requestBody: {
         required: true,
         content: { "application/json": { schema: coachPrefsPutRequest } },
@@ -1706,7 +1820,7 @@ export const profilePaths: NonNullable<ZodOpenApiObject["paths"]> = {
       tags: ["Auth"],
       summary: "Update the calling user's profile",
       description:
-        "Partial profile update — every field is optional. An explicit null (or empty string) clears a field. A non-empty `insurerIkNumber` must be exactly 9 digits (422 otherwise); a non-empty `insuranceNumber` (KVNR) must pass the mod-10 check. `userId` is never accepted from the body.",
+        "Partial profile update — every field is optional. An explicit null (or empty string) clears a field. A non-empty `insurerIkNumber` must be exactly 9 digits (422 otherwise); a non-empty `insuranceNumber` must pass the rule of its country (`insuranceNumberCountry`). `userId` is never accepted from the body.",
       requestBody: {
         required: true,
         content: { "application/json": { schema: profileUpdateRequest } },
@@ -1758,7 +1872,7 @@ export const profilePaths: NonNullable<ZodOpenApiObject["paths"]> = {
       tags: ["Notifications"],
       summary: "Update per-user notification preferences",
       description:
-        'Deep-merges the supplied partial shape over the persisted row — a PATCH touching only one category leaves the siblings intact. Always returns the fully-resolved next state so clients can hard-set their optimistic update. `medication.clientManaged: true` (or `deliveryDefault: "client"`) keeps the MEDICATION_REMINDER that announces a dose off APNs and leaves the follow-ups for a dose still open on it (v1.42.0); `medication.lowStockRunwayDays` (1–60, nullable, default 7) tunes the low-stock alert — null switches it off. Rate-limit 60/min per user.',
+        'Deep-merges the supplied partial shape over the persisted row — a PATCH touching only one category leaves the siblings intact. Always returns the fully-resolved next state so clients can hard-set their optimistic update. `medication.clientManaged: true` (or `deliveryDefault: "client"`) keeps the MEDICATION_REMINDER that announces a dose off APNs and leaves the follow-ups for a dose still open on it (v1.42.0); `medication.lowStockRunwayDays` (1–60, nullable, default 7) tunes the low-stock alert — null switches it off; `medication.snoozeMinutes` (5–240, default 30) is the snooze length. Rate-limit 60/min per user.',
       requestBody: {
         required: true,
         content: {
@@ -2323,6 +2437,60 @@ export const profilePaths: NonNullable<ZodOpenApiObject["paths"]> = {
       },
     },
   },
+  "/api/auth/me/dismissed-hints": {
+    patch: {
+      tags: ["Auth"],
+      summary: "Put one-time hints away or bring them back",
+      description:
+        "The one-time hints, notes and banners the caller has put away, stored on the account so a closed hint stays closed on every device. The current list is `dismissedHints` on `/api/auth/me`; a client shows a hint only while its id is absent there.\n\nIdempotent, audit-logged. Rate-limited 60 / min per user. The caller's own list: under a switched session it is still the caller's. An unknown id is 422.\n\nThe body is capped at 4 KB and must carry `Content-Type: application/json`. Anything larger is 413, a wrong content type is 415, and a body that is not JSON at all is 400.",
+      requestBody: {
+        required: true,
+        content: { "application/json": { schema: dismissedHintsPatchRequest } },
+      },
+      responses: {
+        "200": {
+          description: "The stored list after the change.",
+          content: {
+            "application/json": {
+              schema: dataEnvelope(
+                dismissedHintsResponse,
+                "PatchDismissedHintsEnvelope",
+              ),
+            },
+          },
+        },
+        ...cappedScalarBodyRefusals,
+        ...stdResponses,
+      },
+    },
+  },
+  "/api/auth/me/show-nav-counts": {
+    patch: {
+      tags: ["Auth"],
+      summary: "Show or hide the navigation counts",
+      description:
+        "Whether the sidebar and the More sheet show their counts: the doses due on Medications and the check-ups due on Checkups. On by default. While it is off a client shows no count and does not call `GET /api/nav/counts`. The current value is `showNavCounts` on `/api/auth/me`.\n\nHard-set, idempotent, audit-logged. Rate-limited 60 / min per user. The caller's own setting: under a switched session it is still the caller's.\n\nThe body is capped at 1 KB and must carry `Content-Type: application/json`. Anything larger is 413, a wrong content type is 415, and a body that is not JSON at all is 400.",
+      requestBody: {
+        required: true,
+        content: { "application/json": { schema: showNavCountsPatchRequest } },
+      },
+      responses: {
+        "200": {
+          description: "The stored flag.",
+          content: {
+            "application/json": {
+              schema: dataEnvelope(
+                showNavCountsResponse,
+                "PatchShowNavCountsEnvelope",
+              ),
+            },
+          },
+        },
+        ...cappedScalarBodyRefusals,
+        ...stdResponses,
+      },
+    },
+  },
   "/api/auth/me/use-central-codex": {
     get: {
       tags: ["Auth"],
@@ -2380,14 +2548,16 @@ export const profilePaths: NonNullable<ZodOpenApiObject["paths"]> = {
       description:
         "Writes the account's UI language and mirrors it into the locale cookie via `Set-Cookie`. Both halves matter: the column is what server-side work reads when there is no request to take a cookie from — a scheduled nudge, a Telegram message — and without it those went out in English however the person reads the app. The server-set cookie outlives the client-written one, which some browsers cap at seven days.\n\n" +
         "An ACTOR surface, and the clearest case for that mode existing: the interface language belongs to the person reading the screen, never to the record on it. Under a record scope this would write a delegate's choice onto the owner's row and then mail the owner in a language they may not read. A request that attaches the per-request account selector (the `AccountSelector` header parameter) is refused with 403 `sharing.not_permitted`. It keeps answering while a switch is on rather than merely refusing safely, because the language switcher fires a mount-time backfill on every page load.\n\n" +
-        "Idempotent: when the column already matches, the write is skipped and only the cookie is refreshed. Body capped at 4 KB.",
+        "A browser tab's write is held to the locale cookie it carries, which every switch writes before sending: a body that disagrees with that cookie is stale (another tab switched since it rendered) and a body sent with no cookie is the browser-language guess, which fills an empty column but never replaces a stored choice. In both cases nothing is written and the reply names the language in force, which the tab then adopts. The cookie is set only where the reply changes it, so a late reply cannot put an older language back. A Bearer caller states its choice in the body and it is stored as sent.\n\n" +
+        "Idempotent: when the column already matches, the write is skipped. Body capped at 4 KB.",
       requestBody: {
         required: true,
         content: { "application/json": { schema: localePutRequest } },
       },
       responses: {
         "200": {
-          description: "The accepted locale.",
+          description:
+            "The locale in force: the body's, or for a stale or guessed browser write the one the browser and account already hold.",
           content: {
             "application/json": {
               schema: dataEnvelope(

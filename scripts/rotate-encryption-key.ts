@@ -278,8 +278,7 @@ async function main() {
   // Columns: "codexAccessTokenEncrypted" "codexRefreshTokenEncrypted"
   // "telegramBotToken" "withingsClientIdEncrypted"
   // "withingsClientSecretEncrypted" "whoopClientIdEncrypted"
-  // "whoopClientSecretEncrypted" "fitbitClientIdEncrypted"
-  // "fitbitClientSecretEncrypted" "nightscoutUrlEncrypted"
+  // "whoopClientSecretEncrypted" "nightscoutUrlEncrypted"
   // "nightscoutTokenEncrypted" "polarAccessTokenEncrypted"
   // "polarUserIdEncrypted" "polarClientIdEncrypted"
   // "polarClientSecretEncrypted" "ouraAccessTokenEncrypted"
@@ -300,8 +299,6 @@ async function main() {
     "withingsClientSecretEncrypted",
     "whoopClientIdEncrypted",
     "whoopClientSecretEncrypted",
-    "fitbitClientIdEncrypted",
-    "fitbitClientSecretEncrypted",
     "googleHealthClientIdEncrypted",
     "googleHealthClientSecretEncrypted",
     "nightscoutUrlEncrypted",
@@ -352,13 +349,6 @@ async function main() {
     );
     results.push(
       await rotateStringColumn(
-        "FitbitConnection",
-        field,
-        prisma.fitbitConnection,
-      ),
-    );
-    results.push(
-      await rotateStringColumn(
         "GoogleHealthConnection",
         field,
         prisma.googleHealthConnection,
@@ -376,6 +366,34 @@ async function main() {
     ),
   );
 
+  // ───── Apple Wallet passes (String) ─────
+  // A WALLET link's raw token, and a device's pass push token. CARD links
+  // carry NULL and are skipped by `shouldRotate`.
+  results.push(
+    await rotateStringColumn(
+      "EmergencyCardLink",
+      "tokenEncrypted",
+      prisma.emergencyCardLink,
+    ),
+  );
+  results.push(
+    await rotateStringColumn(
+      "WalletPassRegistration",
+      "pushTokenEncrypted",
+      prisma.walletPassRegistration,
+    ),
+  );
+
+  // ───── Health Connect folder fetch (String) ─────
+  // Column: "credentialsEncrypted" — the WebDAV user name and app password.
+  results.push(
+    await rotateStringColumn(
+      "HealthConnectRemoteSource",
+      "credentialsEncrypted",
+      prisma.healthConnectRemoteSource,
+    ),
+  );
+
   // ───── AppSettings — operator credentials (String) ─────
   // Columns: "adminAiKeyEncrypted" "webPushVapidPrivateKeyEncrypted"
   // "adminCodexAccessTokenEncrypted" "adminCodexRefreshTokenEncrypted"
@@ -389,6 +407,34 @@ async function main() {
   ]) {
     results.push(
       await rotateStringColumn("AppSettings", field, prisma.appSettings),
+    );
+  }
+
+  // ───── Push relay — instance keys, sender key, collapse secret (String) ─────
+  for (const field of [
+    "instanceKeyEncrypted",
+    "pendingInstanceKeyEncrypted",
+    "previousInstanceKeyEncrypted",
+  ]) {
+    results.push(
+      await rotateStringColumn(
+        "PushRelayRegistration",
+        field,
+        prisma.pushRelayRegistration,
+      ),
+    );
+  }
+  for (const field of [
+    "senderKeyEncrypted",
+    "nextSenderKeyEncrypted",
+    "collapseSecretEncrypted",
+  ]) {
+    results.push(
+      await rotateStringColumn(
+        "PushEnvelopeKeys",
+        field,
+        prisma.pushEnvelopeKeys,
+      ),
     );
   }
 
@@ -463,6 +509,15 @@ async function main() {
       await rotateStringColumn("CycleDayLog", field, prisma.cycleDayLog),
     );
   }
+
+  // ───── CycleProfile — "pregnancyEncrypted" (String) ─────
+  results.push(
+    await rotateStringColumn(
+      "CycleProfile",
+      "pregnancyEncrypted",
+      prisma.cycleProfile,
+    ),
+  );
 
   // ───── Coach (Bytes columns) ─────
   // "encryptedContent" "resultsEncrypted" "trailEncrypted" "summaryEncrypted"
@@ -665,6 +720,44 @@ async function main() {
       prisma.symptomEvent,
     ),
   );
+  // The seizure diary: a type's name and rescue plan, and
+  // the free text on one seizure. Most text columns are NULL, which the walk
+  // skips.
+  for (const field of ["labelEncrypted", "rescuePlanEncrypted"] as const) {
+    results.push(
+      await rotateBytesColumn(
+        "SeizureTypeProfile",
+        field,
+        prisma.seizureTypeProfile,
+      ),
+    );
+  }
+  for (const field of [
+    "semiologyNoteEncrypted",
+    "auraEncrypted",
+    "witnessNoteEncrypted",
+    "noteEncrypted",
+  ] as const) {
+    results.push(
+      await rotateBytesColumn("SeizureEvent", field, prisma.seizureEvent),
+    );
+  }
+  // Meal entries (#1116): the food or meal name. NULL names are skipped.
+  results.push(
+    await rotateBytesColumn("MealEntry", "nameEncrypted", prisma.mealEntry),
+  );
+  // Imaging exams (#1672): body part, facility, requesting doctor and
+  // conclusion. NULL columns are skipped by the walk.
+  for (const field of [
+    "bodyPartEncrypted",
+    "facilityEncrypted",
+    "requestingDoctorEncrypted",
+    "conclusionEncrypted",
+  ] as const) {
+    results.push(
+      await rotateBytesColumn("ImagingExam", field, prisma.imagingExam),
+    );
+  }
   // v1.42 — a life event's title and note. The note is NULL on most rows,
   // which the walk skips.
   results.push(
@@ -793,6 +886,21 @@ async function main() {
   // v1.39.1 — a procedure's body site.
   results.push(
     await rotateBytesColumn("Encounter", "bodySiteEncrypted", prisma.encounter),
+  );
+  // A treatment series' title and note.
+  results.push(
+    await rotateBytesColumn(
+      "TreatmentSeries",
+      "titleEncrypted",
+      prisma.treatmentSeries,
+    ),
+  );
+  results.push(
+    await rotateBytesColumn(
+      "TreatmentSeries",
+      "noteEncrypted",
+      prisma.treatmentSeries,
+    ),
   );
   results.push(
     await rotateBytesColumn(
@@ -973,7 +1081,7 @@ async function main() {
   // of the text alone would leave the tokens hashed under the OLD subkey and
   // search would silently miss the row. This dedicated block re-encrypts the
   // text AND re-tokenises from the decrypted plaintext under the NEW subkey in
-  // the same update (P2-D7). Bounded id-cursor batches — the text is capped but
+  // the same update. Bounded id-cursor batches — the text is capped but
   // still a blob, so an unbounded findMany is avoided. Idempotent: rows already
   // on the active key are skipped, so an interrupted run resumes safely.
   {

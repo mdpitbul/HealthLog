@@ -16,6 +16,7 @@ import { BATCH_COVERAGE_DAYS } from "@/lib/dashboard/batch-chart-types";
 import { MEASUREMENT_TYPE_LABEL_KEYS } from "@/lib/measurements/type-label-keys";
 import { importWithRetry } from "@/lib/retry-import";
 
+import type { ChartCapableWidgetId } from "@/components/dashboard/dashboard-gates";
 import type { DashboardTileContext } from "./tile-context";
 import type { BatchedSeriesRow } from "./use-dashboard-data";
 
@@ -91,7 +92,8 @@ export interface ChartEntry {
  */
 interface ChartTile {
   id: string;
-  widget: string;
+  /** Typed against the one capability list Settings also reads. */
+  widget: ChartCapableWidgetId;
   orderOffset?: number;
   revealGated?: boolean;
   visible: (ctx: DashboardTileContext) => boolean;
@@ -158,7 +160,6 @@ export const CHART_TILES: readonly ChartTile[] = [
         chartKey: "weight",
         types: ["WEIGHT"],
         title: ctx.t("dashboard.weight"),
-        colors: ["var(--chart-1)"],
         unit: ctx.unitDisplay.unitFor("WEIGHT"),
         valueBands: ctx.weightDisplayBands,
         valueScale: ctx.unitDisplay.transformFor("WEIGHT").factor,
@@ -181,7 +182,6 @@ export const CHART_TILES: readonly ChartTile[] = [
           chartKey: "bmi",
           types: ["WEIGHT"],
           title: ctx.t("targets.bmi"),
-          colors: ["var(--dracula-yellow)"],
           unit: "kg/m²",
           valueMode: "bmi",
           valueBands: BMI_BANDS,
@@ -206,7 +206,6 @@ export const CHART_TILES: readonly ChartTile[] = [
         chartKey: "bp",
         types: ["BLOOD_PRESSURE_SYS", "BLOOD_PRESSURE_DIA"],
         title: ctx.t("dashboard.bloodPressure"),
-        colors: ["var(--chart-3)", "var(--chart-4)"],
         unit: "mmHg",
         targetZones: ctx.bpTargetZones,
       }),
@@ -229,7 +228,6 @@ export const CHART_TILES: readonly ChartTile[] = [
         title: hasRestingHr(ctx)
           ? ctx.t(MEASUREMENT_TYPE_LABEL_KEYS.RESTING_HEART_RATE)
           : ctx.t("dashboard.pulse"),
-        colors: ["var(--success)"],
         unit: "bpm",
         valueBands: hasRestingHr(ctx) ? ctx.pulseBands : undefined,
       }),
@@ -245,7 +243,6 @@ export const CHART_TILES: readonly ChartTile[] = [
         chartKey: "bodyFat",
         types: ["BODY_FAT"],
         title: ctx.t("dashboard.bodyFat"),
-        colors: ["var(--warning)"],
         unit: "%",
         valueBands: ctx.bodyFatBands,
       }),
@@ -281,7 +278,6 @@ export const CHART_TILES: readonly ChartTile[] = [
           chartKey: "sleep",
           types: ["SLEEP_DURATION"],
           title: ctx.t("dashboard.sleep") ?? "Sleep",
-          colors: ["var(--chart-4)"],
           unit: "h",
         },
         { batched: false },
@@ -298,7 +294,6 @@ export const CHART_TILES: readonly ChartTile[] = [
         chartKey: "steps",
         types: ["ACTIVITY_STEPS"],
         title: ctx.t("dashboard.steps") ?? "Steps",
-        colors: ["var(--success)"],
       }),
   },
   {

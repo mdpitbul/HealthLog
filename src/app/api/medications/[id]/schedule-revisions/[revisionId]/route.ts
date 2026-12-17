@@ -40,7 +40,7 @@ import {
   toRevisionPayloadEntry,
   type ScheduleRevisionEntry,
 } from "@/lib/medications/scheduling/schedule-eras";
-import { invalidateUserMedications } from "@/lib/cache/invalidate";
+import { afterMedicationChange } from "@/lib/medications/after-dose-change";
 import type { Prisma } from "@/generated/prisma/client";
 
 type RouteParams = { params: Promise<{ id: string; revisionId: string }> };
@@ -115,7 +115,7 @@ export const PATCH = apiHandler(
           source: true,
           supersededByRevisionId: true,
           validUntil: true,
-          // v1.37.0 — the pre-image the audit row carries (C4).
+          // v1.37.0 — the pre-image the audit row carries.
           validFrom: true,
         },
       });
@@ -279,7 +279,7 @@ export const PATCH = apiHandler(
     // v1.16.9 — an era write re-segments the bands every cached payload
     // (list next-due, compliance cells, dashboard tally) was built on;
     // hard-evict so the next read reflects the new history immediately.
-    invalidateUserMedications(user.id, { evict: true });
+    afterMedicationChange(user.id, request.headers.get("x-device-id"));
 
     return apiSuccess({
       id: outcome.revision.id,
@@ -300,7 +300,7 @@ export const PATCH = apiHandler(
 
 /**
  * v1.37.0 — a one-line rendering of an era's dosing plan, for the audit row
- * a hard delete leaves behind (C3). Defensive by construction: a malformed
+ * a hard delete leaves behind. Defensive by construction: a malformed
  * payload degrades to an empty string rather than throwing on a delete path.
  */
 function summarisePayloadForAudit(payload: unknown): string {
@@ -332,7 +332,7 @@ export const DELETE = apiHandler(
     const revision = await prisma.medicationScheduleRevision.findUnique({
       where: { id: revisionId },
       // v1.37.0 — the era's own dates and payload summary go into the audit
-      // row (C3); the row itself does not survive the delete.
+      // row; the row itself does not survive the delete.
       select: {
         id: true,
         medicationId: true,
@@ -394,7 +394,7 @@ export const DELETE = apiHandler(
     // v1.16.9 — an era write re-segments the bands every cached payload
     // (list next-due, compliance cells, dashboard tally) was built on;
     // hard-evict so the next read reflects the new history immediately.
-    invalidateUserMedications(user.id, { evict: true });
+    afterMedicationChange(user.id, request.headers.get("x-device-id"));
 
     return apiSuccess({ deleted: true });
   },

@@ -20,6 +20,7 @@
  * fabricating a constant.
  */
 import { prisma } from "@/lib/db";
+import { readNewestRowsPerType } from "@/lib/measurements/newest-per-type";
 import { triggersRestMode } from "@/lib/illness/rest-mode";
 import {
   buildComplianceMedicationContext,
@@ -41,7 +42,6 @@ import {
   type NamedSeries,
 } from "@/lib/insights/correlation-discovery";
 import { resolveLabFields } from "@/lib/labs/serialise";
-import { wallClockInTz } from "@/lib/tz/wall-clock";
 import {
   ENVIRONMENT_FIELDS,
   environmentFieldValue,
@@ -51,6 +51,7 @@ import {
   buildAlcoholDailySeries,
   buildComplianceDailySeries,
   buildNutrientDailySeries,
+  wholeNutrientDays,
   buildOvernightClimateSeries,
   buildTrainingLoadSeries,
   buildWorkoutMinutesSeries,
@@ -65,7 +66,7 @@ import { metricKeyForType } from "@/lib/measurements/cumulative-day-sum";
 import { pickCanonicalSourceRows } from "@/lib/analytics/source-priority";
 import {
   reconstructSleepSessions,
-  daySleepMinutes,
+  nightSleepMinutes,
   pickMainNightAndNaps,
   type SleepStageRow,
 } from "@/lib/analytics/sleep-night";
@@ -92,10 +93,8 @@ import { dateOnlyKey } from "@/lib/tz/date-only";
 import { dayValueRows } from "@/lib/measurements/day-mean";
 import { usesHourlyMeanDay } from "@/lib/measurements/day-statistic";
 import { decryptSymptomText } from "@/lib/symptoms/server";
-import {
-  MAX_ACTIVE_SYMPTOM_DEFINITIONS,
-  SYMPTOM_CHANNEL_PREFIX,
-} from "@/lib/symptoms/shared";
+import { readCorrelationSymptomEvents } from "@/lib/symptoms/correlation-channel-read";
+import { SYMPTOM_CHANNEL_PREFIX } from "@/lib/symptoms/shared";
 
 /**
  * v1.21.0 (FDREXTEND) — build the user's MEDICATION_COMPLIANCE daily series.
@@ -452,40 +451,21 @@ export async function fetchCustomMetricBehaviourSeries(
 }
 
 /**
- * Ceiling on `SYMPTOM:<id>` channels. The definition cap already holds the
- * active set at eight; restated here so the matrix bound does not depend on a
- * route check staying where it is.
- */
-export const MAX_SYMPTOM_CORRELATION_CHANNELS = MAX_ACTIVE_SYMPTOM_DEFINITIONS;
-
-/**
- * v1.40 — one OUTCOME series per active person-defined symptom, keyed
+ * v1.40 — one OUTCOME series per active symptom channel, keyed
  * `SYMPTOM:<definitionId>` and labelled with the decrypted name (the data
  * label `interpret()` prefers over the key). Daily value = that day's highest
  * intensity; see `buildSymptomEventDailySeries` for the zero-fill rule. Hidden
- * definitions are not channels. A symptom whose name cannot be decrypted is
- * left out rather than shown under its database id.
+ * definitions are not channels, and of the active ones the matrix takes the
+ * most logged in the window (`pickCorrelationSymptoms`), at most
+ * `MAX_SYMPTOM_CORRELATION_CHANNELS`, in that order. A symptom whose name
+ * cannot be decrypted is left out rather than shown under its database id.
  */
 export async function fetchSymptomEventSeries(
   userId: string,
   tz: string,
   since: Date,
 ): Promise<NamedSeries[]> {
-  const definitions = await prisma.symptomDefinition.findMany({
-    where: { userId, isActive: true },
-    orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }, { id: "asc" }],
-    take: MAX_SYMPTOM_CORRELATION_CHANNELS,
-    select: {
-      id: true,
-      labelEncrypted: true,
-      events: {
-        where: { occurredAt: { gte: since } },
-        orderBy: [{ occurredAt: "desc" }, { id: "desc" }],
-        take: 5000,
-        select: { occurredAt: true, intensity: true },
-      },
-    },
-  });
+  const definitions = await readCorrelationSymptomEvents(userId, since);
   const series: NamedSeries[] = [];
   for (const definition of definitions) {
     const label = decryptSymptomText(definition.labelEncrypted, "label");
@@ -503,12 +483,6 @@ export async function fetchSymptomEventSeries(
     );
   }
   return series;
-}
-
-/** Day key (YYYY-MM-DD) for an instant in the user's display timezone. */
-function tzDayKey(at: Date, tz: string): string {
-  const { year, month, day } = wallClockInTz(at, tz);
-  return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
 }
 
 const MEASUREMENT_READ_CAP = 20000;
@@ -529,8 +503,9 @@ export interface MeasurementWindowFetch {
  * period narrative. Hoisted here so a fourth independently-maintained copy
  * can't drift the way the period-narrative one did.
  *
- * Orders DESC + caps at {@link MEASUREMENT_READ_CAP}, then re-sorts ASC in
- * JS so a dense account's cap falls on the OLDEST rows, never the newest —
+ * Reads newest-first under {@link MEASUREMENT_READ_CAP}, shared fairly
+ * across the types, and returns ASC, so a dense account's cap falls on the
+ * OLDEST rows of the densest types, never the newest —
  * the inverse of a naive `orderBy asc, take N`, which silently drops the
  * NEWEST reads once an account's in-window row count crosses the cap
  * (exactly backwards for a recent-window read, e.g. the Coach's emerging-
@@ -545,30 +520,19 @@ export async function fetchMeasurementWindowSeries(
   since: Date,
   types: MeasurementType[],
 ): Promise<MeasurementWindowFetch> {
-  const rowsDesc = await prisma.measurement.findMany({
-    where: {
-      userId,
-      deletedAt: null,
-      measuredAt: { gte: since },
-      type: { in: types },
-    },
-    orderBy: { measuredAt: "desc" },
-    take: MEASUREMENT_READ_CAP,
-    select: {
-      type: true,
-      value: true,
-      measuredAt: true,
-      source: true,
-      deviceType: true,
-      sleepStage: true,
-    },
+  // #1398: the cap is shared fairly across the types (each keeps at least its
+  // share, a sparse one all of its window). Newest-first across all of them,
+  // a dense pulse stream filled it within days and starved every sparse
+  // channel out of the window.
+  const { rows, cappedTypes } = await readNewestRowsPerType(userId, types, {
+    perTypeCap: MEASUREMENT_READ_CAP,
+    totalCap: MEASUREMENT_READ_CAP,
+    since,
   });
-  const measurementsCapped = rowsDesc.length >= MEASUREMENT_READ_CAP;
+  const measurementsCapped = cappedTypes.length > 0;
 
   const byType = new Map<string, MeasurementSeriesRow[]>();
-  for (const m of [...rowsDesc].sort(
-    (a, b) => a.measuredAt.getTime() - b.measuredAt.getTime(),
-  )) {
+  for (const m of rows) {
     const list = byType.get(m.type) ?? [];
     list.push({
       value: m.value,
@@ -576,6 +540,8 @@ export async function fetchMeasurementWindowSeries(
       source: m.source,
       deviceType: m.deviceType,
       sleepStage: m.sleepStage,
+      externalId: m.externalId ?? null,
+      ingestTokenId: m.ingestTokenId,
     });
     byType.set(m.type, list);
   }
@@ -657,7 +623,7 @@ function factorDailyMeans(
   for (const l of links) {
     if (!Number.isFinite(l.rating)) continue;
     const value = l.inverse ? l.scaleMin + l.scaleMax - l.rating : l.rating;
-    const day = tzDayKey(l.at, tz);
+    const day = userDayKey(l.at, tz);
     const days =
       byFactor.get(l.key) ?? new Map<string, { sum: number; count: number }>();
     const acc = days.get(day) ?? { sum: 0, count: 0 };
@@ -762,7 +728,7 @@ export function toDailyMeans(
   const byDay = new Map<string, { sum: number; count: number }>();
   for (const r of rows) {
     if (!Number.isFinite(r.value)) continue;
-    const day = tzDayKey(r.at, tz);
+    const day = userDayKey(r.at, tz);
     const acc = byDay.get(day) ?? { sum: 0, count: 0 };
     acc.sum += r.value;
     acc.count += 1;
@@ -781,6 +747,10 @@ export interface MeasurementSeriesRow {
   deviceType: string | null;
   /** Only populated (and only consulted) for SLEEP_DURATION rows. */
   sleepStage: SleepStageRow["sleepStage"] | null;
+  /** A sleep row's externalId, for the session mark (`sleep/session-mark.ts`). */
+  externalId?: string | null;
+  /** The token an `EXTERNAL` row arrived with; part of a sleep writer. */
+  ingestTokenId: string | null;
 }
 
 /**
@@ -834,12 +804,9 @@ function buildSleepDailySeries(
   tz: string,
   priorityJson: unknown,
 ): DailySeriesPoint[] {
-  const stageRows: SleepStageRow[] = rows.map((r) => ({
-    value: r.value,
-    measuredAt: r.at,
-    sleepStage: r.sleepStage,
-    source: r.source,
-    deviceType: r.deviceType,
+  const stageRows: SleepStageRow[] = rows.map(({ at, ...r }) => ({
+    ...r,
+    measuredAt: at,
   }));
   const sessions = reconstructSleepSessions(stageRows, tz, priorityJson);
 
@@ -850,13 +817,13 @@ function buildSleepDailySeries(
     byNight.set(s.night, list);
   }
 
-  // A day's sleep is the main night plus its naps (`daySleepMinutes`), the
-  // total the series route and the sleep score read.
+  // A day's sleep point is the night (`nightSleepMinutes`), as the series
+  // route and the sleep score read it; a nap is not added to it.
   const points: DailySeriesPoint[] = [];
   for (const [night, nightSessions] of byNight) {
     const day = pickMainNightAndNaps(nightSessions);
     if (!day.main && day.naps.length === 0) continue;
-    points.push({ day: night, value: daySleepMinutes(day) });
+    points.push({ day: night, value: nightSleepMinutes(day) });
   }
   return points.sort((a, b) => (a.day < b.day ? -1 : 1));
 }
@@ -879,14 +846,14 @@ function buildCumulativeDailySeries(
         })),
         metricKey,
         priorityJson,
-        (d) => tzDayKey(d, tz),
+        (d) => userDayKey(d, tz),
       ).canonicalRows
     : rows.map((r) => ({ measuredAt: r.at, value: r.value }));
 
   const byDay = new Map<string, number>();
   for (const row of canonicalRows) {
     if (!Number.isFinite(row.value)) continue;
-    const key = tzDayKey(row.measuredAt, tz);
+    const key = userDayKey(row.measuredAt, tz);
     byDay.set(key, (byDay.get(key) ?? 0) + row.value);
   }
   return [...byDay.entries()]
@@ -1167,7 +1134,7 @@ export async function fetchLabDraws(
     const resolved = resolveLabFields(row, row.biomarker);
     draws.push({
       key: `LAB:${resolved.analyte}`,
-      day: tzDayKey(row.takenAt, tz),
+      day: userDayKey(row.takenAt, tz),
       value: row.value,
     });
   }
@@ -1176,14 +1143,11 @@ export async function fetchLabDraws(
 
 // ─── v1.44 — the extended channel families ─────────────────────────────────
 
-/**
- * Upper bound on nutrient rows read for one scan: 180 days × 28 codes × two
- * sources is about ten thousand; the cap falls on the oldest rows.
- */
-const NUTRIENT_READ_CAP = 12_000;
+/** Nutrient rows read per scan: 180 days × 37 codes × three sources. */
+const NUTRIENT_READ_CAP = 20_000;
 
 /**
- * HYDRATION, CAFFEINE and up to four micronutrients from the nutrient log.
+ * HYDRATION, CAFFEINE and the capped micronutrient and macro channels.
  * The caller skips this read when the opt-in `nutrients` module is off.
  */
 export async function fetchNutrientSeries(
@@ -1195,9 +1159,10 @@ export async function fetchNutrientSeries(
     where: { userId, day: { gte: userDayKey(since, tz) } },
     orderBy: { day: "desc" },
     take: NUTRIENT_READ_CAP,
-    select: { day: true, nutrient: true, amount: true },
+    select: { day: true, nutrient: true, amount: true, source: true },
   });
-  return buildNutrientDailySeries(rows, { minDays: MIN_PAIRED_N });
+  const whole = wholeNutrientDays(rows, NUTRIENT_READ_CAP);
+  return buildNutrientDailySeries(whole, { minDays: MIN_PAIRED_N });
 }
 
 /** The mood read the alcohol channel shares its cap with. */

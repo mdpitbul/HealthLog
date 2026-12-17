@@ -9,7 +9,7 @@ import { SettingsCard } from "@/components/settings/settings-card";
 import { Button } from "@/components/ui/button";
 import { ConfirmButton } from "@/components/ui/confirm-button";
 import { useMounted } from "@/hooks/use-mounted";
-import { PRIORITY_ITEM_KINDS } from "@/lib/daily/priority-item";
+import { HERO_ITEM_KINDS } from "@/lib/daily/priority-item";
 import { DEFAULT_DASHBOARD_LAYOUT } from "@/lib/dashboard-layout";
 import { useTranslations } from "@/lib/i18n/context";
 
@@ -82,11 +82,17 @@ export function DashboardLayoutSection({ id }: { id: string }) {
               upper strip, the chart in the lower row); the spacers reserve
               the drag handle and the arrow pair so the headings line up with
               the switches below. */}
-          <div className="text-muted-foreground flex items-center gap-2 px-3 pb-1 text-xs font-medium tracking-wide uppercase">
+          <div className="text-muted-foreground flex items-center gap-2 px-3 pb-1 text-xs font-medium">
             <span className="w-7" aria-hidden="true" />
             <span className="flex-1" aria-hidden="true" />
             <span className="w-12 text-center">
               {t("dashboard.layoutTileColumn")}
+            </span>
+            <span
+              className="w-12 text-center"
+              title={t("dashboard.layoutPinColumn")}
+            >
+              {t("dashboard.layoutPinShort")}
             </span>
             <span className="w-12 text-center">
               {t("dashboard.layoutChartColumn")}
@@ -113,6 +119,20 @@ export function DashboardLayoutSection({ id }: { id: string }) {
         </div>
       )}
 
+      {!dirty && remote && (
+        <p className="text-muted-foreground text-xs">
+          {layout &&
+          JSON.stringify(layout.widgets) ===
+            JSON.stringify(DEFAULT_DASHBOARD_LAYOUT.widgets) &&
+          JSON.stringify(layout.enabledHeroItemKinds ?? HERO_ITEM_KINDS) ===
+            JSON.stringify(DEFAULT_DASHBOARD_LAYOUT.enabledHeroItemKinds) &&
+          (layout.hero ?? "score") === DEFAULT_DASHBOARD_LAYOUT.hero &&
+          layout.todayCardVisible !== false
+            ? t("dashboard.layoutUsingDefaults")
+            : t("dashboard.layoutCustomized")}
+        </p>
+      )}
+
       {/* Reset is a secondary action, so it reads in the same row as save
           rather than from the header's status slot. */}
       <SettingsCardActions>
@@ -120,7 +140,6 @@ export function DashboardLayoutSection({ id }: { id: string }) {
           slot="settings-dashboard-layout-reset"
           variant="outline"
           size="sm"
-          className="min-h-11 sm:min-h-9"
           icon={<RotateCcw className="h-3.5 w-3.5" />}
           label={t("dashboard.layoutReset")}
           title={t("dashboard.layoutResetTitle")}
@@ -135,7 +154,6 @@ export function DashboardLayoutSection({ id }: { id: string }) {
             <Button
               variant="outline"
               size="sm"
-              className="min-h-11 sm:min-h-9"
               onClick={() => setDraft(null)}
               disabled={saveMutation.isPending}
             >
@@ -143,7 +161,6 @@ export function DashboardLayoutSection({ id }: { id: string }) {
             </Button>
             <Button
               size="sm"
-              className="min-h-11 sm:min-h-9"
               data-slot="settings-dashboard-layout-save"
               onClick={() => layout && saveMutation.mutate(layout)}
               disabled={saveMutation.isPending}
@@ -156,20 +173,6 @@ export function DashboardLayoutSection({ id }: { id: string }) {
           </>
         )}
       </SettingsCardActions>
-
-      {!dirty && remote && (
-        <p className="text-muted-foreground text-xs">
-          {layout &&
-          JSON.stringify(layout.widgets) ===
-            JSON.stringify(DEFAULT_DASHBOARD_LAYOUT.widgets) &&
-          JSON.stringify(layout.enabledHeroItemKinds ?? PRIORITY_ITEM_KINDS) ===
-            JSON.stringify(DEFAULT_DASHBOARD_LAYOUT.enabledHeroItemKinds) &&
-          (layout.hero ?? "score") === DEFAULT_DASHBOARD_LAYOUT.hero &&
-          layout.todayCardVisible !== false
-            ? t("dashboard.layoutUsingDefaults")
-            : t("dashboard.layoutCustomized")}
-        </p>
-      )}
     </SettingsCard>
   );
 }

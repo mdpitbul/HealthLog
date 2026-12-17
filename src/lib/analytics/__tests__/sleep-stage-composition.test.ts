@@ -8,6 +8,8 @@ vi.mock("@/lib/db", () => ({
   prisma: {
     measurement: { findMany: vi.fn() },
     auditLog: { create: vi.fn() },
+    // The night's metric lines (#1419); none in this input.
+    $queryRaw: vi.fn(async () => []),
   },
 }));
 
@@ -26,6 +28,7 @@ vi.mock("@/lib/rollups/measurement-read", () => ({
 
 vi.mock("@/lib/modules/gate", () => ({
   requireModuleEnabled: vi.fn(async () => ({ enabled: true })),
+  isModuleEnabled: vi.fn(async () => true),
 }));
 
 vi.mock("@/lib/logging/context", async (importOriginal) => {
@@ -61,6 +64,7 @@ function row(iso: string, stage: string, minutes: number): SleepStageRow {
     measuredAt: new Date(iso),
     sleepStage: stage as SleepStageRow["sleepStage"],
     value: minutes,
+    ingestTokenId: null,
     source: "APPLE_HEALTH" as SleepStageRow["source"],
   };
 }
@@ -103,11 +107,12 @@ describe("buildSleepStageComposition", () => {
   it("keeps an afternoon nap out of the night's stage composition", () => {
     const rows = [...NIGHT_ROWS, ...NAP_ROWS];
 
-    // What the per-wake-day totals say — the shape this surface used to
-    // publish. The nap's CORE is inside the night.
+    // The per-wake-day reconstruction keeps the nap out of the night too;
+    // only its day total carries the nap.
     const folded = reconstructSleepNights(rows, "UTC", null);
     expect(folded).toHaveLength(1);
-    expect(folded[0].stages.CORE).toBe(400);
+    expect(folded[0].stages.CORE).toBe(290);
+    expect(folded[0].dayAsleepMinutes).toBe(folded[0].asleepMinutes + 110);
 
     const composition = buildSleepStageComposition(rows, "UTC", null, 30);
     expect(composition).not.toBeNull();

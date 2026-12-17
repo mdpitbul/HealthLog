@@ -74,8 +74,10 @@ const DIGEST: DailyDigest = {
   restMode: null,
   line: "Blood pressure is holding steady.",
   worthALook: [],
+  asks: [],
   justIn: null,
   reactionLine: null,
+  languages: { response: "en", briefing: "en", reaction: null },
 };
 
 const callGet = GET as unknown as (req: NextRequest) => Promise<Response>;
@@ -119,5 +121,21 @@ describe("GET /api/daily/digest", () => {
     expect(body.error).toBeNull();
     expect(body.data).toEqual(DIGEST);
     expect(vi.mocked(loadDailyDigest)).toHaveBeenCalledOnce();
+  });
+});
+
+describe("GET /api/daily/digest — the reader's language (#176)", () => {
+  it("leaves a browser's language to its cookie and the account", async () => {
+    const req = new NextRequest(new URL("http://localhost/api/daily/digest"), {
+      headers: { "accept-language": "nl-NL,nl;q=0.9" },
+    });
+    await callGet(req);
+    // No locale override; the admin question is asked on a browser session
+    // on its own record (the loader still checks the role), and the Wallet
+    // offer is weighed at the origin the request reached.
+    expect(vi.mocked(loadDailyDigest).mock.calls[0][2]).toEqual({
+      adminAsks: true,
+      walletOrigin: "http://localhost",
+    });
   });
 });

@@ -7,7 +7,10 @@ import { I18nProvider } from "@/lib/i18n/context";
 // These fixtures are the caller's own record, which is every kind; the
 // delegation cases are covered in
 // `src/components/__tests__/delegated-write-affordances.test.tsx`.
-vi.mock("@/hooks/use-record-capabilities", () => ({
+vi.mock("@/hooks/use-record-capabilities", async (importOriginal) => ({
+  holdsOwnerRights: (
+    await importOriginal<typeof import("@/hooks/use-record-capabilities")>()
+  ).holdsOwnerRights,
   useRecordCapabilities: () => ({
     inSharedRecord: false,
     canWrite: false,
@@ -44,7 +47,17 @@ vi.mock("@/components/dashboard/quick-entry-forms.lazy", () => ({
   SymptomEntryForm: () => <div data-testid="symptom-form" />,
 }));
 
-import { CapturePicker } from "../capture-picker";
+// The types the person logged by hand most recently, newest first.
+const recentRef: { value: string[] } = { value: [] };
+vi.mock("@/components/measurements/entry/use-entry-recall", () => ({
+  useRecentEntryTypes: () => recentRef.value,
+}));
+
+import {
+  CapturePicker,
+  captureFormDescription,
+  captureKindForPath,
+} from "../capture-picker";
 
 function render() {
   return renderToStaticMarkup(
@@ -82,5 +95,55 @@ describe("<CapturePicker> — switched-off modules", () => {
     const html = render();
     expect(html).toContain('data-testid="capture-picker-mood"');
     expect(html).toContain('data-testid="capture-picker-medication"');
+  });
+});
+
+describe("<CapturePicker> — recently logged types", () => {
+  it("offers each recent type as its own row under Measurement", () => {
+    modulesRef.value = undefined;
+    recentRef.value = ["WEIGHT", "BLOOD_PRESSURE"];
+    const html = render();
+    const measurement = html.indexOf(
+      'data-testid="capture-picker-measurement"',
+    );
+    const weight = html.indexOf(
+      'data-testid="capture-picker-measurement-WEIGHT"',
+    );
+    const bp = html.indexOf(
+      'data-testid="capture-picker-measurement-BLOOD_PRESSURE"',
+    );
+    const medication = html.indexOf('data-testid="capture-picker-medication"');
+    expect(measurement).toBeGreaterThan(-1);
+    expect(weight).toBeGreaterThan(measurement);
+    expect(bp).toBeGreaterThan(weight);
+    expect(medication).toBeGreaterThan(bp);
+    expect(html).toContain(">Weight<");
+    recentRef.value = [];
+  });
+
+  it("offers none before anything was logged", () => {
+    modulesRef.value = undefined;
+    recentRef.value = [];
+    expect(render()).not.toContain("capture-picker-measurement-");
+  });
+});
+
+describe("the capture form's description", () => {
+  it("says what the intake sheet records, like the medications page's sheet", () => {
+    const t = (key: string) => key;
+    expect(captureFormDescription("medication", t)).toBe(
+      "medications.intakeForm.description",
+    );
+    expect(captureFormDescription("mood", t)).toBeUndefined();
+    expect(captureFormDescription(null, t)).toBeUndefined();
+  });
+});
+
+describe("the tab bar's plus on a domain page", () => {
+  it("opens the workout form on the workouts page and the chooser elsewhere", () => {
+    expect(captureKindForPath("/insights/workouts")).toBe("workout");
+    expect(captureKindForPath("/insights/workouts/w-1")).toBeNull();
+    expect(captureKindForPath("/")).toBeNull();
+    expect(captureKindForPath(null)).toBeNull();
   });
 });

@@ -29,9 +29,12 @@ export type ChannelType = (typeof CHANNEL_TYPES)[number];
 
 export const EVENT_TYPES = [
   "MEDICATION_REMINDER",
-  // The next three and PERSONAL_RECORD are never sent; see
-  // `UNSENT_EVENT_TYPES`.
+  // A sustained level shift in a stable vital, from the health-status
+  // changepoint scan (`src/lib/jobs/measurement-anomaly-check.ts`). Default
+  // OFF, at most once a week, once per shift, in the local morning.
   "MEASUREMENT_ANOMALY",
+  // The next two and PERSONAL_RECORD are never sent; see
+  // `UNSENT_EVENT_TYPES`.
   "COMPLIANCE_LOW",
   "WITHINGS_SYNC_FAILED",
   "SYSTEM_ALERT",
@@ -95,6 +98,14 @@ export const EVENT_TYPES = [
   // user-visible Telegram message on every dose would be noise). Routed
   // through the dedicated intake-sync sender, not the alert cascade.
   "MEDICATION_INTAKE_SYNC",
+  // A visible, quiet confirmation that a dose was recorded on ANOTHER
+  // device or integration (a pill box, the web, Telegram). Silent pushes are
+  // throttled and never reach a force-quit app, and only a remote alert lets
+  // the iOS Notification Service Extension withdraw a local reminder, so
+  // this one is an `alert` push at `passive` interruption level. APNs-only,
+  // sent by `medication-intake-sync.ts` beside the silent push, one per slot
+  // per coalescing window.
+  "MEDICATION_INTAKE_RECORDED",
   // v1.23 — account-security alert (new-device / new-location sign-in). Fired
   // by the login completion path on the first sighting of a coarse device
   // fingerprint. ON by default at the channel layer: a sign-in the user did
@@ -129,6 +140,24 @@ export const EVENT_TYPES = [
   // An admin routes it per channel in the /notifications matrix, where only
   // admins see the row (`eventTypesForRole`).
   "BACKUP_HEALTH",
+  // A seizure cluster just formed under the person's own rule (#1368): sent
+  // once per cluster, only when somebody else logged the seizure that formed
+  // it, and never for a back-filled one (`src/lib/seizures/cluster-notify.ts`).
+  // Default OFF, see EVENT_DEFAULT_ENABLED. On a managed profile it reaches
+  // the guardians, like a medication reminder.
+  "SEIZURE_CLUSTER",
+  // A source that delivers on its own every day has gone quiet: an iPhone
+  // whose Apple Health upload stopped (a force-quit app gets no silent push
+  // and no background delivery, so only a visible notification still reaches
+  // it), or a ring, watch or cloud the integration watchdog flagged
+  // (`src/lib/sync-stall/notice.ts`). Sent once per stall, in the person's
+  // daytime, and at most once a day. Default ON, see EVENT_DEFAULT_ENABLED.
+  "SYNC_STALLED",
+  // "Your emergency card is ready for Wallet": once per pass, at most twice
+  // per person, only while the pass is live, downloadable and in no Wallet
+  // yet, never for a managed profile and never after the person's no
+  // (`src/lib/emergency-card/wallet-pass/ready-push.ts`). Default ON.
+  "EMERGENCY_CARD_WALLET_READY",
 ] as const;
 export type EventType = (typeof EVENT_TYPES)[number];
 
@@ -142,6 +171,7 @@ export const MANAGED_GUARDIAN_FANOUT_EVENTS = [
   "MEASUREMENT_REMINDER",
   "MEDICATION_LOW_STOCK",
   "SAFETY_FLOOR_ALERT",
+  "SEIZURE_CLUSTER",
 ] as const;
 export type ManagedGuardianFanoutEvent =
   (typeof MANAGED_GUARDIAN_FANOUT_EVENTS)[number];
@@ -157,7 +187,9 @@ export type ManagedGuardianFanoutEvent =
  */
 export const EVENT_DEFAULT_ENABLED: Record<EventType, boolean> = {
   MEDICATION_REMINDER: true,
-  MEASUREMENT_ANOMALY: true,
+  // OFF by default (the PERSONAL_RECORD precedent): a push about one's own
+  // vitals is something a person asks for, per channel, or never gets.
+  MEASUREMENT_ANOMALY: false,
   COMPLIANCE_LOW: true,
   WITHINGS_SYNC_FAILED: true,
   SYSTEM_ALERT: true,
@@ -198,6 +230,12 @@ export const EVENT_DEFAULT_ENABLED: Record<EventType, boolean> = {
   // toggle: this is plumbing that keeps the user's own devices coherent,
   // not a notification the user chooses to receive.
   MEDICATION_INTAKE_SYNC: true,
+  // OFF at the channel layer, ON in effect for an account whose phone keeps
+  // its own medication reminders (`clientManaged`, or a device that asks for
+  // client delivery): those reminders can only be withdrawn by a remote
+  // alert. An explicit per-channel row wins either way
+  // (`medication-intake-sync.ts`, `recordedConfirmationEnabled`).
+  MEDICATION_INTAKE_RECORDED: false,
   // v1.23 — ON by default; a new-device sign-in is a security event the user
   // needs surfaced. An explicit per-channel `NotificationPreference` row
   // (enabled=false) still suppresses it for a user who opts out.
@@ -219,6 +257,19 @@ export const EVENT_DEFAULT_ENABLED: Record<EventType, boolean> = {
   // ON by default; see the note on `EVENT_TYPES`. Only admins are ever
   // addressed, and at most once per state change per signal.
   BACKUP_HEALTH: true,
+  // OFF by default (the PERSONAL_RECORD precedent): whoever wants to hear
+  // about clusters turns it on per channel, so nobody is woken by a push
+  // they never asked for.
+  SEIZURE_CLUSTER: false,
+  // ON by default: a source that stopped delivering is lost data the person
+  // cannot see from the phone that stopped, and the notice is the only way it
+  // reaches them. It is built not to nag (once per stall, its own cadence
+  // decides, daytime only, one a day), and a switch in Settings >
+  // Notifications > Alerts turns it off on every channel.
+  SYNC_STALLED: true,
+  // One push per pass, asked for by making the pass; the person's no in the
+  // app silences it for good.
+  EMERGENCY_CARD_WALLET_READY: true,
 };
 
 /** Event types only an admin is ever sent, and only an admin is shown. */
@@ -232,7 +283,6 @@ export const ADMIN_ONLY_EVENT_TYPES: readonly EventType[] = ["BACKUP_HEALTH"];
  * `SYSTEM_ALERT`.
  */
 export const UNSENT_EVENT_TYPES = [
-  "MEASUREMENT_ANOMALY",
   "COMPLIANCE_LOW",
   "WITHINGS_SYNC_FAILED",
   "PERSONAL_RECORD",
@@ -349,6 +399,12 @@ export interface NotificationPayload {
    * paths may set it, and safety-floor is the only SYSTEM_ALERT admission.
    */
   managedFanoutEvent?: ManagedGuardianFanoutEvent;
+  /**
+   * Guardians a managed record's fan-out must not reach: the person whose own
+   * action caused the delivery (a guardian who logged the seizure that formed
+   * a cluster already knows). Applied where the fan-out picks its guardians.
+   */
+  excludeRecipientUserIds?: readonly string[];
   /**
    * Internal rendering hook for record-owned notification content. The
    * dispatcher invokes it only after choosing a recipient, then removes it

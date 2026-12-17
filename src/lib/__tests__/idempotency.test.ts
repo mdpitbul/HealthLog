@@ -58,6 +58,8 @@ import {
   isCachableStatus,
   canonicalJson,
   requestFingerprint,
+  markNotReplayable,
+  NOT_REPLAYABLE_HEADER,
 } from "../idempotency";
 import { prisma } from "@/lib/db";
 import { getSession } from "@/lib/auth/session";
@@ -189,7 +191,34 @@ describe("withIdempotency", () => {
     expect(handler).toHaveBeenCalledTimes(1); // not called again
   });
 
-  it("does not cache a successful response marked no-store", async () => {
+  it("does not cache an answer marked not replayable, and takes the mark off", async () => {
+    const handler = vi.fn(async () =>
+      markNotReplayable(
+        NextResponse.json({ data: { failed: 1 }, error: null }),
+      ),
+    );
+    const wrapped = withIdempotency<[NextRequest]>(handler, async () => "u-1");
+
+    const response = await wrapped(
+      makeRequest("POST", { "idempotency-key": "abc-12345678" }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get(NOT_REPLAYABLE_HEADER)).toBeNull();
+    expect(prisma.idempotencyKey.updateMany).not.toHaveBeenCalled();
+    expect(prisma.idempotencyKey.deleteMany).toHaveBeenCalled();
+  });
+
+  it("takes the mark off an answer that never reaches the cache", async () => {
+    const wrapped = withIdempotency<[NextRequest]>(
+      async () => markNotReplayable(NextResponse.json({ data: 1 })),
+      async () => "u-1",
+    );
+    const response = await wrapped(makeRequest("POST"));
+    expect(response.headers.get(NOT_REPLAYABLE_HEADER)).toBeNull();
+  });
+
+  it("does not cache a successful response the handler marked no-store", async () => {
     const handler = vi.fn(async () =>
       NextResponse.json(
         { data: { failed: 1 }, error: null },
@@ -376,7 +405,7 @@ describe("withIdempotency concurrency claim (A3)", () => {
   });
 });
 
-// Audit C-4 / phase P2: defaultUserIdResolver must support both cookie
+// Audit C-4: defaultUserIdResolver must support both cookie
 // sessions AND Bearer tokens. Without the Bearer fallback, idempotency
 // silently turned off for the iOS / external-ingest paths it was built for.
 describe("defaultUserIdResolver (audit C-4)", () => {
@@ -399,6 +428,18 @@ describe("defaultUserIdResolver (audit C-4)", () => {
     } as Awaited<ReturnType<typeof getSession>>);
     mockHeader(null);
     expect(await defaultUserIdResolver()).toBe("u-cookie");
+  });
+
+  it("scopes to the cookie session beside a Bearer that is not one of the app's tokens", async () => {
+    vi.mocked(getSession).mockResolvedValue({
+      session: { id: "s-1" },
+      user: { id: "u-cookie", role: "USER" },
+    } as Awaited<ReturnType<typeof getSession>>);
+    // A reverse proxy's own credential, forwarded in the same header.
+    mockHeader("Bearer eyJhbGciOiJSUzI1NiJ9.e30.c2ln");
+    vi.mocked(prisma.apiToken.findUnique).mockClear();
+    expect(await defaultUserIdResolver()).toBe("u-cookie");
+    expect(prisma.apiToken.findUnique).not.toHaveBeenCalled();
   });
 
   it("falls back to Bearer-token resolution when no cookie session", async () => {
@@ -551,7 +592,7 @@ describe("withIdempotency body-content exclusion (P12)", () => {
   });
 });
 
-// V3 audit STILL-V2-NEW: the cachable-status filter (do-not-cache for
+// V3 audit: the cachable-status filter (do-not-cache for
 // 401/403/408/429/5xx) had zero tests, so a regression that re-cached an
 // expired bearer token's 401 would have been silent.
 describe("isCachableStatus do-not-cache rules (V3 audit)", () => {

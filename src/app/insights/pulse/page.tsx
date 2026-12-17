@@ -17,7 +17,6 @@ import { MetricStatStrip } from "@/components/insights/metric-stat-strip";
 import { CoachReadStrip } from "@/components/insights/derived/coach-read-strip";
 import { MetricCorrelationCard } from "@/components/insights/metric-correlation-card";
 import { MeasurementDiversityNudge } from "@/components/insights/measurement-diversity-nudge";
-import { MetricTargetSummary } from "@/components/insights/metric-target-summary";
 import { EcgCrossLink } from "@/components/insights/ecg-cross-link";
 import { SubPageShell } from "@/components/insights/sub-page-shell";
 import dynamic from "next/dynamic";
@@ -52,7 +51,8 @@ const IntradayPulseChart = dynamic(
  * to steady-state resting readings and would misreport an expected
  * workout spike in the raw PULSE series as "out of target". The
  * personal target + its band belong on the dedicated
- * `/insights/resting-pulse` page, against the clean resting series.
+ * `/insights/resting-pulse` page, against the clean resting series. The
+ * resting-pulse target card lives there too.
  *
  * Analytics fetch + empty-state branch consume `useInsightsAnalytics()`
  * + `<MetricEmptyState>`. VO₂ max is a cardio-fitness metric, so the page
@@ -95,19 +95,18 @@ export default function InsightsPulsPage() {
   // Brand-new accounts (no manual logs, no Apple-Health upload yet)
   // see a one-line empty-state with a CTA into
   // `/measurements?add=PULSE` rather than a chart skeleton over a
-  // blank target band. v1.4.27 MB6 — query-param replaces the dead
+  // blank target band. v1.4.27 — query-param replaces the dead
   // `/measurements/new` route.
   if (isEmpty) {
     return (
       <SubPageShell
         title={t("insights.pulseSectionTitle")}
-        description={t("insights.subPage.pulsDescription")}
+        info={t("insights.subPage.pulsDescription")}
         explainerMetric="pulse"
       >
         <MetricEmptyState
           icon={<Heart className="size-6" />}
           title={t("insights.emptyState.pulse.title")}
-          description={t("insights.emptyState.pulse.description")}
           cta={
             <Button size="sm" asChild>
               <Link href="/measurements?add=PULSE">
@@ -124,14 +123,13 @@ export default function InsightsPulsPage() {
   return (
     <SubPageShell
       title={t("insights.pulseSectionTitle")}
-      description={t("insights.subPage.pulsDescription")}
+      info={t("insights.subPage.pulsDescription")}
       explainerMetric="pulse"
       statStrip={
         <MetricStatStrip
           pending={analyticsLoading}
           summary={pulseSummary}
           unit="bpm"
-          seriesLabel={t("insights.pulseSectionTitle")}
           icon={Heart}
           windowStats={statsByType?.PULSE ?? null}
           windowPending={!statsSettled}
@@ -156,11 +154,6 @@ export default function InsightsPulsPage() {
         types={hasRestingHr ? ["PULSE", "RESTING_HEART_RATE"] : ["PULSE"]}
         title={t("charts.pulse")}
         titleIcon={Heart}
-        colors={
-          hasRestingHr
-            ? ["var(--chart-2)", "var(--chart-3)"]
-            : ["var(--chart-2)"]
-        }
         unit="bpm"
         compareBaseline={compareBaseline}
         userTimezone={user?.timezone}
@@ -173,8 +166,6 @@ export default function InsightsPulsPage() {
           rate with the resting baseline and any cautious elevated-at-rest
           window. Computed on demand from raw for today; non-diagnostic. */}
       <IntradayPulseChart userTimezone={user?.timezone} />
-
-      <MetricTargetSummary slug="pulse" />
 
       {/* v1.12.0 — Pulse owns the mood × pulse correlation (relocated off
           the overview onto its metric page). */}

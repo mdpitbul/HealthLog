@@ -123,6 +123,25 @@ Client registration essentials only — the IdP's own docs cover the rest.
   an operator decision (a manual `users.oidc_issuer` / `users.oidc_sub`
   update), not something a login can do.
 
+## Sessions
+
+A sign-in through the identity provider creates an ordinary HealthLog
+session, and from then on the two sessions are independent:
+
+- Signing out at the provider, or the provider's session expiring, does
+  **not** end the HealthLog session. HealthLog does not take part in the
+  provider's logout (no front- or back-channel logout).
+- The HealthLog session ends on its own idle timeout and absolute lifetime
+  (`SESSION_IDLE_TIMEOUT_DAYS`, `SESSION_MAX_LIFETIME_DAYS`; the app's
+  refresh tokens on `REFRESH_TOKEN_MAX_LIFETIME_DAYS`), when the person signs
+  out of HealthLog, or when the session is revoked in Settings, Security or by
+  an admin. After that, the next sign-in goes to the provider again.
+- Disabling a person at the provider stops new sign-ins, not existing
+  sessions. To cut someone off at once, also end their HealthLog sessions
+  (an admin password reset ends every sign-in, the app's included).
+
+Details: [`docs/security/authentication.md`](../security/authentication.md#sessions).
+
 ## OIDC_ONLY
 
 `OIDC_ONLY="true"` disables password and passkey login **server-side**
@@ -165,7 +184,7 @@ Consequences to accept before turning it on:
 | `discovery request failed: 3xx`                                                               | Discovery redirects are not followed (egress policy pins `redirect: "manual"`). Point `OIDC_ISSUER_URL` at the final URL — e.g. include the realm/application path, match `http` vs `https`, add/remove `www`.                                                  |
 | IdP shows its own "invalid redirect URI" page                                                 | The mismatch happens **at the IdP**, before HealthLog is involved. Compare the registered URI against `${NEXT_PUBLIC_APP_URL}/api/auth/oidc/callback` byte for byte — scheme and port included.                                                                 |
 | Sign-in loops back with "failed" and the log shows an `exp`/`nbf` claim error                 | Clock skew beyond the 60 s tolerance. Fix NTP on the IdP or app box.                                                                                                                                                                                            |
-| "Your identity provider did not mark your email address as verified"                          | The IdP omits `email_verified` or sends `false`. Mark the address verified at the IdP (Keycloak: user → Email verified; Authentik: verify the email stage) — HealthLog will not link or provision without it.                                                   |
+| "Your identity provider did not mark your email address as verified"                          | The IdP omits `email_verified` or sends `false`. Mark the address verified at the IdP (Keycloak: user > Email verified; Authentik: verify the email stage) — HealthLog will not link or provision without it.                                                   |
 | "An account with this email address already exists here. Sign in to it once …"                | The IdP email matches a local account that is not linked yet. Sign in to that account with its password or passkey within ten minutes and the link is made. If nobody knows that account's password, an operator decides which account the identity belongs to. |
 | "That email address belongs to an account that is already linked to a different SSO identity" | Deliberate: identities never re-bind silently. See "Linking is once" above.                                                                                                                                                                                     |
 | SSO button missing                                                                            | One of the three provider vars is empty or not whitelisted in compose. `pnpm check-env` shows which.                                                                                                                                                            |

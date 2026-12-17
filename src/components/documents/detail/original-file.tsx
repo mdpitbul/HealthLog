@@ -1,12 +1,15 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Download, ExternalLink } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
+import { ListGroup, ListItem } from "@/components/ui/list-row";
 import { Skeleton } from "@/components/ui/skeleton";
 import { createFencedBlobLoader } from "@/hooks/use-fenced-object-url";
-import { useTranslations } from "@/lib/i18n/context";
+import { formatBytes } from "@/lib/format/bytes";
+import { useFormatters, useTranslations } from "@/lib/i18n/context";
 import { cn } from "@/lib/utils";
 
 /**
@@ -90,11 +93,9 @@ export function DocumentDownloadButton({
       onClick={() => void onClick()}
     >
       <Download className="size-4" aria-hidden />
-      <span className="hidden sm:inline">
-        {blocked
-          ? t("documents.detail.loadError")
-          : t("documents.detail.download")}
-      </span>
+      {blocked
+        ? t("documents.detail.loadError")
+        : t("documents.detail.download")}
     </Button>
   );
 }
@@ -102,15 +103,16 @@ export function DocumentDownloadButton({
 /**
  * Open the stored original in a new browser tab, for the types the browser
  * renders itself (the inline serving class: PDF, JPEG, PNG, WebP, GIF), so a
- * long report gets the browser's own zoom and search.
+ * long report gets the browser's own zoom and search. An entry of the sheet's
+ * "⋯".
  *
  * It opens the object URL the sheet already holds rather than the route: a
  * plain navigation carries no record-session assertion, so the fence would
  * refuse it once the session has been inside a shared record. The bytes are
  * already in hand, so the tab opens inside the click and no popup blocker
- * steps in. A type outside the inline class never gets the control.
+ * steps in. A type outside the inline class never gets the entry.
  */
-export function DocumentOpenInTabButton({
+export function DocumentOpenInTabItem({
   readyUrl,
   unavailable,
 }: {
@@ -119,21 +121,53 @@ export function DocumentOpenInTabButton({
 }) {
   const { t } = useTranslations();
   return (
-    <Button
-      variant="outline"
+    <DropdownMenuItem
       data-slot="document-open-in-tab"
       disabled={readyUrl === null || unavailable}
-      aria-label={t("documents.detail.openInNewTab")}
-      onClick={() => {
+      onSelect={() => {
         if (readyUrl) window.open(readyUrl, "_blank", "noopener");
       }}
     >
-      <ExternalLink className="size-4" aria-hidden />
-      <span className="hidden sm:inline">
-        {t("documents.detail.openInNewTab")}
-      </span>
-    </Button>
+      <ExternalLink aria-hidden />
+      {t("documents.detail.openInNewTab")}
+    </DropdownMenuItem>
   );
+}
+
+const subscribeNever = () => () => {};
+
+/**
+ * Whether this browser can show a PDF inside the page.
+ *
+ * Chrome on Android has no in-page PDF viewer: a PDF loaded into a frame is
+ * handed to the download path instead of being drawn, and on a plain-http
+ * origin that download is refused as insecure, so the frame paints Chrome's
+ * "This content is blocked. Contact the site owner to fix the issue." page.
+ * Over HTTPS the same frame would only start a download. Either way there is
+ * no preview to show, and `navigator.pdfViewerEnabled` is the standard way
+ * the browser says so. The server render assumes a viewer, which is what
+ * every browser that reports nothing has.
+ */
+export function usePdfViewerEnabled(): boolean {
+  return useSyncExternalStore(
+    subscribeNever,
+    () =>
+      typeof navigator === "undefined" || navigator.pdfViewerEnabled !== false,
+    () => true,
+  );
+}
+
+/**
+ * Whether a document is drawn inside the sheet: an inline-class type, and,
+ * for a PDF, a browser that can draw one. Everything else gets the download
+ * block, never an empty or blocked frame.
+ */
+export function rendersInline(
+  doc: { servingClass: string; mimeType: string },
+  pdfViewerEnabled: boolean,
+): boolean {
+  if (doc.servingClass !== "inline") return false;
+  return doc.mimeType !== "application/pdf" || pdfViewerEnabled;
 }
 
 /** Inline preview for Class A documents; skeleton until the blob paints. */
@@ -259,5 +293,48 @@ export function InlinePreview({
         />
       )}
     </div>
+  );
+}
+
+/**
+ * The stored file as one row: its type glyph, its name, and when it came in
+ * with its size. Under a preview it names the file; where the sheet draws no
+ * preview (a download-only type, or a PDF on a browser with no in-page
+ * viewer) it is all the sheet shows of it, and the footer's Download fetches
+ * the bytes at click.
+ */
+export function DocumentFileRow({
+  doc,
+  title,
+  Icon,
+}: {
+  doc: { filename: string | null; byteSize: number; createdAt: string };
+  title: string;
+  Icon: React.ComponentType<{
+    className?: string;
+    "aria-hidden"?: boolean;
+  }> | null;
+}) {
+  const { t, locale } = useTranslations();
+  const format = useFormatters();
+  return (
+    <ListGroup data-slot="document-file-row">
+      <ListItem
+        icon={
+          Icon ? (
+            <span className="bg-muted text-muted-foreground flex size-8 items-center justify-center rounded-lg">
+              <Icon className="size-4" aria-hidden />
+            </span>
+          ) : undefined
+        }
+        title={
+          <span title={doc.filename ?? title}>{doc.filename ?? title}</span>
+        }
+        meta={t("documents.detail.uploadedMeta", {
+          date: format.date(doc.createdAt),
+          size: formatBytes(doc.byteSize, locale),
+        })}
+      />
+    </ListGroup>
   );
 }

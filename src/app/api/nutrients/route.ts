@@ -4,7 +4,8 @@
  * Feeds the read-only settings card (Settings → Sources): per nutrient
  * with data inside the window, the latest synced day + total and the
  * count of days carrying data — the smallest honest surface for "what
- * does the server hold". Catalog order, no pagination (≤ 26 rows).
+ * does the server hold". Catalog order, no pagination (one row per catalog
+ * code at most).
  * Module-gated like the ingest path: 403 `module.disabled` when the
  * opt-in `nutrients` module is off. `userId` is narrowed from auth.
  *
@@ -24,6 +25,7 @@ import { requireModuleEnabled } from "@/lib/modules/gate";
 import { readNutrientOverview } from "@/lib/nutrients/read";
 import { nutrientOverviewQuerySchema } from "@/lib/validations/nutrients";
 import { DEFAULT_TIMEZONE } from "@/lib/tz/format";
+import { ownRecord } from "@/lib/own-key";
 
 export const dynamic = "force-dynamic";
 
@@ -66,7 +68,7 @@ function parseLastIngestDetails(raw: string | null): LastIngestDetails | null {
   ) {
     return null;
   }
-  const skippedByReason: Record<string, number> = {};
+  const skippedByReason = ownRecord<number>();
   const rawByReason = obj.skippedByReason;
   if (rawByReason && typeof rawByReason === "object") {
     for (const [reason, count] of Object.entries(

@@ -11,6 +11,7 @@ import type { Prisma } from "@/generated/prisma/client";
 import type { HealthKitRequestSyncTrigger } from "@/lib/integrations/healthkit-type-sync";
 import { getUnitForType, VALUE_RANGES } from "@/lib/validations/measurement";
 import type { DeviceType } from "@/lib/validations/source-priority";
+import { ownValue } from "@/lib/own-key";
 
 /** One HealthKit sample (or `stats:` aggregate) as the route parsed it. */
 export interface BatchIngestEntry {
@@ -23,10 +24,23 @@ export interface BatchIngestEntry {
   categoryValue?: number;
   valueMin?: number;
   valueMax?: number;
+  /** Per-item answers of a PHQ-9 / GAD-7 scored assessment. */
+  assessmentAnswers?: number[];
   externalId: string;
   externalSourceVersion?: string;
+  /**
+   * When the phone computed a `stats:` day total (ISO). Compared with the
+   * stored row's; ignored on every other entry.
+   */
+  computedAt?: string;
   source?: "APPLE_HEALTH" | "MANUAL";
   deviceType?: DeviceType | null;
+  /**
+   * IANA zone the sample was taken in (HealthKit `HKMetadataKeyTimeZone`).
+   * Checked per entry; a name the server cannot read in SQL is stored as
+   * null (the profile zone), and the entry itself is still written.
+   */
+  timeZone?: string;
 }
 
 /** The parsed request: the entries and the client's declared wake reason. */
@@ -42,6 +56,11 @@ export interface BatchIngestInput {
   entries: BatchIngestEntry[];
   syncTrigger: HealthKitRequestSyncTrigger | undefined;
   ipAddress: string | null;
+  /**
+   * The caller's `X-Device-Id`: the device the stall detector stamps as
+   * delivering (`recordDeviceHealthIngest`). Not a credential.
+   */
+  deviceToken?: string | null;
 }
 
 /**
@@ -107,7 +126,7 @@ export function outOfRangeResult(
   type: string,
   convertedValue: number,
 ): EntryResult {
-  const band = VALUE_RANGES[type];
+  const band = ownValue(VALUE_RANGES, type);
   return {
     index,
     status: "skipped",

@@ -18,14 +18,14 @@ import { resolveWeightTargetOverride } from "@/lib/analytics/effective-range";
 import { pickCanonicalSourceRows } from "@/lib/analytics/source-priority";
 import { reconstructNights } from "@/lib/insights/derived/sleep-score";
 import { pickCumulativeDaySum } from "@/lib/measurements/cumulative-day-sum";
+import { ageInYears } from "@/lib/tz/date-only";
 import { userDayKey } from "@/lib/tz/format";
-import { getAgeFromDateOfBirth } from "@/lib/analytics/pulse-targets";
 import { healthScoreNoticeItemKey } from "@/lib/daily/priority-item-key";
 import { annotate, getEvent } from "@/lib/logging/context";
 
 import { ACTIVITY_WINDOW_DAYS, activityWindowKeys } from "./activity";
 import { SLEEP_WINDOW_DAYS } from "./sleep";
-import { attachScoreDelta } from "./composite";
+import { attachScoreDelta, SCORE_DELTA_READ_DAYS } from "./composite";
 import {
   buildCompositionNotice,
   compositionNoticeKey,
@@ -40,6 +40,7 @@ import { pillarsWithModuleData, type ScoreReaderModules } from "./modules";
 import { computeHealthScore } from "./index";
 import type { HealthScoreReport, PillarInputs, ScorePillarId } from "./types";
 import { computeWeightGoal } from "./weight-goal";
+import { pregnancyContextFor } from "@/lib/cycle/pregnancy-context";
 import { DAY_MS, uniqueSources } from "./shared";
 import type { DerivedProvenanceSource } from "@/lib/insights/derived/types";
 import type { GlucoseUnit } from "@/lib/glucose";
@@ -47,6 +48,7 @@ import {
   SCREENER_INSTRUMENTS,
   isScreenerInstrument,
 } from "@/lib/validations/mental-health";
+import { SLEEP_STAGE_ROW_SELECT } from "@/lib/sleep/stage-row-select";
 
 const HISTORY_OFFSET_DAYS = 14;
 const SCORE_READ_DAYS = 365 + HISTORY_OFFSET_DAYS;
@@ -81,8 +83,6 @@ export interface UserHealthScoreInput {
   healthScoreConfigJson: unknown;
   bpTargets: BpTargets | null;
   bpEnvelope: BpInTargetEnvelope | null;
-  bpEnvelopePriorWeek: BpInTargetEnvelope | null;
-  bpEnvelopePriorTwoWeeks: BpInTargetEnvelope | null;
 }
 
 type MeasurementRow = {
@@ -94,6 +94,8 @@ type MeasurementRow = {
   deviceType: string | null;
   glucoseContext?: GlucoseContext | null;
   sleepStage?: SleepStage | null;
+  externalId?: string | null;
+  ingestTokenId: string | null;
 };
 
 type Settled<T> = { ok: true; value: T } | { ok: false; value: T };
@@ -129,7 +131,7 @@ async function capture<T>(
     | "WEIGHT_GOAL"
     | "ALGORITHM_NOTICE"
     | "COMPOSITION_NOTICE"
-    | ScorePillarId[],
+    | Array<ScorePillarId | "COMPOSITION_NOTICE" | "SCORE_HISTORY">,
 ): Promise<Settled<T>> {
   try {
     return { ok: true, value: await promise };
@@ -190,14 +192,10 @@ async function readMeasurements(
     },
     orderBy: [{ measuredAt: "asc" }, { id: "asc" }],
     select: {
+      ...SLEEP_STAGE_ROW_SELECT,
       type: true,
-      value: true,
       unit: true,
-      source: true,
-      measuredAt: true,
-      deviceType: true,
       glucoseContext: true,
-      sleepStage: true,
     },
   });
 }
@@ -469,16 +467,17 @@ function scoreInputsFor(args: {
   >;
 }): PillarInputs {
   const { asOf, input } = args;
-  const ageYears = getAgeFromDateOfBirth(input.profile.dateOfBirth);
-  const asOfDay = userDayKey(asOf, input.profile.timezone);
-  const activityWindow = activityWindowKeys(asOf, input.profile.timezone);
+  const tz = input.profile.timezone;
+  const ageYears = ageInYears(input.profile.dateOfBirth, tz);
+  const asOfDay = userDayKey(asOf, tz);
+  const activityWindow = activityWindowKeys(asOf, tz);
   const sleepSinceDay = userDayKey(
     new Date(asOf.getTime() - (SLEEP_WINDOW_DAYS - 1) * DAY_MS),
-    input.profile.timezone,
+    tz,
   );
   const fastingCanonical = pickStableSourceRows(
     args.glucose.value.filter((row) => row.glucoseContext === "FASTING"),
-    (row) => userDayKey(row.measuredAt, input.profile.timezone),
+    (row) => userDayKey(row.measuredAt, tz),
   );
   const sleepNights = reconstructNights(
     args.sleep.value.map((row) => ({
@@ -487,8 +486,10 @@ function scoreInputsFor(args: {
       sleepStage: row.sleepStage ?? null,
       source: row.source,
       deviceType: row.deviceType,
+      externalId: row.externalId,
+      ingestTokenId: row.ingestTokenId,
     })),
-    input.profile.timezone,
+    tz,
     input.profile.sourcePriorityJson,
   );
   const hba1c = args.labs.value.filter((row) => {
@@ -501,8 +502,7 @@ function scoreInputsFor(args: {
   });
   const adiposityCanonical = pickStableSourceRows(
     args.adiposity.value,
-    (row) =>
-      `${row.type}|${userDayKey(row.measuredAt, input.profile.timezone)}`,
+    (row) => `${row.type}|${userDayKey(row.measuredAt, tz)}`,
   );
 
   return {
@@ -550,7 +550,7 @@ function scoreInputsFor(args: {
     ACTIVITY: {
       source: args.activity.ok ? readSource(args.activity.value.path) : "none",
       readFailed: !args.activity.ok,
-      timezone: input.profile.timezone,
+      timezone: tz,
       asOf,
       ageYears,
       days: args.activity.value.days,
@@ -567,7 +567,7 @@ function scoreInputsFor(args: {
     SLEEP: {
       source: "live",
       readFailed: !args.sleep.ok,
-      timezone: input.profile.timezone,
+      timezone: tz,
       asOf,
       ageYears,
       nights: sleepNights.map((night) => ({
@@ -578,7 +578,7 @@ function scoreInputsFor(args: {
       sources: uniqueSources(
         args.sleep.value
           .filter((row) => {
-            const day = userDayKey(row.measuredAt, input.profile.timezone);
+            const day = userDayKey(row.measuredAt, tz);
             return day >= sleepSinceDay && day <= asOfDay;
           })
           .map((row) => row.source),
@@ -798,32 +798,16 @@ export async function computeUserHealthScore(
   const config = resolveHealthScoreConfig(input.healthScoreConfigJson);
   const recordedPillars = pillarsWithModuleData(input.modules);
   const recorded = new Set(recordedPillars);
-  const availablePillars: ScorePillarId[] = config.pillars.filter((id) =>
-    recorded.has(id),
+  const pregnant = await pregnancyContextFor(db, input);
+  const availablePillars: ScorePillarId[] = config.pillars.filter(
+    (id) => recorded.has(id) && !(pregnant && id === "ADIPOSITY"),
   );
-  // v1.35.0 — the one place the "this score is configured" boolean is
-  // decided, from the same config and the same module map the
-  // composition came from. Resolved here rather than anywhere a client
-  // can reach, because a client that re-derived it would be a second
-  // place deciding one thing.
+  // v1.35.0 — the one place "this score is configured" is decided, from the
+  // composition's own config and module map, never re-derived by a client.
   const configured = resolveScoreConfigured({ config, recordedPillars });
-  const previousAt = new Date(input.now.getTime() - 7 * DAY_MS);
-  const previousPreviousAt = new Date(input.now.getTime() - 14 * DAY_MS);
   const currentBp = scoreBpEnvelope({
     base: input.bpEnvelope,
     at: input.now,
-    input,
-    rows: bpRows,
-  });
-  const previousBp = scoreBpEnvelope({
-    base: input.bpEnvelopePriorWeek,
-    at: previousAt,
-    input,
-    rows: bpRows,
-  });
-  const previousPreviousBp = scoreBpEnvelope({
-    base: input.bpEnvelopePriorTwoWeeks,
-    at: previousPreviousAt,
     input,
     rows: bpRows,
   });
@@ -854,6 +838,7 @@ export async function computeUserHealthScore(
     source: weights.ok ? "live" : "none",
     readFailed: !weights.ok,
     asOf: input.now,
+    pregnancyContext: pregnant,
   });
   const current = computeHealthScore({
     asOf: input.now,
@@ -866,56 +851,18 @@ export async function computeUserHealthScore(
     }),
     weightGoal,
   });
-  const previous = computeHealthScore({
-    asOf: previousAt,
-    availablePillars,
-    configured,
-    pillars: scoreInputsFor({
-      ...common,
-      asOf: previousAt,
-      bp: previousBp.envelope,
-    }),
-    weightGoal,
-  });
-  const previousPrevious = computeHealthScore({
-    asOf: previousPreviousAt,
-    availablePillars,
-    configured,
-    pillars: scoreInputsFor({
-      ...common,
-      asOf: previousPreviousAt,
-      bp: previousPreviousBp.envelope,
-    }),
-    weightGoal,
-  });
-  // All three windows above were computed under the recipe in force
-  // right now, which is exactly why the guard needs the recipe's own
-  // dated identity: nothing in the three composites can show that last
-  // Tuesday was scored on a different set. Resolved once, from the same
-  // blob the composition came from, so the number and the boundary that
-  // judges its movement can never describe two different recipes.
-  const delta = attachScoreDelta(
-    current.composite,
-    previous.composite,
-    previousPrevious.composite,
-    input.now,
-    scoreConfigBoundary(config),
-    current.pillars,
-    previous.pillars,
-  );
   const itemKey = healthScoreNoticeItemKey(
     current.scoreVersion,
     config.version,
   );
-  // v1.38 — the composition note's only input from the database, and the
-  // first production read this table has ever had. It is filed under the
-  // account's LOCAL day, and the row for today is excluded on purpose: the
-  // write happens on the same request that computed the report, so
-  // comparing against "the newest row" would find today's own composition
-  // the second time the panel is opened and the note would vanish between
-  // two loads of the same page.
+  // v1.38 — the composition note's input from the database, and since 1.50
+  // the delta's too. Both read the days filed under the account's LOCAL day,
+  // and the row for today is excluded on purpose: the write happens on the
+  // same request that computed the report, so comparing against "the newest
+  // row" would find today's own composition the second time the panel is
+  // opened and the note would vanish between two loads of the same page.
   const todayKey = userDayKey(input.now, input.profile.timezone);
-  const [dismissal, priorDay] = await Promise.all([
+  const [dismissal, storedDays] = await Promise.all([
     capture(
       db.dismissedPriorityItem.findUnique({
         where: { userId_itemKey: { userId: input.userId, itemKey } },
@@ -924,20 +871,40 @@ export async function computeUserHealthScore(
       null,
       "ALGORITHM_NOTICE",
     ),
+    // One read for both: the newest stored days before today, newest first.
+    // The first is the composition note's prior day, however old. The delta
+    // compares the newest of the week a week back, and the week before it
+    // for the eligibility guard; one row per day means the newest
+    // `SCORE_DELTA_READ_DAYS` rows hold every day of that span. The history
+    // chart reads these same rows, so the move the panel names is a move
+    // between two of the chart's points. A failed read is no note and no
+    // previous window, said as such on the wide event.
     capture(
-      db.healthScoreRecord.findFirst({
+      db.healthScoreRecord.findMany({
         where: { userId: input.userId, dayKey: { lt: todayKey } },
         orderBy: { dayKey: "desc" },
+        take: SCORE_DELTA_READ_DAYS,
         select: {
-          composition: true,
+          dayKey: true,
+          composite: true,
           scoreVersion: true,
+          composition: true,
           configVersion: true,
+          computedAt: true,
         },
       }),
-      null,
-      "COMPOSITION_NOTICE",
+      [],
+      ["COMPOSITION_NOTICE", "SCORE_HISTORY"],
     ),
   ]);
+  const priorDay = storedDays.value[0] ?? null;
+  const delta = attachScoreDelta({
+    current: current.composite,
+    history: storedDays.value,
+    todayKey,
+    asOf: input.now,
+    config: scoreConfigBoundary(config),
+  });
   const compositionNotice = await resolveCompositionNotice({
     db,
     userId: input.userId,
@@ -947,7 +914,7 @@ export async function computeUserHealthScore(
       current.composite.status === "ok"
         ? current.composite.value.composition
         : [],
-    priorDay: priorDay.value,
+    priorDay,
   });
   return {
     ...current,

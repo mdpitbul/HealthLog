@@ -7,6 +7,8 @@
  * server-side writers.
  */
 
+import { ownValue } from "@/lib/own-key";
+
 // Plausible ranges per measurement type
 export const VALUE_RANGES: Record<string, { min: number; max: number }> = {
   WEIGHT: { min: 1, max: 500 },
@@ -18,7 +20,9 @@ export const VALUE_RANGES: Record<string, { min: number; max: number }> = {
   // seconds (a brief awakening) to 600+ minutes (a long IN_BED block),
   // so the upper bound covers a 24-hour day.
   SLEEP_DURATION: { min: 0, max: 1440 },
-  ACTIVITY_STEPS: { min: 0, max: 200000 },
+  // A day's total. A 24-hour race covers 250 km and more, well past 200 000
+  // steps; 300 000 sits above a 200-per-minute cadence held for 24 hours.
+  ACTIVITY_STEPS: { min: 0, max: 300000 },
   BLOOD_GLUCOSE: { min: 20, max: 800 }, // mg/dL — covers severe hypo to severe hyperglycemia
   // Beta-hydroxybutyrate, mmol/L. The blood ketone meters people type these
   // off (Abbott Precision Xtra / FreeStyle Optium, Keto-Mojo, Nova Max Plus)
@@ -34,29 +38,32 @@ export const VALUE_RANGES: Record<string, { min: number; max: number }> = {
   // is incompatible with sustained life and almost certainly a sensor glitch.
   OXYGEN_SATURATION: { min: 50, max: 100 },
   // ── v1.4.23 Apple Health ranges ──
-  // HRV SDNN ms — Apple's own "high HRV" threshold sits ~80 ms; lows can
-  // reach 5–10 ms in stressed/sick samples. 200 ms is a generous upper
-  // bound for unusually relaxed athletic windows.
-  HEART_RATE_VARIABILITY: { min: 1, max: 200 },
+  // HRV SDNN ms. Lows reach 5–10 ms in stressed or sick samples. Apple's
+  // overnight samples are short windows taken in deep rest, where vagal tone
+  // peaks; relaxed, well-trained sleepers read above 200 ms (#1721). The
+  // ceiling matches HRV_RMSSD at 300 ms, which still refuses a slipped unit.
+  HEART_RATE_VARIABILITY: { min: 1, max: 300 },
   // Resting HR bpm — endurance athletes can reach the high 30s; severe
   // tachycardia caps below 220.
   RESTING_HEART_RATE: { min: 25, max: 220 },
-  // Active energy kcal/sample — a daily-rollup sample tops out around
-  // 6–8000 kcal even for ultra-endurance days.
-  ACTIVE_ENERGY_BURNED: { min: 0, max: 10000 },
+  // Active energy kcal/sample. A daily rollup on a 24-hour race or a
+  // multi-day ultra cycling stage passes 10 000 kcal; 20 000 covers it.
+  ACTIVE_ENERGY_BURNED: { min: 0, max: 20000 },
   // Resting energy kcal/sample — a whole day at rest sits around 1200–3000
   // kcal; the same ceiling as active energy leaves room for a large body.
   BASAL_ENERGY_BURNED: { min: 0, max: 10000 },
-  // Flights — vertical-feet/3 ≈ flights; cap generous.
-  FLIGHTS_CLIMBED: { min: 0, max: 1000 },
-  // Walking/running distance per sample (metres). 200 km covers an
-  // ultra-marathon or a multi-stage day.
-  WALKING_RUNNING_DISTANCE: { min: 0, max: 200000 },
+  // Flights, one per ~3 m climbed on foot. A mountain ultra or an
+  // everesting day climbs 9000 m and more, about 3000 flights; 10 000 covers
+  // the 24-hour vertical records.
+  FLIGHTS_CLIMBED: { min: 0, max: 10000 },
+  // Walking/running distance per sample (metres). A 24-hour race reaches
+  // 250–320 km, so 400 km covers any day on foot.
+  WALKING_RUNNING_DISTANCE: { min: 0, max: 400000 },
   // VO2 max mL/(kg·min) — elite endurance hovers ~85; sedentary floor ~10.
   VO2_MAX: { min: 5, max: 100 },
   // Body temperature °C — survivable lows ~28; severe hyperthermia ~45.
   BODY_TEMPERATURE: { min: 28, max: 45 },
-  // ── v1.4.25 W5d Withings full coverage ──
+  // ── v1.4.25 Withings full coverage ──
   // Fat-free mass kg — adult plausibility, ~30 kg (small adult) to 120 kg
   // (large lean athlete). Same bounds as weight minus a fat-mass floor.
   FAT_FREE_MASS: { min: 10, max: 250 },
@@ -77,15 +84,16 @@ export const VALUE_RANGES: Record<string, { min: number; max: number }> = {
   VASCULAR_AGE: { min: 10, max: 130 },
   // Visceral fat rating 1–12 (Withings' own scale; not a percent).
   VISCERAL_FAT: { min: 0, max: 30 },
-  // ── v1.4.25 W8d Apple Health server-prep ──
+  // ── v1.4.25 Apple Health server-prep ──
   // Audio exposure dBA — Apple's "loud audio" warning sits at 80 dBA;
   // concerts run 100–115 dBA; 140 dBA is the pain threshold. The floor
   // of 30 dBA covers a quiet bedroom; anything below is silence and
   // almost certainly a sensor artefact.
   AUDIO_EXPOSURE_ENV: { min: 30, max: 140 },
-  // Headphone audio caps slightly below the open-air upper edge because
-  // sealed-driver listening physically cannot reach a concert PA's SPL.
-  AUDIO_EXPOSURE_HEADPHONE: { min: 30, max: 140 },
+  // Headphone audio is not measured by a microphone: Apple derives it from
+  // the output volume and the headphone model, so quiet listening reads well
+  // below 30 dBA (#1721). The floor is 0; a negative level is still refused.
+  AUDIO_EXPOSURE_HEADPHONE: { min: 0, max: 140 },
   // Time in daylight (minutes/day) — full 24-hour window. Outdoor work
   // tops the range; sedentary indoor days sit near 0.
   TIME_IN_DAYLIGHT: { min: 0, max: 1440 },
@@ -156,6 +164,23 @@ export const VALUE_RANGES: Record<string, { min: number; max: number }> = {
   IRREGULAR_RHYTHM_NOTIFICATION: { min: 1, max: 1 },
   HIGH_HEART_RATE_EVENT: { min: 1, max: 1 },
   LOW_HEART_RATE_EVENT: { min: 1, max: 1 },
+  HYPERTENSION_EVENT: { min: 1, max: 1 },
+  LOW_CARDIO_FITNESS_EVENT: { min: 1, max: 1 },
+  // Category states, stored as the HealthKit codepoint: menopausal state
+  // 1 menopause / 2 perimenopause / 3 none; bleeding after menopause
+  // 1 unspecified / 2 light / 3 medium / 4 heavy / 5 none.
+  MENOPAUSAL_STATE: { min: 1, max: 3 },
+  BLEEDING_AFTER_MENOPAUSE: { min: 1, max: 5 },
+  // One delivered insulin dose in IU; a pump's largest bolus stays far
+  // below the ceiling.
+  INSULIN_DELIVERY: { min: 0, max: 300 },
+  // Inhaler puffs per sample.
+  INHALER_USAGE: { min: 0, max: 100 },
+  // Spirometry in litres and peak flow in L/min, wide enough for a small
+  // child and a tall athlete.
+  FEV1: { min: 0.2, max: 8 },
+  FVC: { min: 0.2, max: 10 },
+  PEAK_EXPIRATORY_FLOW: { min: 30, max: 1000 },
   WALKING_STEADINESS_EVENT: { min: 1, max: 1 },
   BREATHING_DISTURBANCE_EVENT: { min: 1, max: 1 },
   // Loud-listening event flag (env + headphone). One fired event per row, so
@@ -186,6 +211,8 @@ export const VALUE_RANGES: Record<string, { min: number; max: number }> = {
   SLEEP_CONSISTENCY: { min: 0, max: 100 },
   // Recommended sleep duration in minutes — 0..1440 covers the 24-hour day.
   SLEEP_NEED: { min: 0, max: 1440 },
+  // Sleep debt in minutes: 0 is a settled balance, a day is the ceiling.
+  SLEEP_DEBT: { min: 0, max: 1440 },
   // Day energy expenditure in kJ — 50 000 kJ (~12 000 kcal) is a generous
   // ceiling over any plausible ultra-endurance day.
   ENERGY_EXPENDITURE_KJ: { min: 0, max: 50000 },
@@ -237,6 +264,27 @@ export const VALUE_RANGES: Record<string, { min: number; max: number }> = {
   // AFib burden as a percent of the week, after the ×100 scaling. A client
   // that already scaled sends 2 for 2 %, which lands at 200 and is refused.
   AFIB_BURDEN: { min: 0, max: 100 },
+  // Apple's workout-effort scale is 1–10, for both the logged score and the
+  // watch's estimate. The band starts at 0 so a client that sends a zero is
+  // kept, and stops at 10 so a slipped unit is refused.
+  WORKOUT_EFFORT_SCORE: { min: 0, max: 10 },
+  ESTIMATED_WORKOUT_EFFORT_SCORE: { min: 0, max: 10 },
+  // Physical effort is a MET-like rate. Rest sits near 1 and a hard effort
+  // in the teens; 50 still refuses a reading that arrived as kilocalories.
+  PHYSICAL_EFFORT: { min: 0, max: 50 },
+  // Apple sport quantities (#1415). A distance row is a part of a day, so
+  // the ceiling is a long day on the bike or the water, not one sample.
+  // Speeds stop above any human pace (25 m/s running is a car), power above
+  // a sprinter's peak, and the stride measures above what a slipped unit
+  // (mm for cm, cm for m) would produce.
+  CYCLING_DISTANCE: { min: 0, max: 1_000_000 },
+  ROWING_DISTANCE: { min: 0, max: 300_000 },
+  ROWING_SPEED: { min: 0, max: 10 },
+  RUNNING_SPEED: { min: 0, max: 15 },
+  RUNNING_POWER: { min: 0, max: 2000 },
+  RUNNING_GROUND_CONTACT_TIME: { min: 0, max: 2000 },
+  RUNNING_VERTICAL_OSCILLATION: { min: 0, max: 50 },
+  RUNNING_STRIDE_LENGTH: { min: 0, max: 5 },
   // ── v1.44 — room climate. CO2: outdoor air sits near 420 ppm and a closed
   // bedroom can pass 3000; consumer sensors top out at 5000–10000 ppm.
   INDOOR_CO2: { min: 0, max: 10000 },
@@ -267,7 +315,10 @@ export function validateMeasurementRange(
   type: string,
   value: number,
 ): string | null {
-  const range = VALUE_RANGES[type];
+  // NaN fails both comparisons below and a type without a band asks none, so
+  // a non-finite value would otherwise pass every caller's range check.
+  if (!Number.isFinite(value)) return "Value must be a finite number";
+  const range = ownValue(VALUE_RANGES, type);
   if (range && (value < range.min || value > range.max)) {
     return `Value must be between ${range.min} and ${range.max}`;
   }

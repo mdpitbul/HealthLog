@@ -69,6 +69,11 @@ const ALLOWLIST: Record<string, { max: number; reason: string }> = {
     reason:
       "day-log reads name one explicit day and the calendar read passes both from and to",
   },
+  "tests/integration/chart-context.test.ts": {
+    max: 3,
+    reason:
+      "the clock is pinned with fake timers before every case, and the window read names both from and to",
+  },
   "tests/integration/medication-auto-mark-taken.test.ts": {
     max: 2,
     reason: "the cases pin the clock with fake timers around the fixed dates",
@@ -77,11 +82,6 @@ const ALLOWLIST: Record<string, { max: number; reason: string }> = {
     max: 1,
     reason:
       "the cases pin the clock with fake timers; the history read starts on the fixed day the course was ended",
-  },
-  "tests/integration/symptoms.test.ts": {
-    max: 1,
-    reason:
-      "the discovery matrix reads from a fixed since forward; the fixture days stay inside it as now moves on",
   },
   "tests/integration/dense-series-dst-hour.test.ts": {
     max: 1,
@@ -175,8 +175,12 @@ describe("aging fixture dates", () => {
   });
 
   it("every allowlist entry still names a file with findings", () => {
-    // A stale entry would quietly allow the next finding in that file.
-    const findings = findAgingFixtureDates(files, Date.now());
+    // A stale entry would quietly allow the next finding in that file. Stale
+    // means the file no longer puts an absolute date next to a window at all,
+    // not that its dates have slid past the horizon: read against the clock,
+    // this check turned red by itself once an allowlisted fixture became 400
+    // days old, which is the calendar-driven failure this guard is against.
+    const findings = findAgingFixtureDates(files, Number.NEGATIVE_INFINITY);
     for (const file of Object.keys(ALLOWLIST)) {
       expect(
         findings.some((f) => f.file === file),

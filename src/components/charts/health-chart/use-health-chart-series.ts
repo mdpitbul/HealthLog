@@ -12,13 +12,14 @@ import {
   localDayKeyFor,
   openEndedFetchWindow,
 } from "@/lib/charts/fetch-window";
-import type { ComparisonBaseline } from "@/lib/dashboard-layout";
+import type { ComparisonBaseline } from "@/lib/dashboard/chart-overlay-prefs";
 import { CUMULATIVE_HK_TYPES } from "@/lib/measurements/apple-health-mapping";
 import { queryKeys } from "@/lib/query-keys";
 
 import { rangeWindowDays } from "../chart-range-tabs";
 
 import { dayKeyToTimestamp, toDayKey } from "./series-math";
+import { readingsKey } from "./series-math";
 import type { ChartDataPoint, MeasurementApiRow } from "./types";
 
 type BucketValues = Record<
@@ -30,6 +31,9 @@ type BucketValues = Record<
     // columns; null when the row carries none (raw rows, cumulative metric).
     min: number | null;
     max: number | null;
+    // The raw readings behind the day (a rollup row's `count`, else one per
+    // row), summed again when the chart folds days into weeks or months.
+    readings: number;
   }
 >;
 
@@ -49,6 +53,7 @@ async function readDailySeries({
   dayKeyFormatter,
   tzFmt,
   partOfDay,
+  sourceEq,
 }: {
   types: string[];
   fetchWindow: ReturnType<typeof openEndedFetchWindow>;
@@ -59,6 +64,7 @@ async function readDailySeries({
   dayKeyFormatter: Intl.DateTimeFormat;
   tzFmt: ReturnType<typeof makeBucketLabelFormatters>;
   partOfDay?: string;
+  sourceEq?: string;
 }): Promise<ChartDataPoint[]> {
   const dailyAggregates = new Map<
     string,
@@ -98,9 +104,11 @@ async function readDailySeries({
         count: 0,
         min: null,
         max: null,
+        readings: 0,
       };
       current.sum += value;
       current.count += 1;
+      current.readings += 1;
       bucket.values["SLEEP_DURATION"] = current;
       dailyAggregates.set(dayKey, bucket);
     }
@@ -111,7 +119,12 @@ async function readDailySeries({
       await fetchSleepNights();
       return;
     }
-    const typeParams = chartSeriesParams(type, fetchWindow, partOfDay);
+    const typeParams = chartSeriesParams(
+      type,
+      fetchWindow,
+      partOfDay,
+      sourceEq,
+    );
 
     // The batched slice reads through the same rollup path as the
     // per-type read, so the bucketed result is identical. A covered type
@@ -147,9 +160,14 @@ async function readDailySeries({
         count: 0,
         min: null,
         max: null,
+        readings: 0,
       };
       current.sum += value;
       current.count += 1;
+      current.readings +=
+        typeof measurement.count === "number" && measurement.count > 0
+          ? measurement.count
+          : 1;
       // The rollup bucket's spread, scaled like the value so the band
       // tracks the line. The 7-day range never draws the band.
       if (
@@ -183,6 +201,7 @@ async function readDailySeries({
         // daylight) add up within a day; everything else averages.
         const isCumulative = CUMULATIVE_HK_TYPES.has(type as MeasurementType);
         point[type] = isCumulative ? stats.sum : stats.sum / stats.count;
+        point[readingsKey(type)] = stats.readings;
         // The day's spread as a `[min, max]` tuple for the range band,
         // when the rollup supplied both bounds and the metric is not a
         // sum (a total has no meaningful intra-day spread).
@@ -231,6 +250,7 @@ export function useHealthChartSeries({
   enabled,
   onDataReady,
   partOfDay,
+  sourceEq,
 }: {
   types: string[];
   valueMode: "raw" | "bmi";
@@ -247,6 +267,7 @@ export function useHealthChartSeries({
   enabled: boolean;
   onDataReady?: () => void;
   partOfDay?: string;
+  sourceEq?: string;
 }) {
   const todayKey = localDayKeyFor(new Date(), userTimezone);
   const fetchWindow = useMemo(() => {
@@ -267,7 +288,7 @@ export function useHealthChartSeries({
   // Without an explicit coverage (a legacy mount) the slice is bypassed
   // rather than trusted blindly.
   const usePreloaded = useMemo(() => {
-    if (!preloadedSeries || partOfDay) return false;
+    if (!preloadedSeries || partOfDay || sourceEq) return false;
     if (fetchWindow.windowDays <= 7) return false;
     const coverage = preloadedCoverageDays ?? 0;
     if (fetchWindow.windowDays > coverage) return false;
@@ -280,6 +301,7 @@ export function useHealthChartSeries({
     fetchWindow.windowDays,
     types,
     partOfDay,
+    sourceEq,
   ]);
 
   const chartQuery = useQuery({
@@ -304,6 +326,7 @@ export function useHealthChartSeries({
       valueScale,
       preloadedSeries ? (usePreloaded ? "preloaded" : "fetch") : "",
       partOfDay ?? "",
+      sourceEq ?? "",
     ),
     // A minute of freshness so moving between metric pages does not refire
     // every chart; five minutes of cache for a quick back-and-forth.
@@ -320,6 +343,7 @@ export function useHealthChartSeries({
         dayKeyFormatter,
         tzFmt,
         partOfDay,
+        sourceEq,
       }),
     // The BMI view: the cached raw WEIGHT series divided at read time, so the
     // entry is shared with the weight chart. No height → no series. The range

@@ -37,6 +37,15 @@ import { userDayKey } from "@/lib/tz/format";
 import { workoutSportTypeEnum } from "@/lib/validations/workout";
 import type { WorkoutHrSeries } from "./hr-series";
 import type { WorkoutZones } from "./zones";
+import { median, roundTo } from "@/lib/stats/central";
+import { ownValue } from "@/lib/own-key";
+import {
+  applyDisplayTransform,
+  getQuantityTransform,
+  type QuantityKind,
+  type UnitPreference,
+} from "@/lib/measurements/display-transform";
+import { PACE_UNITS, paceInReaderUnits, type WorkoutPace } from "./pace";
 
 /** Lookback for the own-history comparison, in days. */
 export const OWN_HISTORY_LOOKBACK_DAYS = 90;
@@ -70,6 +79,20 @@ export interface WorkoutHrShape {
   medianSettleSec: number | null;
 }
 
+/**
+ * A length in the reader's units, with the unit beside the number.
+ *
+ * Distances and climbs are stored in metres, but the reader sees miles and
+ * feet or kilometres and metres. The model is handed the converted figure and
+ * its unit together, converted here by the same transform the workout page
+ * uses, so it never has to convert anything and cannot pick a unit the reader
+ * does not use.
+ */
+export interface WorkoutQuantity {
+  value: number;
+  unit: string;
+}
+
 /** The user's own recent baseline for this sport. Medians, never means. */
 export interface WorkoutOwnHistory {
   lookbackDays: number;
@@ -77,7 +100,7 @@ export interface WorkoutOwnHistory {
   sampleSize: number;
   medianDurationSec: number;
   medianAvgHr: number | null;
-  medianDistanceM: number | null;
+  medianDistance: WorkoutQuantity | null;
   medianEnergyKcal: number | null;
 }
 
@@ -87,9 +110,12 @@ export interface WorkoutInsightEvidence {
   /** User-profile-timezone day the session started. */
   localDate: string;
   durationSec: number;
-  distanceM: number | null;
-  /** Metres climbed, from route altitudes when present, else the column. */
-  climbM: number | null;
+  /** Distance in the reader's units. */
+  distance: WorkoutQuantity | null;
+  /** Elevation gain from the stored column, in the reader's units. */
+  climb: WorkoutQuantity | null;
+  /** Average pace in the reader's units, exactly when the stats card shows one. */
+  pace: WorkoutPace | null;
   activeEnergyKcal: number | null;
   avgHr: number | null;
   maxHr: number | null;
@@ -111,15 +137,6 @@ export interface WorkoutInsightEvidence {
 export function narrowSportType(raw: string): string {
   const parsed = workoutSportTypeEnum.safeParse(raw);
   return parsed.success ? parsed.data : "other";
-}
-
-function median(values: number[]): number | null {
-  const sorted = values.filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
-  if (sorted.length === 0) return null;
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 1
-    ? sorted[mid]
-    : Math.round(((sorted[mid - 1] + sorted[mid]) / 2) * 10) / 10;
 }
 
 /**
@@ -217,7 +234,7 @@ export function summariseHrShape(
     secondHalfMeanBpm,
     driftBpm: Math.round((secondHalfMeanBpm - firstHalfMeanBpm) * 10) / 10,
     peaks: peakIndices.length,
-    medianSettleSec: settles.length > 0 ? median(settles) : null,
+    medianSettleSec: median1(settles),
   };
 }
 
@@ -259,8 +276,29 @@ export interface OwnHistoryRow {
  * by two paired watches is one session, and counting it twice inflates the
  * sample size and biases every median.
  */
+/** Median of the finite values, to one decimal; null when there are none. */
+function median1(values: readonly number[]): number | null {
+  const m = median(values.filter((v) => Number.isFinite(v)));
+  return m === null ? null : roundTo(m, 1);
+}
+
+/** A metre-valued figure in the reader's units; null stays null. */
+export function quantityInReaderUnits(
+  metres: number | null,
+  kind: QuantityKind,
+  unitPreference: UnitPreference,
+): WorkoutQuantity | null {
+  if (metres === null || !Number.isFinite(metres)) return null;
+  const transform = getQuantityTransform(kind, unitPreference);
+  return {
+    value: applyDisplayTransform(metres, transform),
+    unit: transform.displayUnit,
+  };
+}
+
 export function summariseOwnHistory(
   rows: readonly OwnHistoryRow[],
+  unitPreference: UnitPreference,
 ): WorkoutOwnHistory | null {
   if (rows.length < 3) return null;
   const durations = rows.map((r) => r.durationSec);
@@ -276,9 +314,13 @@ export function summariseOwnHistory(
     lookbackDays: OWN_HISTORY_LOOKBACK_DAYS,
     sampleSize: rows.length,
     medianDurationSec: Math.round(medianDurationSec),
-    medianAvgHr: median(numeric((r) => r.avgHeartRate)),
-    medianDistanceM: median(numeric((r) => r.totalDistanceM)),
-    medianEnergyKcal: median(numeric((r) => r.totalEnergyKcal)),
+    medianAvgHr: median1(numeric((r) => r.avgHeartRate)),
+    medianDistance: quantityInReaderUnits(
+      median1(numeric((r) => r.totalDistanceM)),
+      "distance",
+      unitPreference,
+    ),
+    medianEnergyKcal: median1(numeric((r) => r.totalEnergyKcal)),
   };
 }
 
@@ -304,19 +346,33 @@ export interface BuildEvidenceInput {
   zones: WorkoutZones | null;
   /** Same-sport sessions inside the lookback, excluding this workout. */
   history: readonly OwnHistoryRow[];
+  /** The reader's metric/imperial choice; every length is stated in it. */
+  unitPreference: UnitPreference;
 }
 
+/** Every unit symbol a length in the projection can carry. */
+const LENGTH_UNITS: readonly string[] = (["distance", "elevation"] as const)
+  .flatMap((kind) =>
+    (["metric", "imperial"] as const).map(
+      (preference) => getQuantityTransform(kind, preference).displayUnit,
+    ),
+  )
+  .filter((unit, i, all) => all.indexOf(unit) === i);
+
 /**
- * The only two string-valued leaves the projection is allowed to carry, each
- * with the shape that makes it safe.
+ * The only string-valued leaves the projection is allowed to carry, each with
+ * the shape that makes it safe.
  *
- * `sportType` is a member of the closed enum; `localDate` is a derived day key.
- * Neither can carry attacker text once these hold. Everything else must be a
- * number, a boolean, or null.
+ * `sportType` is a member of the closed enum; `localDate` is a derived day key;
+ * `unit` is one of the length symbols the display transforms define, or a
+ * pace unit built from them (`min/km`, `min/mi`). None can
+ * carry attacker text once these hold. Everything else must be a number, a
+ * boolean, or null.
  */
 const ALLOWED_STRING_LEAVES: Record<string, RegExp> = {
   sportType: new RegExp(`^(?:${workoutSportTypeEnum.options.join("|")})$`),
   localDate: /^\d{4}-\d{2}-\d{2}$/,
+  unit: new RegExp(`^(?:${[...LENGTH_UNITS, ...PACE_UNITS].join("|")})$`),
 };
 
 /**
@@ -352,7 +408,7 @@ export function assertNumericLeaves(value: unknown, path = "evidence"): void {
     for (const [key, leaf] of Object.entries(
       value as Record<string, unknown>,
     )) {
-      const allowed = ALLOWED_STRING_LEAVES[key];
+      const allowed = ownValue(ALLOWED_STRING_LEAVES, key);
       if (allowed) {
         if (typeof leaf !== "string" || !allowed.test(leaf)) {
           throw new Error(
@@ -381,10 +437,24 @@ export function buildWorkoutInsightEvidence(
     sportType: narrowSportType(row.sportType),
     localDate: userDayKey(row.startedAt, input.tz),
     durationSec: row.durationSec,
-    distanceM: row.totalDistanceM,
+    distance: quantityInReaderUnits(
+      row.totalDistanceM,
+      "distance",
+      input.unitPreference,
+    ),
     // The stored column only. A kept GPS track already filled it at write
     // time (`route-climb.ts`); the track itself never reaches this builder.
-    climbM: row.elevationM,
+    climb: quantityInReaderUnits(
+      row.elevationM,
+      "elevation",
+      input.unitPreference,
+    ),
+    pace: paceInReaderUnits(
+      narrowSportType(row.sportType),
+      row.durationSec,
+      row.totalDistanceM,
+      input.unitPreference,
+    ),
     activeEnergyKcal: row.totalEnergyKcal,
     avgHr: row.avgHeartRate,
     maxHr: row.maxHeartRate,
@@ -393,7 +463,7 @@ export function buildWorkoutInsightEvidence(
       input.zones?.zones.map((z) => ({ zone: z.zone, seconds: z.seconds })) ??
       null,
     hr: summariseHrShape(input.hrSeries),
-    history: summariseOwnHistory(input.history),
+    history: summariseOwnHistory(input.history, input.unitPreference),
   };
   assertNumericLeaves(evidence);
   return evidence;

@@ -49,7 +49,7 @@ services:
       retries: 10
       start_period: 10m
     restart: unless-stopped
-    stop_grace_period: 45s
+    stop_grace_period: 120s
     mem_limit: 1536m
     security_opt:
       - no-new-privileges:true

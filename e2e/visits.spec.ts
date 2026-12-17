@@ -45,13 +45,13 @@ test.describe.configure({ mode: "serial" });
 test.describe("visits", () => {
   // The seeded account owns the visits and the document this flow drives, and
   // both the `page` and the `request` fixture read them under its session.
-  // Without this the whole file runs anonymous: `/checkups` redirects to login
+  // Without this the whole file runs anonymous: `/care` redirects to login
   // and every `/api/*` read answers 401, which is a test-setup gap, not a
   // product one.
   test.use({ storageState: STORAGE_STATE_PATH });
 
   test("a visit saves with a date and nothing else", async ({ page }) => {
-    await page.goto("/checkups");
+    await page.goto("/care");
     await page.getByTestId("checkups-tab-visits").click();
 
     const add = page.locator('[data-slot="visits-add"]').first();
@@ -116,9 +116,61 @@ test.describe("visits", () => {
       .first()
       .click();
 
-    // The filing landed: the read-only "belongs to visit" row appears.
+    // The filing landed: the visit is a chip in the document's link row.
     await expect(
-      page.locator('[data-slot="document-visit-links"]').first(),
+      page
+        .locator('[data-slot="document-links-chips"] [data-kind="encounter"]')
+        .first(),
     ).toBeVisible({ timeout: 15_000 });
+  });
+
+  // Treatment series: a series starts with a name and a count, and a
+  // session added from it arrives with the series picked and moves the count.
+  // Here rather than in a file of its own because the sessions are visits of
+  // this same account, and the reset above clears them.
+  test("a treatment series counts the session filed into it", async ({
+    page,
+  }) => {
+    await page.goto("/care?view=visits");
+
+    // No series yet: the section shows nothing, not even its heading, and a
+    // new one starts from the page's "Add", a menu on this tab.
+    await expect(
+      page.locator('[data-slot="treatment-series-list"]'),
+    ).toHaveCount(0);
+    await page.locator('[data-slot="care-add"]').click();
+    await page.locator('[data-slot="care-add-series"]').click();
+    const save = page.locator('[data-slot="treatment-series-save"]');
+    // Nothing typed yet: a series nobody can name is not saved.
+    await expect(save).toBeDisabled();
+    await page.getByTestId("series-title").fill("Physiotherapy, left knee");
+    await page.getByTestId("series-planned").fill("6");
+    await expect(save).toBeEnabled();
+    await save.click();
+
+    const card = page.locator('[data-slot="treatment-series-card"]');
+    await expect(card).toHaveCount(1, { timeout: 15_000 });
+    await expect(card).toHaveAttribute("data-done", "0");
+    await expect(card.locator("[data-series-status]")).toHaveAttribute(
+      "data-series-status",
+      "PLANNED",
+    );
+
+    // Open it and add the first session: the visit form arrives with the
+    // series picked.
+    await card.locator('[data-slot="treatment-series-open"]').click();
+    await page.locator('[data-slot="treatment-series-add-session"]').click();
+    await expect(page.getByTestId("encounter-series")).not.toHaveValue("");
+    await page.locator('[data-slot="encounter-save"]').click();
+
+    // Dated now, so it took place: one of six, and the series runs.
+    await expect(card).toHaveAttribute("data-done", "1", { timeout: 15_000 });
+    await expect(card.locator("[data-series-status]")).toHaveAttribute(
+      "data-series-status",
+      "ACTIVE",
+    );
+    await expect(
+      page.locator('[data-slot="visit-card-series"]').first(),
+    ).toBeVisible();
   });
 });

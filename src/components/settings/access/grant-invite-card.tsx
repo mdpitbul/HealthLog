@@ -9,9 +9,9 @@ import { SettingsCardHeader } from "@/components/settings/_card-header";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { DateField } from "@/components/ui/date-field";
+import { FieldGroup } from "@/components/ui/field-group";
 import { InfoPopover } from "@/components/ui/info-popover";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { useAuth } from "@/hooks/use-auth";
 import { useQueryClientMounted } from "@/hooks/_internal/use-query-client-safe";
 import { useModuleEnabled } from "@/hooks/use-module-enabled";
@@ -23,8 +23,13 @@ import {
   useRecentProof,
 } from "@/components/settings/security-section/use-recent-proof";
 import { SHARE_DOMAINS, type ShareDomain } from "@/lib/sharing/scope";
-import { DEFAULT_TIMEZONE, isValidTimezone } from "@/lib/tz/format";
-import { wallClockInTz, zonedWallClockToUtc } from "@/lib/tz/wall-clock";
+import {
+  DEFAULT_TIMEZONE,
+  isValidTimezone,
+  shiftDateKey,
+  userDayKey,
+} from "@/lib/tz/format";
+import { zonedWallClockToUtc } from "@/lib/tz/wall-clock";
 
 /**
  * v1.37.0 — offering somebody access to this record.
@@ -165,13 +170,12 @@ export function GrantInviteCard() {
         anchor="share-invite"
         icon={UserPlus}
         title={t("recordSharing.invite.title")}
-        description={t("recordSharing.invite.description")}
       />
       <form onSubmit={(event) => void submit(event)} className="space-y-3">
-        <div className="space-y-1.5">
-          <Label htmlFor="grant-invite-identifier">
-            {t("recordSharing.invite.identifierLabel")}
-          </Label>
+        <FieldGroup
+          htmlFor="grant-invite-identifier"
+          label={t("recordSharing.invite.identifierLabel")}
+        >
           <Input
             id="grant-invite-identifier"
             data-slot="grant-invite-identifier"
@@ -185,20 +189,19 @@ export function GrantInviteCard() {
               the person accepts it from inside their own session. Said right
               under the field that names them, so an inviter never goes
               looking for a link to send (the invite-link surface is Admin →
-              Invites, a different thing entirely), and said once — the card
-              description stays one sentence. */}
+              Invites, a different thing entirely), and said once. */}
           <p className="text-muted-foreground text-xs">
             {t("recordSharing.invite.needsAccount")}
           </p>
-        </div>
+        </FieldGroup>
         <fieldset className="space-y-1.5" data-slot="grant-invite-access">
           {/* The `Label` primitive is a `<label>` and cannot name a group, so
-              the legend mirrors its type and its trailing colon by hand rather
+              the legend mirrors its type by hand rather
               than mislabelling one radio as the heading of both. */}
-          <legend className="pl-1 text-sm leading-none font-medium after:content-[':']">
+          <legend className="text-sm leading-none font-medium">
             {t("recordSharing.invite.accessLegend")}
           </legend>
-          <div className="space-y-2">
+          <div className="divide-border/70 divide-y">
             <AccessOption
               level="READ"
               selected={access === "READ"}
@@ -244,10 +247,10 @@ export function GrantInviteCard() {
           </p>
         ) : (
           <fieldset className="space-y-1.5" data-slot="grant-invite-scope">
-            <legend className="pl-1 text-sm leading-none font-medium after:content-[':']">
+            <legend className="text-sm leading-none font-medium">
               {t("recordSharing.invite.scopeLegend")}
             </legend>
-            <div className="space-y-2">
+            <div className="divide-border/70 divide-y">
               <ScopeOption
                 mode="all"
                 selected={narrowed === false}
@@ -269,21 +272,8 @@ export function GrantInviteCard() {
                 capability={t("recordSharing.invite.scopeSomeCapability")}
               />
             </div>
-            {choice.mode === "unset" && (
-              // Nothing chosen: say what the two options decide, rather than
-              // sending a request or silently defaulting to the whole record.
-              <p
-                data-slot="grant-invite-scope-choose"
-                className="text-muted-foreground pl-1 text-xs"
-              >
-                {t("recordSharing.invite.scopeChooseHint")}
-              </p>
-            )}
             {choice.mode === "pick" && (
-              <div
-                data-slot="grant-invite-sections"
-                className="border-border space-y-3 rounded-md border p-3"
-              >
+              <div data-slot="grant-invite-sections" className="space-y-3 pt-2">
                 {/* Both limits are stated ABOVE the checkboxes. A caveat under
                     a control somebody has already ticked is a disclaimer; the
                     same sentence above it is part of the decision. */}
@@ -328,10 +318,10 @@ export function GrantInviteCard() {
           </fieldset>
         )}
 
-        <div className="space-y-1.5">
-          <Label htmlFor="grant-invite-expires">
-            {t("recordSharing.invite.expiresLabel")}
-          </Label>
+        <FieldGroup
+          htmlFor="grant-invite-expires"
+          label={t("recordSharing.invite.expiresLabel")}
+        >
           <DateField
             id="grant-invite-expires"
             // `data-slot` rides `{...rest}` onto `DateField`'s HIDDEN mirror
@@ -354,7 +344,7 @@ export function GrantInviteCard() {
           >
             {t("recordSharing.invite.expiresHint")}
           </p>
-        </div>
+        </FieldGroup>
         {error && (
           <p role="alert" className="text-destructive text-sm">
             {error}
@@ -369,7 +359,6 @@ export function GrantInviteCard() {
           <Button
             type="submit"
             size="sm"
-            className="min-h-11 sm:min-h-9"
             data-slot="grant-invite-submit"
             // A narrowed invitation with nothing ticked would be a grant that
             // opens nothing, which the server refuses. The button is inert and
@@ -492,7 +481,10 @@ function AccessOption({
       data-selected={selected ? "true" : "false"}
       className={optionClass(selected)}
     >
-      <label htmlFor={id} className="flex flex-1 cursor-pointer items-start">
+      <label
+        htmlFor={id}
+        className="flex flex-1 cursor-pointer items-center gap-3"
+      >
         <input
           id={id}
           type="radio"
@@ -500,9 +492,9 @@ function AccessOption({
           value={level}
           checked={selected}
           onChange={onSelect}
-          className="sr-only"
+          className="accent-foreground size-4 shrink-0"
         />
-        <span className="space-y-1">
+        <span className="space-y-0.5">
           <span className="text-foreground block text-sm font-medium">
             {label}
           </span>
@@ -556,9 +548,9 @@ function ScopeOption({
         value={mode}
         checked={selected}
         onChange={onSelect}
-        className="sr-only"
+        className="accent-foreground size-4 shrink-0"
       />
-      <span className="space-y-1">
+      <span className="space-y-0.5">
         <span className="text-foreground block text-sm font-medium">
           {label}
         </span>
@@ -632,20 +624,17 @@ function SectionOption({
 /**
  * The shared look of a choosable option row.
  *
- * The radio itself is `sr-only`, so the browser's own focus ring lands on a
- * zero-size box: keyboard focus moved through the fieldset with nothing
- * visible moving with it. WCAG 2.4.7, on the screen where somebody decides who
- * may write into their health record. The label wears the ring instead, on the
- * same `ring-ring/50 ring-2` token the capture picker's options use — and both
+ * A row, not a framed box: the radio shows which one is chosen, a hairline
+ * separates the options, and the row is as tall as every other row of a
+ * settings card. The row also wears a focus ring (WCAG 2.4.7, on the screen
+ * where somebody decides who may write into their health record), and both
  * fieldsets share this function so the second one cannot lose it.
  */
 function optionClass(selected: boolean): string {
   return [
-    "flex min-h-11 cursor-pointer items-start gap-3 rounded-md border p-3 transition-colors",
-    "has-[:focus-visible]:ring-ring/50 has-[:focus-visible]:ring-2",
-    selected
-      ? "border-primary bg-primary/5"
-      : "border-border hover:bg-muted/40",
+    "flex min-h-14 cursor-pointer items-center gap-3 py-2 transition-colors",
+    "has-[:focus-visible]:ring-ring/50 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-inset",
+    selected ? "" : "hover:bg-muted/40",
   ].join(" ");
 }
 
@@ -691,13 +680,7 @@ export function endOfDayIso(day: string, timeZone: string): string | null {
 /** The earliest day worth offering: a grant that lapses today confers nothing. */
 function tomorrowIso(timeZone: string): string {
   const zone = isValidTimezone(timeZone) ? timeZone : DEFAULT_TIMEZONE;
-  const today = wallClockInTz(new Date(), zone);
-  const tomorrow = new Date(
-    Date.UTC(today.year, today.month - 1, today.day) + 86_400_000,
-  );
-  return `${tomorrow.getUTCFullYear()}-${String(
-    tomorrow.getUTCMonth() + 1,
-  ).padStart(2, "0")}-${String(tomorrow.getUTCDate()).padStart(2, "0")}`;
+  return shiftDateKey(userDayKey(new Date(), zone), 1);
 }
 
 function useInvitationOwnerTimezone(): string {

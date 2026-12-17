@@ -34,10 +34,11 @@
  * so a new nulling key into a purged model cannot ship without one.
  */
 // account-deletion(file): a retention sweep over rows already deleted, with its own retention clock; it does no work for an account.
-import type { PrismaClient } from "@/generated/prisma/client";
+import type { Prisma, PrismaClient } from "@/generated/prisma/client";
 import { TOMBSTONE_RETENTION_DAYS } from "@/lib/auth/native-client";
 import { getCoachMessageRetentionDays } from "@/lib/jobs/coach-message-cleanup";
 import { DOCUMENT_PURGE_GRACE_DAYS } from "@/lib/jobs/document-purge-queue";
+import { retireLabImportKeys } from "@/lib/labs/fhir-import/import-keys";
 import {
   purgeTombstonesByAccount,
   type TombstonePurgeOutcome,
@@ -72,6 +73,15 @@ export type SoftDeleteRetention =
       keep?: string;
       /** The live references that hold a tombstone back. */
       referencedBy?: readonly LiveReferrer[];
+      /**
+       * Runs in the purge's transaction before the delete, over the rows the
+       * delete is about to take: for what a tombstone remembers that must
+       * outlive the row.
+       */
+      beforePurge?: (
+        tx: Prisma.TransactionClient,
+        rows: { ids: string[]; userId: string; cutoff: Date },
+      ) => Promise<unknown>;
       /** Why the horizon or the condition differs from the default. */
       why?: string;
     };
@@ -90,11 +100,6 @@ const live = (table: string, column: string): LiveReferrer => ({
   table,
   column,
   softDeletes: true,
-});
-const always = (table: string, column: string): LiveReferrer => ({
-  table,
-  column,
-  softDeletes: false,
 });
 
 export const SOFT_DELETE_RETENTION: Readonly<
@@ -129,16 +134,32 @@ export const SOFT_DELETE_RETENTION: Readonly<
     live("encounters", "reminder_id"),
     live("vaccination_records", "reminder_id"),
   ]),
-  LabResult: standard("lab_results"),
+  LabResult: {
+    kind: "purge",
+    table: "lab_results",
+    days: () => TOMBSTONE_RETENTION_DAYS,
+    beforePurge: (tx, { ids, userId, cutoff }) =>
+      retireLabImportKeys(tx, userId, {
+        id: { in: ids },
+        deletedAt: { not: null, lt: cutoff },
+      }),
+    why: "A deleted Health Records reading's identity is what keeps the next import from writing it again; the purge moves it into the import ledger (`LabResultImportKey`) before the row goes.",
+  },
   CustomMetric: standard("custom_metrics"),
   CustomMetricEntry: standard("custom_metric_entries"),
   CoachPlan: standard("coach_plans"),
   CoachReminder: standard("coach_reminders"),
   IllnessEpisode: standard("illness_episodes", [
     live("illness_episodes", "parent_condition_id"),
-    always("symptom_events", "episode_id"),
+    live("symptom_events", "episode_id"),
+    live("treatment_series", "episode_id"),
   ]),
   IllnessDayLog: standard("illness_day_logs"),
+  // Only an occurrence imported from Apple Health is tombstoned; the
+  // tombstone answers a late re-post of its sample `duplicate`. Past the
+  // horizon the phone has re-paired (its refresh token is long gone) and
+  // re-sends only what HealthKit still holds, which a deleted sample is not.
+  SymptomEvent: standard("symptom_events"),
   Allergy: standard("allergies"),
   FamilyHistoryEntry: standard("family_history_entries"),
   Encounter: standard("encounters", [
@@ -146,13 +167,21 @@ export const SOFT_DELETE_RETENTION: Readonly<
   ]),
   Practitioner: standard("practitioners", [
     live("encounters", "practitioner_id"),
+    live("treatment_series", "prescriber_id"),
+    live("treatment_series", "performer_id"),
     live("vaccination_records", "practitioner_id"),
+  ]),
+  // A deleted series is purged only once no live visit names it; until then
+  // its sessions would lose the grouping a restore could still give back.
+  TreatmentSeries: standard("treatment_series", [
+    live("encounters", "series_id"),
   ]),
   VaccinationRecord: standard("vaccination_records"),
   CustomVaccine: standard("custom_vaccines", [
     live("vaccination_records", "custom_vaccine_id"),
   ]),
   LifeEvent: standard("life_events"),
+  MealEntry: standard("meal_entries"),
 };
 
 const TABLE = /^[a-z_]+$/;
@@ -217,15 +246,17 @@ export async function purgeSoftDeletedTable(
       ),
     // The row is re-checked inside the delete: a restore between the read and
     // the delete un-tombstones it, and then it stays.
-    deleteIds: (tx, ids, userId) =>
-      tx.$executeRawUnsafe(
+    deleteIds: async (tx, ids, userId) => {
+      await entry.beforePurge?.(tx, { ids, userId, cutoff });
+      return tx.$executeRawUnsafe(
         `DELETE FROM ${table} t
           WHERE t."id" = ANY($1::text[]) AND t."user_id" = $2
             AND t."deleted_at" IS NOT NULL AND t."deleted_at" < $3 ${keep}`,
         ids,
         userId,
         cutoff,
-      ),
+      );
+    },
   });
   return { ...outcome, model, table: entry.table };
 }

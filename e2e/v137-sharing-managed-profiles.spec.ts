@@ -416,28 +416,26 @@ test.describe.serial("scoped sharing browser journeys", () => {
       expect(ownerOnlyReads).toEqual([]);
       expect(targetPreloads).toEqual([]);
 
-      // Leave the refused record, then demand fresh own-record reads. This
+      // Leave the refused record, then demand a fresh own-record read. This
       // catches a response that was parked under the owner hash while the
       // refusal was on screen and would otherwise paint without a new request.
+      // The dashboard snapshot is the own record's first read after the leave;
+      // the dashboard no longer reads the medication list (the setup
+      // checklist that did is gone). It is awaited before anything navigates
+      // away and cancels it.
       corruptAuthPayload = false;
-      const freshDashboard = page.waitForResponse(
-        (response) =>
-          response.request().method() === "GET" &&
-          new URL(response.url()).pathname === "/api/dashboard/snapshot",
-      );
+      const freshRead = (path: string) =>
+        page.waitForResponse(
+          (response) =>
+            response.request().method() === "GET" &&
+            new URL(response.url()).pathname === path,
+        );
+      const freshDashboard = freshRead("/api/dashboard/snapshot");
       await page
         .locator('[data-slot="shared-record-unavailable-leave"]')
         .click();
       await expect(page).toHaveURL(/\/$/);
       await freshDashboard;
-
-      const freshMedications = page.waitForResponse(
-        (response) =>
-          response.request().method() === "GET" &&
-          new URL(response.url()).pathname === "/api/medications",
-      );
-      await page.goto("/medications");
-      await freshMedications;
     } finally {
       page.off("request", trackOwnerOnlyRead);
       page.off("request", trackTargetPreload);
@@ -632,12 +630,12 @@ test.describe.serial("scoped sharing browser journeys", () => {
     await expect(integrations).toHaveAttribute("data-record-id", accountId);
     // A guardian holds MANAGE on the profile, so each OAuth provider's card
     // carries one control, connect, and says whose record it connects for.
-    // Fitbit takes no new connections and Nightscout is not an OAuth flow, so
-    // those two stay status-only. No card takes typed input: provider
+    // Nightscout is not an OAuth flow, so it stays status-only. No card takes
+    // typed input: provider
     // credentials and sync settings stay with the guardian's own Settings.
     await expect(
       integrations.locator('[data-slot="integration-card"]'),
-    ).toHaveCount(8);
+    ).toHaveCount(7);
     for (const provider of MANAGED_OAUTH_PROVIDERS) {
       const card = integrations.getByTestId(`managed-integration-${provider}`);
       await expect(
@@ -652,15 +650,13 @@ test.describe.serial("scoped sharing browser journeys", () => {
         'button:not([data-slot="integration-details-toggle"]):not([data-slot="integration-diagnostics-copy"])',
       ),
     ).toHaveCount(MANAGED_OAUTH_PROVIDERS.length);
-    for (const provider of ["fitbit", "nightscout"]) {
-      await expect(
-        integrations
-          .getByTestId(`managed-integration-${provider}`)
-          .locator(
-            'button:not([data-slot="integration-details-toggle"]):not([data-slot="integration-diagnostics-copy"])',
-          ),
-      ).toHaveCount(0);
-    }
+    await expect(
+      integrations
+        .getByTestId("managed-integration-nightscout")
+        .locator(
+          'button:not([data-slot="integration-details-toggle"]):not([data-slot="integration-diagnostics-copy"])',
+        ),
+    ).toHaveCount(0);
     await expect(integrations.locator("input, select, textarea")).toHaveCount(
       0,
     );

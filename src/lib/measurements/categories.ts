@@ -18,8 +18,6 @@
  *
  *   - The Coach evidence shelf — chip-grouping by category makes the
  *     prose more navigable than a flat list.
- *
- * Locked: see `.planning/research/v15-r-f-apple-health-depth.md` §4.
  */
 import type { MeasurementType } from "@/generated/prisma/client";
 
@@ -157,6 +155,8 @@ export const MEASUREMENT_CATEGORIES: ReadonlyMap<
   ["IRREGULAR_RHYTHM_NOTIFICATION", "cardiovascular"],
   ["HIGH_HEART_RATE_EVENT", "cardiovascular"],
   ["LOW_HEART_RATE_EVENT", "cardiovascular"],
+  ["HYPERTENSION_EVENT", "cardiovascular"],
+  ["LOW_CARDIO_FITNESS_EVENT", "cardiovascular"],
   ["WALKING_STEADINESS_EVENT", "activity"],
   ["BREATHING_DISTURBANCE_EVENT", "sleep"],
 
@@ -179,6 +179,7 @@ export const MEASUREMENT_CATEGORIES: ReadonlyMap<
   ["SLEEP_EFFICIENCY", "sleep"],
   ["SLEEP_CONSISTENCY", "sleep"],
   ["SLEEP_NEED", "sleep"],
+  ["SLEEP_DEBT", "sleep"],
   // Day energy expenditure is a cumulative activity metric (kJ analogue of
   // ACTIVE_ENERGY_BURNED).
   ["ENERGY_EXPENDITURE_KJ", "activity"],
@@ -241,6 +242,33 @@ export const MEASUREMENT_CATEGORIES: ReadonlyMap<
   ["STRESS_LEVEL", "scores"],
   ["TRAINING_READINESS", "scores"],
   ["ACUTE_TRAINING_LOAD", "scores"],
+  // ── Apple Health ingest v2 ──
+  // Spirometry, peak flow and inhaler use are respiratory point-in-time
+  // signals beside the respiratory rate.
+  ["FEV1", "vitals"],
+  ["FVC", "vitals"],
+  ["PEAK_EXPIRATORY_FLOW", "vitals"],
+  ["INHALER_USAGE", "vitals"],
+  // Insulin delivery sits with glucose and ketones.
+  ["INSULIN_DELIVERY", "metabolic"],
+  // The menopause states describe the body; the cycle is not a category of
+  // this overlay.
+  ["MENOPAUSAL_STATE", "body"],
+  ["BLEEDING_AFTER_MENOPAUSE", "body"],
+  // Apple effort. The scores join the other effort indices; the rate joins
+  // the activity quantities it is not added into.
+  ["WORKOUT_EFFORT_SCORE", "scores"],
+  ["ESTIMATED_WORKOUT_EFFORT_SCORE", "scores"],
+  ["PHYSICAL_EFFORT", "activity"],
+  // Apple sport quantities (#1415) sit with the other movement quantities.
+  ["CYCLING_DISTANCE", "activity"],
+  ["ROWING_DISTANCE", "activity"],
+  ["ROWING_SPEED", "activity"],
+  ["RUNNING_SPEED", "activity"],
+  ["RUNNING_POWER", "activity"],
+  ["RUNNING_GROUND_CONTACT_TIME", "activity"],
+  ["RUNNING_VERTICAL_OSCILLATION", "activity"],
+  ["RUNNING_STRIDE_LENGTH", "activity"],
 ]);
 
 /**
@@ -253,20 +281,4 @@ export function getMeasurementCategory(
   type: MeasurementType,
 ): MeasurementCategory | undefined {
   return MEASUREMENT_CATEGORIES.get(type);
-}
-
-/**
- * List every `MeasurementType` belonging to a given category. Useful
- * for the iOS picker fan-out and the web Insights nav grouping. The
- * return order is the insertion order in `MEASUREMENT_CATEGORIES`
- * above — kept deterministic so the picker UX has a stable layout.
- */
-export function measurementTypesForCategory(
-  category: MeasurementCategory,
-): MeasurementType[] {
-  const out: MeasurementType[] = [];
-  for (const [type, cat] of MEASUREMENT_CATEGORIES) {
-    if (cat === category) out.push(type);
-  }
-  return out;
 }

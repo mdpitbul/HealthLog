@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
 
 import { molarMass, formulaLabel } from "../atomic-weights";
-import {
-  convertByScale,
-  scaleUnitOf,
-  scaleUnitsInFamilyOf,
-  shiftPowerOfTen,
-} from "../scale";
+import { scaleUnitOf, shiftPowerOfTen } from "../scale";
+
+/** The scale step `convertLabValue` takes when both units share a family. */
+function convertByScale(value: number, from: string, to: string) {
+  const a = scaleUnitOf(from);
+  const b = scaleUnitOf(to);
+  if (!a || !b || a.family !== b.family) return null;
+  return shiftPowerOfTen(value, a.exponent - b.exponent);
+}
 
 describe("scale families", () => {
   it("puts each unit in the family of its quantity", () => {
@@ -51,13 +54,64 @@ describe("scale families", () => {
     expect(convertByScale(1, "G/L", "g/L")).toBeNull();
   });
 
-  it("lists every unit of a family, in its own spelling", () => {
-    const amount = scaleUnitsInFamilyOf("mmol/L");
-    expect(amount).toEqual(
-      expect.arrayContaining(["mol/L", "mmol/L", "µmol/L", "nmol/L", "pmol/L"]),
-    );
-    expect(amount).not.toContain("mg/dL");
-    expect(scaleUnitsInFamilyOf("%")).toEqual([]);
+  it("reads the US spellings of a blood count as the same count (#1421)", () => {
+    for (const unit of ["x10E3/uL", "10E3/uL", "K/uL", "10*9/L"]) {
+      expect(convertByScale(5.2, unit, "10^9/L")).toBe(5.2);
+      expect(convertByScale(5.2, "10^9/L", unit)).toBe(5.2);
+    }
+    for (const unit of ["x10E6/uL", "10E6/uL", "M/uL", "10*12/L"]) {
+      expect(convertByScale(4.6, unit, "10^12/L")).toBe(4.6);
+    }
+    // Thousands are not millions.
+    expect(convertByScale(1, "x10E3/uL", "10^12/L")).toBe(0.001);
+  });
+});
+
+describe("blood counts printed another way", () => {
+  const thousandPerMicrolitre = scaleUnitOf("10^3/µL");
+  const millionPerMicrolitre = scaleUnitOf("10^6/µL");
+
+  it("reads a cubic millimetre as a microlitre", () => {
+    for (const unit of [
+      "10^3/mm³",
+      "10^3/mm3",
+      "10^3/mm^3",
+      "10^3/cumm",
+      "10^3/cu mm",
+      "10^3 / cmm",
+      "x10^3/uL",
+      "x10*3/mm3",
+    ]) {
+      expect(scaleUnitOf(unit), unit).toEqual(thousandPerMicrolitre);
+    }
+    expect(scaleUnitOf("10^6/mm³")).toEqual(millionPerMicrolitre);
+  });
+
+  it("reads a multiplier written as an unambiguous word", () => {
+    for (const unit of ["Tsd./µl", "Tsd/ul", "thou/mm3", "Thousand/uL"]) {
+      expect(scaleUnitOf(unit), unit).toEqual(thousandPerMicrolitre);
+    }
+    for (const unit of ["Mio./µl", "Mio/ul", "million/mm³", "Million/uL"]) {
+      expect(scaleUnitOf(unit), unit).toEqual(millionPerMicrolitre);
+    }
+  });
+
+  it("reads a bare count per volume", () => {
+    expect(scaleUnitOf("/nl")).toEqual(scaleUnitOf("10^9/L"));
+    expect(scaleUnitOf("/pl")).toEqual(scaleUnitOf("10^12/L"));
+    expect(scaleUnitOf("/µl")).toEqual({ family: "count", exponent: 6 });
+    expect(scaleUnitOf("/mm³")).toEqual({ family: "count", exponent: 6 });
+  });
+
+  it("does not guess at mil, a thousand in one language and a million in another", () => {
+    expect(scaleUnitOf("mil/mm^3")).toBeNull();
+    expect(scaleUnitOf("mil/uL")).toBeNull();
+    expect(scaleUnitOf("mill/cumm")).toBeNull();
+  });
+
+  it("leaves a unit that only ends like one of these alone", () => {
+    expect(scaleUnitOf("mg/mm3")).toBeNull();
+    expect(scaleUnitOf("thousand")).toBeNull();
   });
 });
 

@@ -79,6 +79,10 @@ export const MODULE_SHARE_DOMAIN: Readonly<
   // The timeline lays every section side by side. Its own content, the life
   // events, sits in `profile`, but the surface reads across the record.
   timeline: null,
+  // The seizure diary rides the illness section (see `scope.ts`).
+  seizures: "illness",
+  // An imaging exam is a finding, read in the labs section beside results.
+  imaging: "labs",
 });
 
 /** Does a grant carrying these sections open this one? `null` is the whole record. */

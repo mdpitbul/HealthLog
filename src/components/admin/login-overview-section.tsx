@@ -4,17 +4,7 @@ import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { showErrorToast } from "@/lib/errors/error-toast";
-import {
-  Check,
-  CheckCircle2,
-  Copy,
-  Download,
-  Loader2,
-  MapPin,
-  Network,
-  ScrollText,
-  XCircle,
-} from "lucide-react";
+import { Download, Loader2, MapPin, Network, ScrollText } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Segmented } from "@/components/ui/segmented";
 import { EmptyState } from "@/components/ui/empty-state";
@@ -22,28 +12,34 @@ import { Input } from "@/components/ui/input";
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
+  SelectLabel,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { formatDateTime } from "@/lib/format";
+import {
+  AUDIT_ACTION_FAMILY_KEYS,
+  groupAuditActions,
+  type AuditActionFamily,
+} from "@/lib/auth/audit-families";
 import { SettingsCard } from "@/components/settings/settings-card";
 import { SettingsCardHeader } from "@/components/settings/_card-header";
-import { useTranslations } from "@/lib/i18n/context";
+import { useFormatters, useTranslations } from "@/lib/i18n/context";
 import { queryKeys } from "@/lib/query-keys";
-import { toCSV } from "@/lib/export";
+import { toCSV } from "@/lib/csv";
 import { formatInUserTz, DEFAULT_TIMEZONE } from "@/lib/tz/format";
 import { useAuth } from "@/hooks/use-auth";
 import {
   type AdminAuditEntry,
   auditLogCsvHeaderLabels,
   buildAuditLogCsvRecords,
-  carrierShortLabel,
-  iconForAuthProvider,
   providerForAction,
   useAuthActionLabels,
   useAuthProviderLabels,
 } from "./_shared";
+import { LogDetailSheet, parseAuditDetails } from "./log-detail-sheet";
+import { LoginOverviewRow } from "./login-overview-row";
 import { apiGet } from "@/lib/api/api-fetch";
 
 type DateRangePreset = "all" | "24h" | "7d" | "30d";
@@ -62,11 +58,66 @@ interface AuditLogResponse {
   };
 }
 
+/** The dropdown value that picks a whole family of actions. */
+const FAMILY_PREFIX = "family:";
+
+function isAuditActionFamily(value: string): value is AuditActionFamily {
+  return (AUDIT_ACTION_FAMILY_KEYS as readonly string[]).includes(value);
+}
+
 function rangeToSince(range: DateRangePreset): string | undefined {
   if (range === "all") return undefined;
   const now = Date.now();
   const ms = range === "24h" ? 24 : range === "7d" ? 24 * 7 : 24 * 30;
   return new Date(now - ms * 60 * 60 * 1000).toISOString();
+}
+
+/**
+ * The audit-log query for the viewer's filter state.
+ *
+ * F-02 (v1.4.19): the page is the auth/admin "Login Overview", so with no
+ * action chosen it restricts to `auth.*` (`filter=auth`) and insights or
+ * data events stay out of the default view. An action picked from the
+ * dropdown is an explicit choice and replaces that default: the server ANDs
+ * the two, so keeping `filter=auth` beside a non-auth action (a document
+ * upload a guardian made inside a managed profile, #1403) answered zero rows
+ * for an action the same dropdown had just offered.
+ *
+ * The dropdown offers each family of `AUDIT_ACTION_FAMILIES` (sign-ins,
+ * documents, sharing and managed profiles, medications) as a whole
+ * (`family:<key>`, sent as `filter=<key>`) and each action the table holds in
+ * it, so a guardian's document upload, with its actor, is one pick away.
+ */
+export function buildAuditLogQueryParams(state: {
+  page: number;
+  perPage: number;
+  actor: string;
+  actionFilter: string;
+  target: string;
+  range: DateRangePreset;
+  failedOnly?: boolean;
+}): URLSearchParams {
+  const params = new URLSearchParams();
+  params.set("page", String(state.page));
+  params.set("perPage", String(state.perPage));
+  const choice =
+    state.actionFilter && state.actionFilter !== "__all__"
+      ? state.actionFilter
+      : null;
+  const family = choice?.startsWith(FAMILY_PREFIX)
+    ? choice.slice(FAMILY_PREFIX.length)
+    : null;
+  if (family && isAuditActionFamily(family)) params.set("filter", family);
+  else if (choice && !family) params.set("action", choice);
+  else params.set("filter", "auth");
+  if (state.actor.trim()) params.set("actor", state.actor.trim());
+  if (state.target.trim()) params.set("target", state.target.trim());
+  const since = rangeToSince(state.range);
+  if (since) params.set("since", since);
+  // "Failed only" asks the server for every refused credential, by the list
+  // the rows are marked failed with, not for one action name.
+  if (state.failedOnly) params.set("outcome", "failed");
+  return params;
 }
 
 export function LoginOverviewSection() {
@@ -95,9 +146,11 @@ export function LoginOverviewSection() {
   const [target, setTarget] = useState("");
   const [range, setRange] = useState<DateRangePreset>("7d");
   const [page, setPage] = useState(1);
-  const [perPage, setPerPage] = useState<PerPageValue>(50);
+  // One page of 25 rows by default, so the page
+  // keeps one height however many sign-ins the window holds, and 50 or 100
+  // stay one pick away.
+  const [perPage, setPerPage] = useState<PerPageValue>(25);
 
-  const AUTH_ACTION_LABELS = useAuthActionLabels();
   const AUTH_PROVIDER_LABELS = useAuthProviderLabels();
 
   // v1.25.11 (#151) — long IPv6 addresses are truncated in the table cell so
@@ -121,26 +174,19 @@ export function LoginOverviewSection() {
 
   // Build the query string once so it's reused by the data-query key, the
   // export download, and the next-/prev- buttons.
-  const queryParams = useMemo(() => {
-    const params = new URLSearchParams();
-    params.set("page", String(page));
-    params.set("perPage", String(perPage));
-    // F-02 (v1.4.19): The page is the auth/admin "Login Overview" — restrict
-    // to `auth.*` actions so insights/admin/data events don't leak into the
-    // viewer (the previous behaviour rendered rows like
-    // `insights.weight-status.en` next to "Passkey login"). When the user
-    // picks a specific action below we trust their explicit choice and let
-    // it overwrite this default.
-    params.set("filter", "auth");
-    if (actor.trim()) params.set("actor", actor.trim());
-    if (actionFilter && actionFilter !== "__all__") {
-      params.set("action", actionFilter);
-    }
-    if (target.trim()) params.set("target", target.trim());
-    const since = rangeToSince(range);
-    if (since) params.set("since", since);
-    return params;
-  }, [page, perPage, actor, actionFilter, target, range]);
+  const queryParams = useMemo(
+    () =>
+      buildAuditLogQueryParams({
+        page,
+        perPage,
+        actor,
+        actionFilter,
+        target,
+        range,
+        failedOnly: filter === "failed",
+      }),
+    [page, perPage, actor, actionFilter, target, range, filter],
+  );
 
   const { data, isLoading } = useQuery({
     queryKey: queryKeys.adminAuditLogFiltered({
@@ -152,16 +198,10 @@ export function LoginOverviewSection() {
       target,
       range,
     }),
-    queryFn: async () => {
-      const params = new URLSearchParams(queryParams);
-      // Quick-filter pill stacks on top of the new filters.
-      if (filter === "failed") {
-        params.set("action", "auth.login.failed");
-      }
-      return apiGet<AuditLogResponse>(
-        `/api/admin/audit-log?${params.toString()}`,
-      );
-    },
+    queryFn: () =>
+      apiGet<AuditLogResponse>(
+        `/api/admin/audit-log?${queryParams.toString()}`,
+      ),
   });
 
   // Distinct actions for the dropdown — populated lazily.
@@ -182,6 +222,8 @@ export function LoginOverviewSection() {
     const labels = {
       timestamp: t("admin.timestamp"),
       user: t("admin.userColumn"),
+      actedBy: t("admin.auditActedByColumn"),
+      deletedAccount: t("admin.auditActorDeleted"),
       ip: t("admin.ip"),
       location: t("admin.location"),
       // v1.4.27 — `admin.carrier` is shipped by bucket B6. The
@@ -226,7 +268,6 @@ export function LoginOverviewSection() {
       <SettingsCardHeader
         icon={ScrollText}
         title={t("admin.loginOverviewCardTitle")}
-        description={t("admin.loginOverviewDescription")}
       />
 
       <div className="space-y-3">
@@ -256,34 +297,14 @@ export function LoginOverviewSection() {
             }}
             aria-label={t("admin.section.auditLog.filterActor")}
           />
-          <Select
-            value={actionFilter || "__all__"}
-            onValueChange={(v) => {
+          <AuditActionSelect
+            actions={actionsData?.actions ?? []}
+            value={actionFilter}
+            onChange={(v) => {
               setPage(1);
-              setActionFilter(v === "__all__" ? "" : v);
+              setActionFilter(v);
             }}
-          >
-            <SelectTrigger
-              className="w-full"
-              aria-label={t("admin.section.auditLog.filterAction")}
-            >
-              <SelectValue
-                placeholder={t("admin.section.auditLog.filterAction")}
-              />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="__all__">
-                {t("admin.section.auditLog.filterActionAll")}
-              </SelectItem>
-              {(actionsData?.actions ?? [])
-                .filter((a) => a.startsWith("auth."))
-                .map((a) => (
-                  <SelectItem key={a} value={a}>
-                    {AUTH_ACTION_LABELS[a] ?? a}
-                  </SelectItem>
-                ))}
-            </SelectContent>
-          </Select>
+          />
           <Input
             type="search"
             placeholder={t("admin.section.auditLog.filterTarget")}
@@ -372,16 +393,11 @@ export function LoginOverviewSection() {
           </div>
         ) : !entries.length ? (
           <EmptyState
-            icon={<ScrollText className="size-6" />}
+            variant="plain"
             title={
               filter === "failed"
                 ? t("admin.loginEmptyFailedTitle")
                 : t("admin.section.auditLog.empty")
-            }
-            description={
-              filter === "failed"
-                ? t("admin.loginEmptyFailedDescription")
-                : t("admin.loginEmptyDescription")
             }
             action={
               filter === "failed" ? (
@@ -404,133 +420,11 @@ export function LoginOverviewSection() {
           // back to its starting offset. The CSV-export button was
           // already in the toolbar row above the table wrapper.
           <>
-            <div className="relative overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="text-muted-foreground border-b text-xs">
-                    <th className="px-3 py-2 text-left font-medium">
-                      {t("admin.status")}
-                    </th>
-                    <th className="px-3 py-2 text-left font-medium">
-                      {t("admin.userColumn")}
-                    </th>
-                    <th className="px-3 py-2 text-left font-medium">
-                      {t("admin.action")}
-                    </th>
-                    <th className="px-3 py-2 text-left font-medium">
-                      {t("admin.provider")}
-                    </th>
-                    <th className="px-3 py-2 text-left font-medium">
-                      {t("admin.ip")}
-                    </th>
-                    {/*
-                      v1.4.25 — Standort column. Previously rendered
-                      `text-right`, which on wide audit tables let the
-                      `Berlin, DE` label drift to the table edge and
-                      blend into the timestamp gutter. Left-aligning it
-                      (and dropping the `text-right` from IP for
-                      consistency) makes Standort a first-class column
-                      that admins actually notice.
-                    */}
-                    <th className="px-3 py-2 text-left font-medium">
-                      <span className="inline-flex items-center gap-1">
-                        <MapPin className="h-3 w-3" aria-hidden="true" />
-                        {t("admin.location")}
-                      </span>
-                    </th>
-                    {/*
-                      v1.25.8 — the network operator (carrier) is now its own
-                      column instead of a chip stacked under the auth-provider.
-                      It resolves from the online geo provider's ISP field, so
-                      it's populated even without the optional offline ASN MMDB.
-                    */}
-                    <th className="px-3 py-2 text-left font-medium">
-                      <span className="inline-flex items-center gap-1">
-                        <Network className="h-3 w-3" aria-hidden="true" />
-                        {t("admin.carrier")}
-                      </span>
-                    </th>
-                    <th className="px-3 py-2 text-right font-medium">
-                      {t("admin.timestamp")}
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-border divide-y">
-                  {entries.map((entry, i) => {
-                    const isFailed = entry.action === "auth.login.failed";
-                    const provider = providerForAction(entry.action);
-                    const ProviderIcon = iconForAuthProvider(provider);
-                    return (
-                      <tr
-                        key={entry.id}
-                        className={i % 2 === 0 ? "bg-muted/30" : ""}
-                      >
-                        <td className="px-3 py-2">
-                          {isFailed ? (
-                            <XCircle className="text-destructive h-4 w-4" />
-                          ) : (
-                            <CheckCircle2 className="text-success h-4 w-4" />
-                          )}
-                        </td>
-                        <td
-                          className={`px-3 py-2 font-medium ${isFailed ? "text-destructive" : ""}`}
-                        >
-                          {entry.user?.username ?? t("common.unknown")}
-                        </td>
-                        <td
-                          className={`px-3 py-2 text-xs ${isFailed ? "text-destructive" : "text-muted-foreground"}`}
-                        >
-                          {AUTH_ACTION_LABELS[entry.action] ?? entry.action}
-                        </td>
-                        <td className="text-muted-foreground px-3 py-2 text-xs">
-                          <span className="inline-flex items-center gap-1.5">
-                            <ProviderIcon
-                              className="h-3.5 w-3.5"
-                              aria-hidden="true"
-                            />
-                            {AUTH_PROVIDER_LABELS[provider]}
-                          </span>
-                        </td>
-                        <td className="text-muted-foreground px-3 py-2 font-mono text-xs">
-                          {entry.ipAddress ? (
-                            <IpCopyButton
-                              ip={entry.ipAddress}
-                              copied={copiedIp === entry.id}
-                              label={t("admin.copyIp")}
-                              onCopy={() =>
-                                copyIp(entry.id, entry.ipAddress as string)
-                              }
-                            />
-                          ) : (
-                            "—"
-                          )}
-                        </td>
-                        <td className="text-muted-foreground px-3 py-2 text-xs">
-                          {entry.location ?? "—"}
-                        </td>
-                        {/*
-                          v1.25.8 — carrier / network operator in its own
-                          column. Known DACH operators fold to a short label
-                          ("Telekom", "Vodafone", "1&1", "O2"); unknown ones
-                          show the raw operator string the provider returned.
-                        */}
-                        <td
-                          className="text-muted-foreground px-3 py-2 text-xs"
-                          data-slot="login-overview-carrier"
-                        >
-                          {entry.carrier
-                            ? carrierShortLabel(entry.carrier)
-                            : "—"}
-                        </td>
-                        <td className="text-muted-foreground px-3 py-2 text-right text-xs whitespace-nowrap">
-                          {formatDateTime(entry.createdAt)}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+            <LoginOverviewTable
+              entries={entries}
+              copiedIp={copiedIp}
+              onCopyIp={copyIp}
+            />
             <div
               className="text-muted-foreground mt-3 flex flex-wrap items-center justify-between gap-2 text-xs"
               data-testid="login-overview-pagination"
@@ -574,36 +468,173 @@ export function LoginOverviewSection() {
 }
 
 /**
- * One login row's IP address, a button that copies it. Named by the address
- * it shows with the action added for screen readers, so the accessible name
- * contains the visible text (WCAG 2.5.3).
+ * The audit rows. The table sits in its own `overflow-x-auto` container so
+ * wide rows pan sideways on a phone while the pagination below stays put.
  */
-function IpCopyButton({
-  ip,
-  copied,
-  label,
-  onCopy,
+function LoginOverviewTable({
+  entries,
+  copiedIp,
+  onCopyIp,
 }: {
-  ip: string;
-  copied: boolean;
-  label: string;
-  onCopy: () => void;
+  entries: AdminAuditEntry[];
+  copiedIp: string | null;
+  onCopyIp: (id: string, ip: string) => void;
 }) {
+  const [{ t }, fmt] = [useTranslations(), useFormatters()];
+  const AUTH_ACTION_LABELS = useAuthActionLabels();
+  const AUTH_PROVIDER_LABELS = useAuthProviderLabels();
+  const [selected, setSelected] = useState<AdminAuditEntry | null>(null);
   return (
-    <button
-      type="button"
-      onClick={onCopy}
-      title={ip}
-      data-slot="login-overview-ip"
-      className="hover:text-foreground focus-visible:ring-ring inline-flex max-w-[10rem] items-center gap-1 rounded font-mono focus-visible:ring-2 focus-visible:outline-none"
+    <div className="relative overflow-x-auto">
+      {/* One line per row: a long username or action label scrolls
+          sideways instead of wrapping, so a page of rows has one height
+          whatever it holds. Eight columns at 12 px of cell padding were
+          wider than the card on a desktop and cut the timestamp; at 8 px
+          the usual row fits and only an unusually long one scrolls. */}
+      <table className="w-full text-sm whitespace-nowrap">
+        <thead>
+          <tr className="text-muted-foreground border-b text-xs">
+            <th className="px-2 py-2 text-left font-medium">
+              {t("admin.status")}
+            </th>
+            <th className="px-2 py-2 text-left font-medium">
+              {t("admin.userColumn")}
+            </th>
+            <th className="px-2 py-2 text-left font-medium">
+              {t("admin.action")}
+            </th>
+            <th className="px-2 py-2 text-left font-medium">
+              {t("admin.provider")}
+            </th>
+            <th className="px-2 py-2 text-left font-medium">{t("admin.ip")}</th>
+            {/*
+                v1.4.25 — Standort column. Previously rendered
+                `text-right`, which on wide audit tables let the
+                `Berlin, DE` label drift to the table edge and
+                blend into the timestamp gutter. Left-aligning it
+                (and dropping the `text-right` from IP for
+                consistency) makes Standort a first-class column
+                that admins actually notice.
+              */}
+            <th className="px-2 py-2 text-left font-medium">
+              <span className="inline-flex items-center gap-1">
+                <MapPin className="h-3 w-3" aria-hidden="true" />
+                {t("admin.location")}
+              </span>
+            </th>
+            {/*
+                v1.25.8 — the network operator (carrier) is now its own
+                column instead of a chip stacked under the auth-provider.
+                It resolves from the online geo provider's ISP field, so
+                it's populated even without the optional offline ASN MMDB.
+              */}
+            <th className="px-2 py-2 text-left font-medium">
+              <span className="inline-flex items-center gap-1">
+                <Network className="h-3 w-3" aria-hidden="true" />
+                {t("admin.carrier")}
+              </span>
+            </th>
+            <th className="px-2 py-2 text-right font-medium">
+              {t("admin.timestamp")}
+            </th>
+          </tr>
+        </thead>
+        <tbody className="divide-border divide-y">
+          {entries.map((entry, i) => {
+            const actionLabel =
+              AUTH_ACTION_LABELS[entry.action] ?? entry.action;
+            const timestamp = fmt.dateTime(entry.createdAt);
+            return (
+              <LoginOverviewRow
+                key={entry.id}
+                entry={entry}
+                striped={i % 2 === 0}
+                labels={{
+                  action: actionLabel,
+                  provider:
+                    AUTH_PROVIDER_LABELS[providerForAction(entry.action)],
+                  timestamp,
+                  unknownUser: t("common.unknown"),
+                  copyIp: t("admin.copyIp"),
+                  viewDetails: t("admin.section.app-logs.viewDetails", {
+                    action: actionLabel,
+                    timestamp,
+                  }),
+                }}
+                copied={copiedIp === entry.id}
+                onCopyIp={onCopyIp}
+                onOpen={setSelected}
+              />
+            );
+          })}
+        </tbody>
+      </table>
+      <LogDetailSheet
+        value={
+          selected && {
+            ...selected,
+            details: parseAuditDetails(selected.details),
+          }
+        }
+        onClose={() => setSelected(null)}
+        title={
+          <span className="font-mono text-sm">
+            {selected
+              ? (AUTH_ACTION_LABELS[selected.action] ?? selected.action)
+              : null}
+          </span>
+        }
+      />
+    </div>
+  );
+}
+
+/**
+ * The action picker: each family of `AUDIT_ACTION_FAMILIES` as a whole and
+ * every action the table holds in it (#1403). `""` is no choice.
+ */
+function AuditActionSelect({
+  actions,
+  value,
+  onChange,
+}: {
+  actions: readonly string[];
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  const { t } = useTranslations();
+  const AUTH_ACTION_LABELS = useAuthActionLabels();
+  return (
+    <Select
+      value={value || "__all__"}
+      onValueChange={(v) => onChange(v === "__all__" ? "" : v)}
     >
-      <span className="sr-only">{label}</span>
-      <span className="truncate">{ip}</span>
-      {copied ? (
-        <Check className="text-success h-3 w-3 shrink-0" aria-hidden="true" />
-      ) : (
-        <Copy className="h-3 w-3 shrink-0 opacity-60" aria-hidden="true" />
-      )}
-    </button>
+      <SelectTrigger
+        className="w-full"
+        aria-label={t("admin.section.auditLog.filterAction")}
+      >
+        <SelectValue placeholder={t("admin.section.auditLog.filterAction")} />
+      </SelectTrigger>
+      <SelectContent>
+        <SelectItem value="__all__">
+          {t("admin.section.auditLog.filterActionAll")}
+        </SelectItem>
+        {groupAuditActions(actions).map((group) => (
+          <SelectGroup key={group.family}>
+            <SelectLabel>
+              {t(`admin.section.auditLog.family.${group.family}`)}
+            </SelectLabel>
+            <SelectItem value={`${FAMILY_PREFIX}${group.family}`}>
+              {t(`admin.section.auditLog.familyAll.${group.family}`)}
+            </SelectItem>
+            {group.actions.map((a) => (
+              <SelectItem key={a} value={a}>
+                {AUTH_ACTION_LABELS[a] ?? a}
+              </SelectItem>
+            ))}
+          </SelectGroup>
+        ))}
+      </SelectContent>
+    </Select>
   );
 }

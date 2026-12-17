@@ -10,7 +10,7 @@ import {
 import { MEASUREMENT_TYPE_LABEL_KEYS } from "@/lib/measurements/type-label-keys";
 
 // Single source of truth for which measurement types exist.
-// V3 audit "enum drift cousins": 7 module-level hardcoded arrays were
+// audit "enum drift cousins": 7 module-level hardcoded arrays were
 // silently dropping new types (SpO2, TBW, BoneMass, BloodGlucose) from
 // dashboard / analytics / AI insights / iOS adapters / import.
 //
@@ -37,7 +37,7 @@ const EXPECTED_TYPES = [
   "WALKING_RUNNING_DISTANCE",
   "VO2_MAX",
   "BODY_TEMPERATURE",
-  // ── v1.4.25 W5d Withings full coverage ──
+  // ── v1.4.25 Withings full coverage ──
   "FAT_FREE_MASS",
   "FAT_MASS",
   "MUSCLE_MASS",
@@ -45,7 +45,7 @@ const EXPECTED_TYPES = [
   "PULSE_WAVE_VELOCITY",
   "VASCULAR_AGE",
   "VISCERAL_FAT",
-  // ── v1.4.25 W8d Apple Health server-prep ──
+  // ── v1.4.25 Apple Health server-prep ──
   "AUDIO_EXPOSURE_ENV",
   "AUDIO_EXPOSURE_HEADPHONE",
   "TIME_IN_DAYLIGHT",
@@ -74,6 +74,7 @@ const EXPECTED_TYPES = [
   "IRREGULAR_RHYTHM_NOTIFICATION",
   "HIGH_HEART_RATE_EVENT",
   "LOW_HEART_RATE_EVENT",
+  "HYPERTENSION_EVENT",
   "WALKING_STEADINESS_EVENT",
   "BREATHING_DISTURBANCE_EVENT",
   // ── v1.10.0 — computed scores (WX-C) ──
@@ -133,10 +134,33 @@ const EXPECTED_TYPES = [
   "BASAL_ENERGY_BURNED",
   // ── blood ketones (#1367) ──
   "BLOOD_KETONES",
+  // ── Apple Health ingest v2 ──
+  "LOW_CARDIO_FITNESS_EVENT",
+  "MENOPAUSAL_STATE",
+  "BLEEDING_AFTER_MENOPAUSE",
+  "INSULIN_DELIVERY",
+  "INHALER_USAGE",
+  "FEV1",
+  "FVC",
+  "PEAK_EXPIRATORY_FLOW",
+  // Apple effort: logged score, watch estimate, and physical-effort rate.
+  "WORKOUT_EFFORT_SCORE",
+  "ESTIMATED_WORKOUT_EFFORT_SCORE",
+  "PHYSICAL_EFFORT",
+  // Apple sport quantities (#1415).
+  "CYCLING_DISTANCE",
+  "ROWING_DISTANCE",
+  "ROWING_SPEED",
+  "RUNNING_SPEED",
+  "RUNNING_POWER",
+  "RUNNING_GROUND_CONTACT_TIME",
+  "RUNNING_VERTICAL_OSCILLATION",
+  "RUNNING_STRIDE_LENGTH",
+  "SLEEP_DEBT",
 ] as const;
 
 describe("measurementTypeEnum coverage", () => {
-  it("exposes the 92 canonical measurement types", () => {
+  it("exposes the canonical measurement types", () => {
     expect([...measurementTypeEnum.options].sort()).toEqual(
       [...EXPECTED_TYPES].sort(),
     );

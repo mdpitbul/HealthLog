@@ -72,11 +72,29 @@ function catalogueLabel(
   if (catalogue === "symptomEpisodeReference") {
     return t("admin.section.backups.restoreSkippedSymptomEpisodeReference");
   }
+  if (catalogue === "symptomDuplicate") {
+    return t("admin.section.backups.restoreSkippedSymptomDuplicate");
+  }
+  if (catalogue === "seizureMedicationReference") {
+    return t("admin.section.backups.restoreSkippedSeizureMedicationReference");
+  }
+  if (catalogue === "seizureTypeReference") {
+    return t("admin.section.backups.restoreSkippedSeizureTypeReference");
+  }
+  if (catalogue === "seizureIntakeReference") {
+    return t("admin.section.backups.restoreSkippedSeizureIntakeReference");
+  }
   if (catalogue === "visitCiphertext") {
     return t("admin.section.backups.restoreSkippedVisitCiphertext");
   }
   if (catalogue === "vaccinationCiphertext") {
     return t("admin.section.backups.restoreSkippedVaccinationCiphertext");
+  }
+  if (catalogue === "mealCiphertext") {
+    return t("admin.section.backups.restoreSkippedMealCiphertext");
+  }
+  if (catalogue === "imagingCiphertext") {
+    return t("admin.section.backups.restoreSkippedImagingCiphertext");
   }
   if (catalogue === "environmentLocationCiphertext") {
     return t(
@@ -176,7 +194,7 @@ export function RestoreRefusalNotice({
     <div
       role="alert"
       data-slot="restore-refusal-notice"
-      className="border-destructive/40 bg-destructive/10 rounded-md border px-3 py-2 text-sm"
+      className="border-destructive/40 bg-destructive/10 rounded-md border-l-4 p-3 text-sm"
     >
       <div className="flex items-start justify-between gap-2">
         <div className="flex items-start gap-2">
@@ -203,12 +221,7 @@ export function RestoreRefusalNotice({
             </p>
           </div>
         </div>
-        <Button
-          size="sm"
-          variant="ghost"
-          onClick={onDismiss}
-          className="min-h-11"
-        >
+        <Button size="sm" variant="ghost" onClick={onDismiss}>
           {t("common.dismiss")}
         </Button>
       </div>
@@ -241,7 +254,7 @@ export function RestoreSkipReport({
     <div
       role="status"
       data-slot="restore-skip-report"
-      className="border-warning/40 bg-warning/10 rounded-md border px-3 py-2 text-sm"
+      className="border-warning/40 bg-warning/10 rounded-md border-l-4 p-3 text-sm"
     >
       <div className="flex items-start justify-between gap-2">
         <div className="flex items-start gap-2">
@@ -264,7 +277,7 @@ export function RestoreSkipReport({
                   <span className="font-mono">{entry.key}</span>{" "}
                   <span className="text-muted-foreground">
                     {catalogueLabel(entry.catalogue, t)}
-                    {" · "}
+                    {", "}
                     {t("admin.section.backups.restoreSkippedLinks", {
                       count: String(entry.links),
                     })}
@@ -274,12 +287,7 @@ export function RestoreSkipReport({
             </ul>
           </div>
         </div>
-        <Button
-          size="sm"
-          variant="ghost"
-          onClick={onDismiss}
-          className="min-h-11"
-        >
+        <Button size="sm" variant="ghost" onClick={onDismiss}>
           {t("common.dismiss")}
         </Button>
       </div>
@@ -315,7 +323,7 @@ export function ScheduleHealthNotice({
     <div
       role="alert"
       data-slot="backup-schedule-notice"
-      className="border-destructive/40 bg-destructive/10 rounded-md border px-3 py-2 text-sm"
+      className="border-destructive/40 bg-destructive/10 rounded-md border-l-4 p-3 text-sm"
     >
       <div className="flex items-start gap-2">
         <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />

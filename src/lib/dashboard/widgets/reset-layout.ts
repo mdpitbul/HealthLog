@@ -4,6 +4,10 @@
  */
 import { prisma, toJson } from "@/lib/db";
 import {
+  userDocumentRevisionSelect,
+  userDocumentToken,
+} from "@/lib/optimistic-lock";
+import {
   DEFAULT_DASHBOARD_LAYOUT,
   resolveDashboardLayout,
   serializeDashboardLayout,
@@ -31,13 +35,20 @@ export async function resetDashboardLayout(
       enabledHeroItemKinds: DEFAULT_DASHBOARD_LAYOUT.enabledHeroItemKinds,
       // A reset brings a hidden top card back.
       todayCardVisible: DEFAULT_DASHBOARD_LAYOUT.todayCardVisible,
+      // and the default tile set.
+      tilesCustomized: undefined,
     });
 
     const updated = await tx.user.update({
       where: { id: userId },
       data: { dashboardWidgetsJson: toJson(normalized) },
-      select: { updatedAt: true },
+      select: userDocumentRevisionSelect("dashboardWidgets"),
     });
-    return { normalized, updatedAt: updated.updatedAt.toISOString() };
+    return {
+      normalized,
+      updatedAt:
+        userDocumentToken(updated, "dashboardWidgets") ??
+        new Date().toISOString(),
+    };
   });
 }

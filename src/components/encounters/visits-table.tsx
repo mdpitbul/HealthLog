@@ -1,4 +1,5 @@
 "use client";
+import { recordHref } from "@/lib/links/hrefs";
 import Link from "next/link";
 import { visitNotes } from "@/lib/encounters/visit-notes";
 import type { Encounter } from "@/hooks/use-encounters";
@@ -49,7 +50,7 @@ export function VisitsTable({
                 {onOpen ? (
                   <Button
                     variant="link"
-                    className="h-auto p-0"
+                    className="p-0"
                     onClick={() => onOpen(visit)}
                   >
                     {format.date(visit.occurredAt)}
@@ -86,7 +87,7 @@ export function VisitsTable({
                   .map((doc) => (
                     <Link
                       key={doc.id}
-                      href={`/documents?doc=${encodeURIComponent(doc.id)}`}
+                      href={recordHref("document", doc.id)}
                       className="text-primary mb-2 block underline underline-offset-4"
                     >
                       {doc.label || t("visitExtraction.fields.source")}

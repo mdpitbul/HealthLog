@@ -13,7 +13,11 @@ import { resolveEventDefault } from "@/lib/notifications/event-defaults";
 import { sendViaTelegram } from "@/lib/notifications/senders/telegram";
 import { sendViaNtfy } from "@/lib/notifications/senders/ntfy";
 import { sendViaWebPush } from "@/lib/notifications/senders/web-push";
-import { sendViaApns } from "@/lib/notifications/senders/apns";
+import {
+  APNS_DEVICE_UNROUTED,
+  APNS_EVENT_NOT_CARRIED,
+} from "@/lib/notifications/apns-idle-reasons";
+import { sendApnsChannel } from "@/lib/push-relay/apns-channel";
 import { sendViaWebhook } from "@/lib/notifications/senders/webhook";
 import { sendViaEmail } from "@/lib/notifications/senders/email";
 import type { SendOutcome } from "@/lib/notifications/retry-policy";
@@ -33,7 +37,9 @@ import {
 } from "@/lib/app-settings";
 import {
   CLIENT_MANAGED_APNS_EVENTS,
+  resolveApnsDeliveryTargets,
   hasClientManagedApnsGate,
+  type ApnsDeliveryTargets,
 } from "@/lib/notifications/client-managed-apns";
 import { recordPushAttempt } from "@/lib/notifications/senders/push-attempt-record";
 import { withDeliveryLinks } from "@/lib/notifications/delivery-links";
@@ -42,6 +48,7 @@ import {
   completeManagedGuardianEgressAuthorization,
   resolveManagedGuardianRecipientIds,
   resolveNotificationDeliveryIdentity,
+  type NotificationDeliveryIdentity,
 } from "@/lib/notifications/delivery-identity";
 
 /**
@@ -58,9 +65,46 @@ const NO_RECIPIENT_REASONS: ReadonlySet<string> = new Set([
   "web_push_vapid_not_configured",
   "apns_no_devices",
   "apns_not_configured",
+  APNS_DEVICE_UNROUTED,
   "email_no_recipient",
   "email_not_configured",
 ]);
+
+/**
+ * Sender outcomes that mean the event was none for this channel: nothing was
+ * due there, by design. The sender writes a `skipped` ledger row. Unlike a
+ * missing recipient this says nothing about the channel, so it neither
+ * counts as an attempt nor rests the channel: the next event that is for it
+ * goes out.
+ */
+const NOT_FOR_CHANNEL_REASONS: ReadonlySet<string> = new Set([
+  APNS_EVENT_NOT_CARRIED,
+]);
+
+/**
+ * Whether a send that did not succeed went nowhere by design, and what that
+ * does to the channel: an event that was none for it leaves it alone, a
+ * missing recipient rests it. False for a real failure.
+ */
+async function wentNowhere(
+  ref: { id: string; userId: string; type: ChannelType },
+  outcome: SendOutcome,
+  now: Date,
+): Promise<boolean> {
+  if (!outcome.reason) return false;
+  if (NOT_FOR_CHANNEL_REASONS.has(outcome.reason)) {
+    getEvent()?.addMeta(
+      `notification_skip_${ref.type.toLowerCase()}_not_for_channel`,
+      outcome.reason,
+    );
+    return true;
+  }
+  if (NO_RECIPIENT_REASONS.has(outcome.reason)) {
+    await recordChannelNoRecipient(ref, outcome.reason, now);
+    return true;
+  }
+  return false;
+}
 
 /**
  * Dispatch a notification to all enabled channels for a user.
@@ -344,24 +388,16 @@ export async function dispatchNotification(
       // The iOS client owns the local banner for this event type — skip
       // the server's APNs send and nothing else. Not counted as an
       // attempt: no send was made, so `dispatched` keeps telling the truth
-      // about whether anything actually reached the user.
-      if (
-        channel.type === "APNS" &&
-        !delivery.managed &&
-        hasClientManagedApnsGate(
-          recipientPayload.eventType,
-          recipientPayload.metadata,
-        ) &&
-        (await resolveClientManagedApns())
-      ) {
-        const gate = CLIENT_MANAGED_APNS_EVENTS[recipientPayload.eventType];
-        getEvent()?.addMeta(gate.metaKey, gate.tag(recipientPayload.metadata));
-        if (gate.detail && gate.detailKey) {
-          getEvent()?.addMeta(
-            gate.detailKey,
-            gate.detail(recipientPayload.userId, recipientPayload.metadata),
-          );
-        }
+      // about whether anything actually reached the user. A medication
+      // reminder is decided per device (#179), see `resolveApnsTargetsFor`.
+      const apnsTargets = await resolveApnsTargetsFor(
+        channel.type,
+        delivery,
+        recipientPayload,
+        resolveClientManagedApns,
+      );
+      if (apnsTargets?.kind === "skip") {
+        annotateClientManagedSkip(recipientPayload);
         recordPushAttempt({
           recordUserId: delivery.recordUserId,
           recipientUserId: delivery.recipientUserId,
@@ -384,6 +420,7 @@ export async function dispatchNotification(
           channel.config,
           delivery.recipientUserId,
           recipientPayload,
+          apnsTargets?.kind === "send" ? apnsTargets : undefined,
         );
         let outcome: SendOutcome;
         if ("outcome" in prepared) {
@@ -433,9 +470,8 @@ export async function dispatchNotification(
           continue;
         }
 
-        if (outcome.reason && NO_RECIPIENT_REASONS.has(outcome.reason)) {
+        if (await wentNowhere(ref, outcome, now)) {
           channelsAttempted -= 1; // nothing went anywhere
-          await recordChannelNoRecipient(ref, outcome.reason, now);
           continue;
         }
 
@@ -486,11 +522,78 @@ type PreparedChannelSend =
  * Guardian authorization claim. The returned closure is the only code that
  * can begin provider I/O, and is invoked immediately after that claim commits.
  */
+/**
+ * Where the APNs leg of a client-managed event goes (#179): null when no
+ * client-managed gate applies (send to every device as ever), `skip` when no
+ * device takes the server's push, or `send` with the devices that do. Devices
+ * left out are annotated on the wide event, like a whole-channel skip.
+ *
+ * An event with per-device delivery is resolved for every dispatch, a
+ * follow-up the flag does not cover included: the relay carries it only to
+ * the devices that get the server's reminder (`serverDeviceIds`), so the one
+ * decision has to reach the channel either way.
+ */
+async function resolveApnsTargetsFor(
+  channelType: string,
+  delivery: NotificationDeliveryIdentity,
+  payload: NotificationPayload,
+  accountDeliversLocally: () => Promise<boolean>,
+): Promise<ApnsDeliveryTargets | null> {
+  if (
+    channelType !== "APNS" ||
+    delivery.managed ||
+    (!hasClientManagedApnsGate(payload.eventType, payload.metadata) &&
+      !CLIENT_MANAGED_APNS_EVENTS[payload.eventType]?.perDevice)
+  ) {
+    return null;
+  }
+  const targets = await resolveApnsDeliveryTargets(
+    payload.eventType,
+    delivery.recipientUserId,
+    await accountDeliversLocally(),
+    payload.metadata,
+  );
+  if (targets.kind === "send" && targets.localDeviceIds.length > 0) {
+    annotateClientManagedSkip(payload);
+    getEvent()?.addMeta(
+      "apns_devices_suppressed_client_managed",
+      targets.localDeviceIds.join(","),
+    );
+  }
+  return targets;
+}
+
+/**
+ * The per-skip wide-event annotation of a client-managed APNs suppression,
+ * under the key the crons emitted before the gate moved here. Emitted for a
+ * whole-channel skip and, since #179, when some devices were left out.
+ */
+function annotateClientManagedSkip(payload: NotificationPayload): void {
+  const gate = CLIENT_MANAGED_APNS_EVENTS[payload.eventType];
+  if (!gate) return;
+  getEvent()?.addMeta(gate.metaKey, gate.tag(payload.metadata));
+  if (gate.detail && gate.detailKey) {
+    getEvent()?.addMeta(
+      gate.detailKey,
+      gate.detail(payload.userId, payload.metadata),
+    );
+  }
+}
+
 function prepareChannelSend(
   type: ChannelType,
   encryptedConfig: string,
   recipientUserId: string,
   payload: NotificationPayload,
+  /**
+   * APNs only (#179): `onlyDeviceIds` limits the push to those devices (all
+   * when absent); `serverDeviceIds` are the devices that get the server's
+   * reminder of a per-device event, the only ones the relay carries it to.
+   */
+  apnsTargets?: Pick<
+    Extract<ApnsDeliveryTargets, { kind: "send" }>,
+    "onlyDeviceIds" | "serverDeviceIds"
+  >,
 ): PreparedChannelSend {
   let decrypted: string;
   try {
@@ -591,7 +694,19 @@ function prepareChannelSend(
       // we just keep the symmetric path so future per-user overrides
       // (e.g. a custom APNs topic) can hang off the channel without
       // changing the dispatcher shape.
-      return { send: () => sendViaApns(recipientUserId, payload) };
+      return {
+        send: () =>
+          apnsTargets
+            ? sendApnsChannel(recipientUserId, payload, {
+                ...(apnsTargets.onlyDeviceIds && {
+                  onlyDeviceIds: apnsTargets.onlyDeviceIds,
+                }),
+                ...(apnsTargets.serverDeviceIds && {
+                  serverDeviceIds: apnsTargets.serverDeviceIds,
+                }),
+              })
+            : sendApnsChannel(recipientUserId, payload),
+      };
     }
     default:
       getEvent()?.addWarning(`Unknown notification channel type: ${type}`);

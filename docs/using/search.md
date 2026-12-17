@@ -3,6 +3,13 @@
 The command palette finds pages and settings, and it searches what you have
 recorded.
 
+Every page with an address and every Settings card with its own anchor is in
+it, by its name in your language and by the words people type for it: "snooze"
+finds **Remind me later**, "dark mode" finds the theme, "Nextcloud" finds the
+Health Connect folder, "ICE" or "QR" the emergency card. The list comes from the
+same registry the navigation and Settings are built from, so a new page is
+searchable the day it ships.
+
 ## Opening it
 
 Press **⌘K** on a Mac or **Ctrl K** elsewhere, or tap the magnifier at the
@@ -23,7 +30,7 @@ entries that match what you typed:
 - workouts
 - notes on mood entries, readings and illness days
 
-Each hit opens where the entry lives: a visit on the check-ups page, a lab
+Each hit opens where the entry lives: a visit on the Care page, a lab
 result on its analyte, a note on a mood entry or a reading on its day, a note
 on an illness day in its illness.
 

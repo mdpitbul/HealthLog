@@ -29,6 +29,8 @@ import {
   formatDurationMinutes,
 } from "./format";
 import { InlineAction } from "@/components/ui/inline-action";
+import { performanceTiles } from "./performance-tiles";
+import { hasPace } from "@/lib/workouts/pace";
 
 interface StatTileProps {
   icon: ReactNode;
@@ -61,8 +63,6 @@ export interface WorkoutDetailStatsProps {
   workout: WorkoutDetailPayload;
 }
 
-const PACE_SPORTS = new Set(["walking", "running", "hiking", "cycling"]);
-
 /**
  * Build the muted own-history comparison line ("Your recent average:
  * 5.8 km · 34 min · 148 bpm"). Own-history only — never a population
@@ -83,7 +83,7 @@ function sportAverageLine(
   }
   parts.push(`${formatDurationMinutes(ctx.avgDurationSec, locale)} min`);
   if (ctx.avgAvgHr != null) parts.push(`${ctx.avgAvgHr} bpm`);
-  return parts.join(" · ");
+  return parts.join(", ");
 }
 
 export function WorkoutDetailStats({ workout }: WorkoutDetailStatsProps) {
@@ -149,17 +149,15 @@ export function WorkoutDetailStats({ workout }: WorkoutDetailStatsProps) {
     });
   }
 
-  if (
-    workout.distanceM != null &&
-    workout.distanceM > 100 &&
-    PACE_SPORTS.has(workout.sportType)
-  ) {
+  if (hasPace(workout.sportType, workout.distanceM)) {
     tiles.push({
       icon: <Timer className="size-4" />,
       label: t("insights.workouts.detail.statsPace"),
       value: formatPace(workout.durationSec, workout.distanceM, preference),
     });
   }
+
+  tiles.push(...performanceTiles(workout.performance, t, locale));
 
   const averageLine = sportAverageLine(workout, locale, preference);
 

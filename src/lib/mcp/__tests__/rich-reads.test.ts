@@ -32,6 +32,53 @@ const { labResult, measurement, user } = vi.hoisted(() => ({
 vi.mock("@/lib/labs/biomarker-resolve", () => ({
   resolveMarkerForRead: vi.fn(async () => null),
 }));
+// The presence and count probes run one capped descent per type in SQL; here
+// they answer from the mocked grouped count and per-type count, so each case
+// still states the rows it means.
+vi.mock("@/lib/measurements/newest-per-type", () => ({
+  countLiveReadingsPerType: vi.fn(
+    async (userId: string, types: readonly string[], cap: number) => {
+      const { prisma } = await import("@/lib/db");
+      const db = prisma as unknown as {
+        measurement: {
+          groupBy: (args: unknown) => Promise<unknown>;
+          count: (args: unknown) => Promise<unknown>;
+        };
+      };
+      const out = new Map<string, number>();
+      const grouped = ((await db.measurement.groupBy({
+        by: ["type"],
+        where: { userId, type: { in: types }, deletedAt: null },
+        _count: { _all: true },
+      })) ?? []) as Array<{ type: string; _count: { _all: number } }>;
+      for (const row of grouped) {
+        out.set(row.type, Math.min(cap, row._count._all));
+      }
+      for (const type of types) {
+        if (out.has(type)) continue;
+        const n = Number(
+          await db.measurement.count({
+            where: { userId, type, deletedAt: null },
+          }),
+        );
+        if (n > 0) out.set(type, Math.min(cap, n));
+      }
+      return out;
+    },
+  ),
+}));
+// The discovery counts are exact through the rollup tier; here they answer
+// from the mocked grouped count the same way.
+vi.mock("@/lib/rollups/live-counts", async () => {
+  const { countLiveReadingsPerType } =
+    await import("@/lib/measurements/newest-per-type");
+  return {
+    countLiveReadings: (
+      userId: string,
+      types: Parameters<typeof countLiveReadingsPerType>[1],
+    ) => countLiveReadingsPerType(userId, types, Number.MAX_SAFE_INTEGER, null),
+  };
+});
 vi.mock("@/lib/db", () => ({ prisma: { labResult, measurement, user } }));
 
 import {
@@ -210,7 +257,7 @@ describe("resolveRichMetric — localised metric names", () => {
     ["fr", "Glycémie", "BLOOD_GLUCOSE"],
     ["de", "Blutzucker", "BLOOD_GLUCOSE"],
     ["fr", "Fréquence cardiaque au repos", "RESTING_HEART_RATE"],
-    ["de", "Ruheherzfrequenz", "RESTING_HEART_RATE"],
+    ["de", "Ruhepuls", "RESTING_HEART_RATE"],
     ["fr", "Indice de masse corporelle", "BODY_MASS_INDEX"],
     ["pl", "Tętno", "PULSE"],
   ] as const)("resolves the %s name %s", (_locale, name, type) => {
@@ -578,8 +625,38 @@ describe("get_metric_baseline", () => {
     });
   });
 
-  it("stays on SDNN when the user has any HEART_RATE_VARIABILITY rows", async () => {
-    measurement.count.mockResolvedValue(3); // primary count > 0, short-circuits
+  // #2013 — the HRV rule: RMSSD whenever the account has any, SDNN only
+  // without. A Garmin account with an imported SDNN history read SDNN here
+  // while the app showed RMSSD.
+  it("reads RMSSD when the user has rows of both measures", async () => {
+    measurement.count.mockResolvedValue(3);
+    vi.mocked(buildCoachReadStrip).mockResolvedValue({
+      baseline: {
+        low: 40,
+        high: 52,
+        latest: 47,
+        placement: "within",
+        sampleDays: 30,
+        latestDate: "2026-10-06",
+        latestIsToday: true,
+      },
+      learning: false,
+      driver: null,
+    });
+
+    const res = await getMetricBaseline(USER, { metric: "hrv" });
+
+    expect(res.present).toBe(true);
+    expect(buildCoachReadStrip).toHaveBeenCalledWith(USER, "HRV_RMSSD", "de", {
+      tz: expect.any(String),
+    });
+  });
+
+  it("reads SDNN only when the user has no RMSSD rows", async () => {
+    measurement.count.mockImplementation(
+      async ({ where }: { where: { type: string } }) =>
+        where.type === "HRV_RMSSD" ? 0 : 3,
+    );
     vi.mocked(buildCoachReadStrip).mockResolvedValue({
       baseline: {
         low: 55,
@@ -877,7 +954,7 @@ describe("get_lab_history", () => {
   });
 });
 
-// ── v1.30 coverage review (G5/C4) — metric-status-only discovery ────────
+// ── v1.30 coverage review — metric-status-only discovery ────────
 describe("MCP_METRIC_STATUS_DISCOVERY", () => {
   it("carries the reviewed metric-status-only allowlist with resolved units/labels", () => {
     const keys = MCP_METRIC_STATUS_DISCOVERY.map((s) => s.key).sort();

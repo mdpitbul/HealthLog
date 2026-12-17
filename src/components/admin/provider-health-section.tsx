@@ -3,13 +3,13 @@
 import { useQuery } from "@tanstack/react-query";
 import { Activity } from "lucide-react";
 
+import { SettingRow, SettingRows } from "@/components/ui/setting-row";
 import { Badge } from "@/components/ui/badge";
 import { SettingsCard } from "@/components/settings/settings-card";
 import { SettingsCardHeader } from "@/components/settings/_card-header";
-import { useTranslations } from "@/lib/i18n/context";
+import { useFormatters, useTranslations } from "@/lib/i18n/context";
 import { queryKeys } from "@/lib/query-keys";
 import { apiGet } from "@/lib/api/api-fetch";
-import { formatDateTime } from "@/lib/format";
 import { QueryErrorRow } from "@/components/ui/query-error-row";
 import { EmptyState } from "@/components/ui/empty-state";
 
@@ -63,6 +63,7 @@ interface ProviderHealthRow {
 
 export function ProviderHealthSection() {
   const { t, locale } = useTranslations();
+  const fmt = useFormatters();
   // Seven-digit token counts are the point of this readout; ungrouped digits
   // are what made the mixed figure unreadable in the first place.
   const groupDigits = (value: number): string =>
@@ -108,7 +109,6 @@ export function ProviderHealthSection() {
       <SettingsCardHeader
         icon={Activity}
         title={t("admin.providerHealth.title")}
-        description={t("admin.providerHealth.description")}
       />
       {spendToday ? (
         <p className="text-muted-foreground text-sm" data-slot="ai-spend-today">
@@ -144,84 +144,80 @@ export function ProviderHealthSection() {
           onRetry={() => void refetch()}
         />
       ) : providers.length === 0 ? (
-        <EmptyState
-          variant="plain"
-          size="compact"
-          title={t("admin.providerHealth.empty")}
-        />
+        <EmptyState variant="plain" title={t("admin.providerHealth.empty")} />
       ) : (
-        <ul className="flex flex-col gap-3" data-testid="provider-health-list">
+        <SettingRows role="list" data-testid="provider-health-list">
           {providers.map((p) => (
-            <li
+            <SettingRow
               key={p.providerType}
-              className="flex flex-wrap items-center justify-between gap-2 rounded-md border p-3"
+              role="listitem"
               data-provider-type={p.providerType}
-            >
-              <div className="flex min-w-0 flex-col gap-1">
-                <span className="text-sm font-medium">
-                  {typeLabel(p.providerType)}
-                </span>
-                <span className="text-muted-foreground text-xs">
+              label={typeLabel(p.providerType)}
+              meta={
+                <>
                   {t("admin.providerHealth.trackedUsers", {
                     count: p.tracked,
                   })}
                   {p.lastOkAt
-                    ? ` · ${t("admin.providerHealth.lastOk", {
-                        at: formatDateTime(p.lastOkAt),
+                    ? `, ${t("admin.providerHealth.lastOk", {
+                        at: fmt.dateTime(p.lastOkAt),
                       })}`
                     : ""}
                   {p.failing > 0 && p.lastFailureAt
-                    ? ` · ${t("admin.providerHealth.lastFailure", {
-                        at: formatDateTime(p.lastFailureAt),
+                    ? `, ${t("admin.providerHealth.lastFailure", {
+                        at: fmt.dateTime(p.lastFailureAt),
                       })}`
                     : ""}
                   {p.failing > 0 &&
                   p.lastFailureAt &&
                   p.lastFailureStatus !== null
-                    ? ` · ${t("admin.providerHealth.lastFailureStatus", {
+                    ? `, ${t("admin.providerHealth.lastFailureStatus", {
                         status: p.lastFailureStatus,
                       })}`
                     : ""}
-                </span>
-                {p.pausedUsers && p.pausedUntil ? (
-                  <span
-                    className="text-muted-foreground text-xs"
-                    data-slot="provider-paused"
-                  >
-                    {t("admin.providerHealth.pausedHint", {
-                      count: p.pausedUsers,
-                      at: formatDateTime(p.pausedUntil),
+                </>
+              }
+              trailing={
+                p.failing === 0 ? (
+                  <Badge variant="secondary">
+                    {t("admin.providerHealth.statusHealthy")}
+                  </Badge>
+                ) : p.pausedUsers ? (
+                  <Badge variant="destructive">
+                    {t("admin.providerHealth.statusPaused")}
+                  </Badge>
+                ) : (
+                  <Badge variant="destructive">
+                    {t("admin.providerHealth.statusFailing", {
+                      failing: p.failing,
+                      tracked: p.tracked,
+                      run: p.maxConsecutiveFailures,
                     })}
-                  </span>
-                ) : null}
-                {p.modelListing?.listing === "not_listed" ? (
-                  <span className="text-sm" data-slot="provider-model-missing">
-                    {t("admin.providerHealth.modelNotServed", {
-                      model: p.modelListing.model,
-                    })}
-                  </span>
-                ) : null}
-              </div>
-              {p.failing === 0 ? (
-                <Badge variant="secondary">
-                  {t("admin.providerHealth.statusHealthy")}
-                </Badge>
-              ) : p.pausedUsers ? (
-                <Badge variant="destructive">
-                  {t("admin.providerHealth.statusPaused")}
-                </Badge>
-              ) : (
-                <Badge variant="destructive">
-                  {t("admin.providerHealth.statusFailing", {
-                    failing: p.failing,
-                    tracked: p.tracked,
-                    run: p.maxConsecutiveFailures,
+                  </Badge>
+                )
+              }
+            >
+              {p.pausedUsers && p.pausedUntil ? (
+                <p
+                  className="text-muted-foreground text-xs"
+                  data-slot="provider-paused"
+                >
+                  {t("admin.providerHealth.pausedHint", {
+                    count: p.pausedUsers,
+                    at: fmt.dateTime(p.pausedUntil),
                   })}
-                </Badge>
-              )}
-            </li>
+                </p>
+              ) : null}
+              {p.modelListing?.listing === "not_listed" ? (
+                <p className="text-sm" data-slot="provider-model-missing">
+                  {t("admin.providerHealth.modelNotServed", {
+                    model: p.modelListing.model,
+                  })}
+                </p>
+              ) : null}
+            </SettingRow>
           ))}
-        </ul>
+        </SettingRows>
       )}
     </SettingsCard>
   );

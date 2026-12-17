@@ -19,6 +19,10 @@
  * instance cannot decrypt is carried as a visible marker rather than as
  * nothing.
  */
+import {
+  buildFhirImportLedgerSlice,
+  type FhirImportedResourceBackupEntry,
+} from "@/lib/export/fhir-import-ledger-backup";
 import type { PrismaClient } from "@/generated/prisma/client";
 import type { FamilyHistoryEntryDTO } from "@/lib/records/dto";
 import {
@@ -39,6 +43,7 @@ import {
   type BiomarkerBackupEntry,
   type BiomarkerMergeBackupEntry,
   type LabResultBackupEntry,
+  type LabResultImportKeyBackupEntry,
 } from "@/lib/export/labs-backup";
 import {
   buildWorkoutsBackupSlice,
@@ -71,6 +76,9 @@ export interface RecordsBackupSection {
   labResults: LabResultBackupEntry[];
   biomarkers: BiomarkerBackupEntry[];
   biomarkerMerges: BiomarkerMergeBackupEntry[];
+  labResultImportKeys: LabResultImportKeyBackupEntry[];
+  /** The FHIR Bundle import ledger (`fhir-import-ledger-backup.ts`). */
+  fhirImportedResources: FhirImportedResourceBackupEntry[];
   illnessEpisodes: CanonicalIllnessEpisode[];
   allergies: CanonicalAllergy[];
   familyHistory: FamilyHistoryEntryDTO[];
@@ -87,6 +95,8 @@ export interface RecordsBackupSection {
 
 export interface RecordsBackupCounts {
   labResults: number;
+  labResultImportKeys: number;
+  fhirImportedResources: number;
   biomarkers: number;
   illnessEpisodes: number;
   illnessDayLogs: number;
@@ -107,6 +117,8 @@ export async function buildRecordsBackupSection(
     | "biomarker"
     | "biomarkerAlias"
     | "biomarkerMerge"
+    | "labResultImportKey"
+    | "fhirImportedResource"
     | "illnessEpisode"
     | "allergy"
     | "familyHistoryEntry"
@@ -117,9 +129,10 @@ export async function buildRecordsBackupSection(
   options: RecordsBackupOptions = {},
 ): Promise<RecordsBackupSection> {
   const disasterRecovery = options.purpose === "disaster-recovery";
-  const [labs, illness, allergies, family, workouts, documents] =
+  const [labs, fhirLedger, illness, allergies, family, workouts, documents] =
     await Promise.all([
       buildLabsBackupSlice(prisma, userId, disasterRecovery),
+      buildFhirImportLedgerSlice(prisma, userId),
       buildIllnessBackupSlice(prisma, userId, disasterRecovery),
       buildAllergiesBackupSlice(prisma, userId, disasterRecovery),
       buildFamilyHistoryBackupSlice(prisma, userId, disasterRecovery),
@@ -134,6 +147,7 @@ export async function buildRecordsBackupSection(
 
   return {
     ...labs,
+    ...fhirLedger,
     ...illness,
     ...allergies,
     ...family,
@@ -157,6 +171,8 @@ export function countRecordsBackupSection(
 ): RecordsBackupCounts {
   return {
     labResults: section.labResults.length,
+    labResultImportKeys: section.labResultImportKeys.length,
+    fhirImportedResources: section.fhirImportedResources.length,
     biomarkers: section.biomarkers.length,
     illnessEpisodes: section.illnessEpisodes.length,
     illnessDayLogs: section.illnessEpisodes.reduce(

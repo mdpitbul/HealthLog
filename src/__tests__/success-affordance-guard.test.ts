@@ -82,7 +82,7 @@ const PINNED_AFFORDANCES: Record<
   // The third `text-success` is the success arm of StatusItem's tone table:
   // the two status grids used to spell the tint at every call site and now
   // name a tone instead, so the marker lives here once.
-  "src/components/admin/_shared.tsx": { "text-success": 3, "toast.success": 1 },
+  "src/components/admin/_shared.tsx": { "text-success": 2, "toast.success": 1 },
   // v1.44: the activity calendar's per-week tick for "every weekly goal met",
   // a state of a row the person reads, not the outcome of a write.
   "src/components/activity/activity-calendar-card.tsx": { "text-success": 1 },
@@ -123,9 +123,12 @@ const PINNED_AFFORDANCES: Record<
     "text-success": 2,
     "toast.success": 3,
   },
-  "src/components/admin/login-overview-section.tsx": {
+  // The row's status tick and the copied-IP check, moved here with the row.
+  "src/components/admin/login-overview-row.tsx": {
     CheckCircle2: 2,
     "text-success": 2,
+  },
+  "src/components/admin/login-overview-section.tsx": {
     "toast.success": 1,
   },
   "src/components/admin/module-availability-section.tsx": {
@@ -138,7 +141,16 @@ const PINNED_AFFORDANCES: Record<
   // Reads the server's verdict, writes nothing: the check and the green mark
   // say a backup signal is ok as the readiness model judged it, not that a
   // request this card made succeeded.
+  // The relay card's status pill in its "Connected" tone, a state the relay
+  // is in (the integration cards' badge), not the outcome of a write.
+  "src/components/admin/push-relay-section.tsx": { "text-success": 1 },
   "src/components/admin/recovery-readiness-card.tsx": {
+    CheckCircle2: 2,
+    "text-success": 1,
+  },
+  // 1.49: the setup check paints the server's verdict on its own setup (keys,
+  // cookies, dump, address), like the readiness card above; it writes nothing.
+  "src/components/admin/setup-health-card.tsx": {
     CheckCircle2: 2,
     "text-success": 1,
   },
@@ -146,10 +158,16 @@ const PINNED_AFFORDANCES: Record<
     CheckCircle2: 2,
     "text-success": 1,
   },
-  "src/components/admin/reminders-section.tsx": {
+  // The delivery-health card took the test push and its per-channel result
+  // with it when push moved to one place; the pins moved along.
+  "src/components/admin/notification-health-card.tsx": {
     CheckCircle2: 2,
-    "text-success": 4,
-    "toast.success": 2,
+    "text-success": 2,
+    "toast.success": 1,
+  },
+  "src/components/admin/reminders-section.tsx": {
+    "text-success": 2,
+    "toast.success": 1,
   },
   "src/components/admin/umami-section.tsx": { "toast.success": 1 },
   "src/components/admin/user-management-section.tsx": {
@@ -181,15 +199,11 @@ const PINNED_AFFORDANCES: Record<
     // behind the delete toast's Undo action.
     "toast.success": 3,
   },
-  // v1.36.x — two call sites, one decision: the intake toast routes through
-  // `intakeToastOptions()`, which returns `undefined` in the caller's own
-  // record, and sonner's one-argument form is what the unit tests assert. So
-  // the if/else that `runLogIntake` already uses landed here too.
-  "src/components/dashboard/medication-intake-quick-add.tsx": {
-    "toast.success": 2,
-  },
   "src/components/dashboard/range-display.tsx": { "text-success": 2 },
   "src/components/documents/document-card.tsx": { "text-success": 1 },
+  // The one receipt the measurement, mood and symptom quick entries share:
+  // what was saved, in words, with an Undo.
+  "src/components/forms/entry-saved-toast.tsx": { "toast.success": 1 },
   "src/components/documents/detail/use-document-detail-ai.ts": {
     "toast.success": 1,
   },
@@ -217,6 +231,10 @@ const PINNED_AFFORDANCES: Record<
     "text-success": 1,
   },
   "src/components/encounters/encounter-sheet.tsx": { "toast.success": 1 },
+  // The delete toast carries the Undo, which the outcome module cannot hold.
+  "src/components/encounters/treatment-series-sheet.tsx": {
+    "toast.success": 1,
+  },
   "src/components/error-details.tsx": { CheckCircle2: 2, "text-success": 1 },
   "src/components/illness/episode-menu.tsx": {
     CheckCircle2: 2,
@@ -233,6 +251,12 @@ const PINNED_AFFORDANCES: Record<
   // The copy tick on a result table: shown only after the clipboard write
   // resolved, so it reports a copy that happened; nothing is written to the
   // record.
+  // Not a write outcome: the mark beside today's value in the usual-range
+  // read-out says the value sits inside its range, beside the up/down marks
+  // for above and below. It reports a reading's place, never a write.
+  "src/components/insights/derived/coach-read-strip.tsx": {
+    "text-success": 1,
+  },
   "src/components/insights/coach-panel/copy-table-button.tsx": {
     "text-success": 1,
   },
@@ -249,40 +273,35 @@ const PINNED_AFFORDANCES: Record<
     "text-success": 1,
   },
   "src/components/insights/daily-briefing.tsx": { "text-success": 1 },
-  "src/components/insights/derived/band-tokens.ts": { "text-success": 1 },
   "src/components/insights/insights-edit-mode.tsx": { "toast.success": 2 },
   "src/components/insights/insights-tab-strip.tsx": { "toast.success": 1 },
   "src/components/labs/biomarker-form.tsx": { "toast.success": 1 },
   "src/components/labs/biomarker-manager.tsx": { "toast.success": 2 },
-  "src/components/labs/lab-biomarker-detail.tsx": { "toast.success": 1 },
+  "src/components/labs/biomarker-header-actions.tsx": { "toast.success": 1 },
   "src/components/labs/lab-form.tsx": { "toast.success": 1 },
   "src/components/labs/lab-history-list.tsx": { "toast.success": 3 },
   "src/components/measurement-reminders/vorsorge-dashboard-card.tsx": {
     CheckCircle2: 2,
   },
   "src/components/measurement-reminders/checkups/checkup-card.tsx": {
-    CheckCircle2: 2,
     "text-success": 1,
   },
-  "src/components/measurements/measurement-form.tsx": { "toast.success": 1 },
   "src/components/measurements/list/use-measurement-list-data.ts": {
     "toast.success": 3,
   },
-  "src/components/medications/card-parts/medication-status-pill.tsx": {
-    "text-success": 1,
+  // The snooze's confirmation ("reminder again at 09:12").
+  "src/components/medications/card-parts/use-dose-snooze.ts": {
+    "toast.success": 1,
   },
-  // Same pair, same reason as the dashboard quick-add above.
-  "src/components/medications/dose-history-add-dialog.tsx": {
-    "toast.success": 2,
-  },
-  "src/components/medications/dose-history/ledger-row-item.tsx": {
-    "text-success": 1,
-  },
-  "src/components/medications/dose-history/ledger-summary-chart.tsx": {
-    "text-success": 1,
-  },
+  // The tone of the due and taken dose states, which every dose surface
+  // renders through this one label (it reports no write).
+  "src/components/medications/dose-state-label.tsx": { "text-success": 2 },
   "src/components/medications/dose-history/use-dose-history-ledger.ts": {
-    "toast.success": 4,
+    "toast.success": 3,
+  },
+  // "Log past doses": the count the server recorded, only when above zero.
+  "src/components/medications/backfill-doses-sheet.tsx": {
+    "toast.success": 1,
   },
   "src/components/medications/intake-edit-dialog.tsx": { "toast.success": 1 },
   "src/components/medications/intake-history-list-v2.tsx": {
@@ -327,11 +346,13 @@ const PINNED_AFFORDANCES: Record<
   "src/components/medications/sections/settings-section.tsx": {
     "toast.success": 2,
   },
-  // Same pair again: the batch summary names the record it landed in.
-  "src/components/medications/take-all-due.ts": { "toast.success": 2 },
+  // Same pair again: the batch summary names the record it landed in;
+  // + the confirmation of the sweep's one Undo.
+  "src/components/medications/take-all-due.ts": { "toast.success": 3 },
   // v1.36.x — one fewer: the log-intake path's three-armed toast collapsed
   // into the shared `intakeToastOptions` decision plus a single call pair.
-  "src/components/medications/use-medication-intake.ts": { "toast.success": 4 },
+  // + the row delete's toast and its undo's confirmation.
+  "src/components/medications/use-medication-intake.ts": { "toast.success": 6 },
   "src/components/medications/wizard/medication-wizard-dialog.tsx": {
     "toast.success": 1,
   },
@@ -339,12 +360,9 @@ const PINNED_AFFORDANCES: Record<
   "src/components/mood/manage/tag-editor-sheet.tsx": { "toast.success": 2 },
   "src/components/mood/manage/tag-groups-card.tsx": { "toast.success": 4 },
   "src/components/mood/manage/tag-manager-card.tsx": { "toast.success": 2 },
-  "src/components/mood/mood-form.tsx": { "toast.success": 1 },
-  // The symptom quick entry confirms a save exactly as the measurement and
-  // mood forms beside it do.
-  "src/components/symptoms/symptom-entry-form.tsx": { "toast.success": 1 },
   "src/components/mood/mood-list.tsx": { "toast.success": 3 },
-  "src/components/onboarding/done-screen.tsx": { CheckCircle2: 2 },
+  // A source's state on the setup's sources screen, not a write's outcome.
+  "src/components/onboarding/sources-screen.tsx": { "text-success": 1 },
   "src/components/practitioners/practitioner-list.tsx": { "toast.success": 1 },
   "src/components/records/allergy-form.tsx": { "toast.success": 1 },
   "src/components/records/allergy-manager.tsx": { "toast.success": 1 },
@@ -360,25 +378,16 @@ const PINNED_AFFORDANCES: Record<
   },
   "src/components/settings/account-section/index.tsx": { "text-success": 1 },
   "src/components/settings/advanced-section.tsx": { "text-success": 2 },
-  "src/components/settings/ai/ai-insights-card.tsx": { "text-success": 1 },
   "src/components/settings/ai/anthropic-provider-form.tsx": {
     "text-success": 1,
   },
-  "src/components/settings/ai/codex-provider-form.tsx": { "text-success": 2 },
+  "src/components/settings/ai/codex-provider-form.tsx": { "text-success": 1 },
   "src/components/settings/ai/compat-provider-form.tsx": { "text-success": 1 },
   "src/components/settings/ai/fallback-chain-card.tsx": { "text-success": 1 },
   "src/components/settings/ai/local-provider-form.tsx": { "text-success": 1 },
   "src/components/settings/ai/openai-provider-form.tsx": { "text-success": 1 },
   "src/components/settings/ai/response-timeout-card.tsx": { "text-success": 1 },
   "src/components/settings/ai/runtime-actions-row.tsx": { "text-success": 2 },
-  // The two added by the measurement-ingest mint card are the one-shot
-  // token panel and its copy tick, both rendered only once a token actually
-  // exists; the toast fires only after the clipboard write resolves. Same
-  // shape as the MCP connector card two files over.
-  "src/components/settings/api-section.tsx": {
-    "text-success": 5,
-    "toast.success": 1,
-  },
   // The delete-with-undo toast, the same one the conversation list and the
   // history rail raise for the same delete.
   "src/components/settings/coach-conversations-memory-card.tsx": {
@@ -393,7 +402,7 @@ const PINNED_AFFORDANCES: Record<
   "src/components/settings/insights-pill-order-section.tsx": {
     "toast.success": 1,
   },
-  "src/components/settings/integrations/connections-panel.tsx": {
+  "src/components/settings/integrations/oauth-return.ts": {
     "toast.success": 2,
   },
   // The saved-credentials confirmation line.
@@ -410,9 +419,9 @@ const PINNED_AFFORDANCES: Record<
     CheckCircle2: 2,
     "text-success": 1,
   },
-  // The "Working" badge tone, and "Copied" beside the diagnostics copy button.
-  "src/components/settings/integrations/integration-card.tsx": {
-    "text-success": 2,
+  // "Copied" beside the diagnostics copy button.
+  "src/components/settings/integrations/integration-card-parts.tsx": {
+    "text-success": 1,
   },
   "src/components/settings/integrations/nightscout-card.tsx": {
     "text-success": 1,
@@ -426,12 +435,8 @@ const PINNED_AFFORDANCES: Record<
     "text-success": 1,
   },
   "src/components/settings/mcp-section.tsx": {
-    "text-success": 4,
+    "text-success": 3,
     "toast.success": 1,
-  },
-  "src/components/settings/notification-status-card.tsx": {
-    CheckCircle2: 2,
-    "text-success": 1,
   },
   // The one that used to sit inside `account-section/index.tsx` — the card
   // moved to Settings → Security, the line moved with it.
@@ -448,7 +453,6 @@ const PINNED_AFFORDANCES: Record<
     "toast.success": 2,
   },
   "src/components/settings/trusted-devices-card.tsx": { "text-success": 1 },
-  "src/components/settings/web-push-card.tsx": { "text-success": 1 },
   "src/components/targets/target-edit-sheet.tsx": { "toast.success": 2 },
   "src/components/ui/password-strength.tsx": { "text-success": 2 },
   // The success tone of the grade chip (a high confidence, a score that went
@@ -456,6 +460,10 @@ const PINNED_AFFORDANCES: Record<
   // the crosstab, confidence and score chips that each carried their own copy
   // of this class now render through it.
   "src/components/ui/score-pill.tsx": { "text-success": 1 },
+  // The "Active" tone of the status chip: a connection's state, never that a
+  // write succeeded. Every integration, channel and module badge that carried
+  // its own copy of this class now renders through it.
+  "src/components/ui/status-chip.tsx": { "text-success": 2 },
 };
 
 /**

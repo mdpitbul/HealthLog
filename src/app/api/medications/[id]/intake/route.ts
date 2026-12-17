@@ -55,13 +55,15 @@ async function postIntake(request: NextRequest, { params }: RouteParams) {
    * drift apart. Files under the OWNER — `auditLog` stamps the actor from the
    * request's acting context — so a refused attempt reaches the activity panel
    * the same way the sibling route's does, under the same action name.
+   * Awaited like the sibling's: a row written after the answer has left can
+   * outlive the request that owns it, and when it fails nothing catches it.
    */
-  function refuseOutcomeChange(): Response {
+  async function refuseOutcomeChange(): Promise<Response> {
     annotate({
       action: { name: "medications.intake.update.refused" },
       meta: { reason: "resolved_event" },
     });
-    void auditLog("medications.intake.update.refused", {
+    await auditLog("medications.intake.update.refused", {
       userId: user.id,
       ipAddress: getClientIp(request),
       details: { medicationId: id, reason: "resolved_event" },
@@ -141,15 +143,40 @@ async function postIntake(request: NextRequest, { params }: RouteParams) {
     },
     parsed.data,
   );
+  // `slotInstant` tells the device that recorded the dose which slot it
+  // landed on. The silent intake sync is not sent back to that device: it
+  // has this answer already, and the sync would spend its silent-push budget
+  // to say the same (`after-dose-change.ts` leaves the origin out).
   switch (outcome.kind) {
     case "refused":
-      return apiError(outcome.message, 422, { errorCode: outcome.errorCode });
+      return apiError(outcome.message, 422, {
+        errorCode: outcome.errorCode,
+        ...outcome.meta,
+      });
     case "existing":
-      return apiSuccess(outcome.row);
+      return apiSuccess({
+        ...outcome.row,
+        alreadyTaken: false,
+        slotInstant: outcome.slotInstant?.toISOString() ?? null,
+      });
     case "outcome_change_refused":
       return refuseOutcomeChange();
     case "recorded":
-      return apiSuccess(outcome.event, 201);
+      return apiSuccess(
+        {
+          ...outcome.event,
+          alreadyTaken: false,
+          slotInstant: outcome.slotInstant?.toISOString() ?? null,
+        },
+        201,
+      );
+    case "alreadyTaken":
+      // The same dose reported twice: nothing written, the recorded row.
+      return apiSuccess({
+        ...outcome.row,
+        alreadyTaken: true,
+        slotInstant: outcome.slotInstant?.toISOString() ?? null,
+      });
   }
 }
 

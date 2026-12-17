@@ -14,33 +14,15 @@
  */
 import { describe, expect, it } from "vitest";
 
-import { locales, type Locale } from "@/lib/i18n/config";
+import { DECIMAL_POINT_LOCALES, locales, type Locale } from "@/lib/i18n/config";
 
 import {
-  collectNumericLeaves,
   findUnverifiedCoachNumbers,
   hasPopulationNormFraming,
   stripUnverifiedNumbers,
   UNVERIFIED_ELISION_MARK,
   unitWordBank,
 } from "@/lib/ai/coach/coach-prose-grounding";
-
-describe("collectNumericLeaves", () => {
-  it("walks numbers, numeric strings, arrays and nested objects", () => {
-    const out = new Set<number>();
-    collectNumericLeaves(
-      {
-        section: { avgSys30: 128, label: "LDL", value: "120" },
-        recent: [{ v: 72 }, { v: "1.2" }],
-      },
-      out,
-    );
-    expect(out.has(128)).toBe(true);
-    expect(out.has(120)).toBe(true);
-    expect(out.has(72)).toBe(true);
-    expect(out.has(1.2)).toBe(true);
-  });
-});
 
 describe("findUnverifiedCoachNumbers", () => {
   const payloads = [{ aggregate: { avgSys30: 128, avgDia30: 82 } }];
@@ -61,6 +43,18 @@ describe("findUnverifiedCoachNumbers", () => {
   it("allows a rounding within tolerance", () => {
     const prose = "Diastolic sat around 82.0 this period.";
     expect(findUnverifiedCoachNumbers(prose, payloads)).toEqual([]);
+  });
+
+  it("reads a Chinese reply's decimal point as one", () => {
+    // Chinese writes 5.4, not 5,4: read the German way, the figure became 54
+    // and a correct reading was flagged as invented.
+    expect(
+      findUnverifiedCoachNumbers(
+        "你最近的空腹血糖是 5.4 mmol/L。",
+        [{ metric: "glucose", latest: 5.4 }],
+        "zh-CN",
+      ),
+    ).toEqual([]);
   });
 
   it("grounds a 30-day systolic average against the real tool section that carries it", () => {
@@ -680,6 +674,7 @@ describe("population-norm banks, one per locale", () => {
     ko: "건강한 성인은 7~9시간 자요.",
     "pt-BR": "A maioria dos adultos precisa de 7 a 9 horas de sono.",
     ru: "Здоровые взрослые обычно спят от 7 до 9 часов.",
+    "zh-CN": "健康成年人通常每晚睡 7 到 9 小时。",
   };
 
   it.each(locales)("%s reads its reference sentence as a norm", (locale) => {
@@ -691,5 +686,34 @@ describe("population-norm banks, one per locale", () => {
         false,
       );
     }
+  });
+});
+
+describe("decimal point per reply language", () => {
+  it("reads a Korean 7.4 as seven point four, not seventy-four", () => {
+    const prose = "평균 혈당은 7.4 mmol/L입니다.";
+    const payloads = [{ metric: "glucose", latest: 7.4 }];
+    expect(findUnverifiedCoachNumbers(prose, payloads, "ko")).toEqual([]);
+    // An invented figure in the same shape is still caught.
+    const invented = findUnverifiedCoachNumbers(
+      "평균 혈당은 9.1 mmol/L입니다.",
+      payloads,
+      "ko",
+    );
+    expect(invented.map((f) => f.value)).toEqual([9.1]);
+  });
+
+  it("places every shipped locale by its own number format", () => {
+    for (const locale of locales) {
+      const decimal = new Intl.NumberFormat(locale)
+        .formatToParts(1.5)
+        .find((part) => part.type === "decimal")?.value;
+      expect(DECIMAL_POINT_LOCALES.has(locale), locale).toBe(decimal === ".");
+    }
+    // The set is not empty, and holds the two decimal-point languages known
+    // today; a derivation that matched nothing would pass the loop above.
+    expect(DECIMAL_POINT_LOCALES.has("en")).toBe(true);
+    expect(DECIMAL_POINT_LOCALES.has("ko")).toBe(true);
+    expect(DECIMAL_POINT_LOCALES.has("de")).toBe(false);
   });
 });

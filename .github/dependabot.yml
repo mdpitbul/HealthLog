@@ -45,6 +45,21 @@ updates:
     # address bar and a step waits for the layer. Measured after both fixes:
     # 200 of 200 repeated runs of the three journeys, and another 80 of 80
     # each for the `?doc=` and day-key journeys.
+  # The Dockerfile's `prisma-cli` stage installs from its own npm lockfile
+  # under docker/prisma-cli, which the root entry above never reads. Versions
+  # there move with the app's `prisma` and `dotenv` entries, and
+  # release-workflows.test.ts fails when they part, so a bump here usually
+  # arrives together with the matching root bump.
+  - package-ecosystem: "npm"
+    directory: "/docker/prisma-cli"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 3
+    groups:
+      prisma-cli-weekly:
+        update-types:
+          - "patch"
+          - "minor"
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
@@ -66,11 +81,13 @@ updates:
     open-pull-requests-limit: 3
     ignore:
       # The Dockerfile's `pgclient` stage carries pg_dump and pg_restore of
-      # the bundled database's major. A major bump there is part of the same
-      # migration decision as the database itself, and the runner's paths and
-      # version checks name major 18, so it arrives by hand, not as a PR. Its
-      # minor moves with the database's in docker-compose.yml
-      # (runtime-package-pins.test.ts fails while the two differ).
+      # the newest PostgreSQL major this project supports, which is also the
+      # highest server major an install may run. Raising it is a decision
+      # about that support, and the runner's paths and version checks name
+      # the major, so it arrives by hand, not as a PR. Minor updates of the
+      # pinned major still come as PRs, and runtime-package-pins.test.ts
+      # fails if the client ever falls below the bundled database in
+      # docker-compose.yml.
       - dependency-name: "postgres"
         update-types: ["version-update:semver-major"]
       # The Node major in the build and runner stages is the one `engines`,

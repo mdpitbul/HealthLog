@@ -30,6 +30,7 @@ vi.mock("@/lib/db", () => ({
     moodEntry: { findMany: vi.fn() },
     moodTag: { findMany: vi.fn() },
     nutrientIntakeDay: { findMany: vi.fn().mockResolvedValue([]) },
+    mealEntry: { findMany: vi.fn().mockResolvedValue([]) },
     // Durable self-context + user-defined metrics, read by
     // `buildProfileBackupSection`.
     userHealthProfile: { findUnique: vi.fn().mockResolvedValue(null) },
@@ -45,6 +46,7 @@ vi.mock("@/lib/db", () => ({
     // and an account with no visits is the ordinary case the builder must
     // still answer for.
     practitioner: { findMany: vi.fn().mockResolvedValue([]) },
+    treatmentSeries: { findMany: vi.fn().mockResolvedValue([]) },
     encounter: { findMany: vi.fn().mockResolvedValue([]) },
     encounterDocumentLink: { findMany: vi.fn().mockResolvedValue([]) },
     encounterLabLink: { findMany: vi.fn().mockResolvedValue([]) },
@@ -79,6 +81,11 @@ vi.mock("@/lib/db", () => ({
     ecgRecording: { findMany: vi.fn().mockResolvedValue([]) },
     symptomDefinition: { findMany: vi.fn().mockResolvedValue([]) },
     lifeEvent: { findMany: vi.fn().mockResolvedValue([]) },
+    seizureTypeProfile: { findMany: vi.fn().mockResolvedValue([]) },
+    seizureEvent: { findMany: vi.fn().mockResolvedValue([]) },
+    seizureDiarySettings: { findUnique: vi.fn().mockResolvedValue(null) },
+    imagingExam: { findMany: vi.fn().mockResolvedValue([]) },
+    imagingExamDocumentLink: { findMany: vi.fn().mockResolvedValue([]) },
     labResultDocumentLink: { findMany: vi.fn().mockResolvedValue([]) },
     encounterMedicationLink: { findMany: vi.fn().mockResolvedValue([]) },
     encounterVaccinationLink: { findMany: vi.fn().mockResolvedValue([]) },
@@ -95,6 +102,8 @@ vi.mock("@/lib/db", () => ({
     biomarker: { findMany: vi.fn() },
     biomarkerAlias: { findMany: vi.fn() },
     biomarkerMerge: { findMany: vi.fn() },
+    labResultImportKey: { findMany: vi.fn(async () => []) },
+    fhirImportedResource: { findMany: vi.fn(async () => []) },
     illnessEpisode: { findMany: vi.fn() },
     allergy: { findMany: vi.fn() },
     familyHistoryEntry: { findMany: vi.fn() },
@@ -144,6 +153,7 @@ beforeEach(() => {
   // `resetAllMocks` clears the inline defaults, and the full-backup payload
   // builder reads these unconditionally.
   vi.mocked(prisma.nutrientIntakeDay.findMany).mockResolvedValue([] as never);
+  vi.mocked(prisma.mealEntry.findMany).mockResolvedValue([]);
   vi.mocked(prisma.biomarkerAlias.findMany).mockResolvedValue([] as never);
   vi.mocked(prisma.biomarkerMerge.findMany).mockResolvedValue([] as never);
   vi.mocked(prisma.medicationCategoryLabel.findMany).mockResolvedValue(
@@ -162,6 +172,7 @@ beforeEach(() => {
   );
   vi.mocked(prisma.healthScoreRecord.findMany).mockResolvedValue([] as never);
   vi.mocked(prisma.practitioner.findMany).mockResolvedValue([] as never);
+  vi.mocked(prisma.treatmentSeries.findMany).mockResolvedValue([]);
   vi.mocked(prisma.encounter.findMany).mockResolvedValue([] as never);
   vi.mocked(prisma.encounterDocumentLink.findMany).mockResolvedValue(
     [] as never,
@@ -186,6 +197,11 @@ beforeEach(() => {
   vi.mocked(prisma.ecgRecording.findMany).mockResolvedValue([] as never);
   vi.mocked(prisma.symptomDefinition.findMany).mockResolvedValue([] as never);
   vi.mocked(prisma.lifeEvent.findMany).mockResolvedValue([] as never);
+  vi.mocked(prisma.seizureTypeProfile.findMany).mockResolvedValue([]);
+  vi.mocked(prisma.seizureEvent.findMany).mockResolvedValue([]);
+  vi.mocked(prisma.seizureDiarySettings.findUnique).mockResolvedValue(null);
+  vi.mocked(prisma.imagingExam.findMany).mockResolvedValue([]);
+  vi.mocked(prisma.imagingExamDocumentLink.findMany).mockResolvedValue([]);
   vi.mocked(prisma.labResultDocumentLink.findMany).mockResolvedValue(
     [] as never,
   );
@@ -294,17 +310,20 @@ describe("GET /api/export/measurements", () => {
     expect(prisma.measurement.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({
-          measuredAt: expect.objectContaining({
-            gte: new Date("2026-04-01"),
-            lte: new Date("2026-05-01"),
-          }),
+          // Whole local days in the account zone (the Europe/Berlin
+          // fallback here): the until day runs to its end.
+          measuredAt: {
+            gte: new Date("2026-03-31T22:00:00.000Z"),
+            lt: new Date("2026-05-01T22:00:00.000Z"),
+          },
         }),
       }),
     );
   });
 
   // v1.16.16 — glucose unit-at-source. A mmol/L-preference user's CSV emits
-  // BLOOD_GLUCOSE converted (100 → 5.5) with `mmol/L` in the unit column.
+  // BLOOD_GLUCOSE converted (100 → 5.55, three places so it reads back as
+  // 100) with `mmol/L` in the unit column.
   it("exports BLOOD_GLUCOSE in the user's mmol/L preference", async () => {
     vi.mocked(getSession).mockResolvedValue(SESSION_OK as never);
     vi.mocked(checkRateLimit).mockResolvedValue({
@@ -333,7 +352,7 @@ describe("GET /api/export/measurements", () => {
     const res = await GET(mkReq("http://localhost/api/export/measurements"));
     expect(res.status).toBe(200);
     const body = await res.text();
-    expect(body).toContain("BLOOD_GLUCOSE,5.5,mmol/L");
+    expect(body).toContain("BLOOD_GLUCOSE,5.55,mmol/L");
     expect(body).not.toContain("100,mg/dL");
   });
 

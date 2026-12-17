@@ -198,6 +198,14 @@ const MODULE_ROUTE_TREES_BY_KEY: Readonly<
   // EXEMPT below under the data-layer reasoning. The day view is not this
   // module's: it is core and lives under `/api/day`, which no key owns.
   timeline: ["src/app/api/timeline", "src/app/api/life-events"],
+  // The seizure diary. Every route gates on `seizures`
+  // through `requireSeizuresEnabled`, data routes included: the diary is off
+  // by default and nothing outside it writes these rows.
+  seizures: ["src/app/api/seizures"],
+  // imaging exams. SURFACE-gated like vaccinations: both
+  // `/api/imaging/*` routes are raw CRUD over the person's own exams, EXEMPT
+  // below.
+  imaging: ["src/app/api/imaging"],
 };
 
 /** Every declared tree, de-duplicated — the set this inventory walks. */
@@ -229,6 +237,9 @@ const EXEMPT_ROUTES: ReadonlyArray<string> = [
   "src/app/api/mood-entries/bulk/route.ts",
   "src/app/api/mood-entries/bulk-delete/route.ts",
   "src/app/api/mood-entries/restore/route.ts",
+  // Apple Health deletion reconciliation: the phone removing rows it
+  // imported must work while the surface is hidden, like the bulk ingest.
+  "src/app/api/mood-entries/by-external-ids/route.ts",
   // Mood tag taxonomy CRUD — the user's tag library + per-tag layout.
   // Pure configuration over the mood vocabulary, not analysis prose;
   // editing the taxonomy while the module is off must not break.
@@ -248,6 +259,8 @@ const EXEMPT_ROUTES: ReadonlyArray<string> = [
   // history rather than a gap. LabResult CRUD follows the same data-layer
   // reasoning (the labs module gates the surfaces, not the row store).
   "src/app/api/workouts/batch/route.ts",
+  // Its deletion counterpart for Apple Health workouts, for the same reason.
+  "src/app/api/workouts/by-external-ids/route.ts",
   "src/app/api/labs/route.ts",
   "src/app/api/labs/[id]/route.ts",
   // The Labs list's per-marker overview reads the same row store.
@@ -274,6 +287,9 @@ const EXEMPT_ROUTES: ReadonlyArray<string> = [
   // capability, which carries the labs module, so it counts as gated.
   "src/app/api/labs/ocr/capability/route.ts",
   "src/app/api/labs/ocr/commit/route.ts",
+  // #1400 — Health Records lab results from the iOS app write the same row
+  // store as the export import, which runs whatever the module switch says.
+  "src/app/api/labs/fhir-batch/route.ts",
   // ── DATA LAYER (medications) ──────────────────────────────────────
   // v1.18.1 — medications graduated from CORE to a toggleable module,
   // but it is SURFACE-gated (nav / dashboard widget / settings entry), not
@@ -289,6 +305,7 @@ const EXEMPT_ROUTES: ReadonlyArray<string> = [
   // v1.40 (#1041) — the person's own category vocabulary: the same row
   // store, the same data-layer reasoning.
   "src/app/api/medications/categories/route.ts",
+  "src/app/api/medications/resolved-slots/route.ts",
   "src/app/api/medications/categories/[key]/route.ts",
   // v1.40 (#1024) — a medication's courses, same again.
   "src/app/api/medications/[id]/courses/route.ts",
@@ -298,6 +315,8 @@ const EXEMPT_ROUTES: ReadonlyArray<string> = [
   "src/app/api/medications/compliance/route.ts",
   "src/app/api/medications/intake/route.ts",
   "src/app/api/medications/intake/bulk/route.ts",
+  // Removing the Apple Health doses the phone reports deleted: same row store.
+  "src/app/api/medications/intake/by-external-ids/route.ts",
   // The account-wide dose-history import is the same class as the
   // per-medication importer below: it writes intake rows and reads its own job.
   "src/app/api/medications/intake/dose-history-import/route.ts",
@@ -311,8 +330,14 @@ const EXEMPT_ROUTES: ReadonlyArray<string> = [
   "src/app/api/medications/[id]/compliance/route.ts",
   "src/app/api/medications/[id]/dose-history/route.ts",
   "src/app/api/medications/[id]/glp1/route.ts",
+  // #169 — correcting and removing a titration step, the same rows.
+  "src/app/api/medications/[id]/glp1/dose-changes/[doseChangeId]/route.ts",
+  // Removing a titration step by its client id: the same rows again.
+  "src/app/api/medications/[id]/glp1/dose-changes/route.ts",
   "src/app/api/medications/[id]/phase-config/route.ts",
   "src/app/api/medications/[id]/intake/route.ts",
+  // Logging past doses over a range writes the same intake rows.
+  "src/app/api/medications/[id]/intake/backfill/route.ts",
   "src/app/api/medications/[id]/intake/[eventId]/route.ts",
   "src/app/api/medications/[id]/intake/bulk-delete/route.ts",
   "src/app/api/medications/[id]/intake/import/route.ts",
@@ -344,6 +369,7 @@ const EXEMPT_ROUTES: ReadonlyArray<string> = [
   // AI analysis off must leave every one of them working.
   "src/app/api/insights/ecg/route.ts",
   "src/app/api/insights/ecg/[id]/route.ts",
+  "src/app/api/insights/ecg/by-external-ids/route.ts",
   "src/app/api/insights/rhythm-events/route.ts",
   "src/app/api/insights/derived/batch/route.ts",
   "src/app/api/insights/cards/route.ts",
@@ -354,6 +380,11 @@ const EXEMPT_ROUTES: ReadonlyArray<string> = [
   // switched-off module hides answers false and its rows are not read.
   "src/app/api/insights/presence/route.ts",
   "src/app/api/insights/pulse/intraday/route.ts",
+  // The context marks on metric charts: each part is the timeline lane of
+  // its own module (medications, illness, cycle), read only when
+  // `laneVisible` finds that module on, so a switched-off module sends an
+  // empty list rather than the whole route refusing.
+  "src/app/api/insights/context/route.ts",
   "src/app/api/insights/patterns/route.ts",
   "src/app/api/insights/patterns/[id]/route.ts",
   // Stored Coach data: viewing and erasing it never depends on the Coach
@@ -383,6 +414,10 @@ const EXEMPT_ROUTES: ReadonlyArray<string> = [
   // loader through the capability resolver.
   "src/app/api/daily/digest/route.ts",
   "src/app/api/daily/digest/dismiss/route.ts",
+  // The morning read: data from several modules at once, each one filtered
+  // by the loader through the resolved module map (sleep, recovery, illness,
+  // medications), so a switched-off module's facts never reach the sentence.
+  "src/app/api/daily/morning/route.ts",
   // ── INFRA / CONFIG (insights) ─────────────────────────────────────
   // The insights tree's configuration routes carry no narrative payload,
   // so gating them would only break configuration / settings reads while
@@ -394,6 +429,9 @@ const EXEMPT_ROUTES: ReadonlyArray<string> = [
   // (e.g. to set up a provider before re-enabling the module).
   "src/app/api/insights/settings/route.ts",
   "src/app/api/insights/provider-chain/route.ts",
+  // #1404 — the named chains and capability attachments: the same AI
+  // configuration as the main chain above.
+  "src/app/api/insights/provider-chains/route.ts",
   // Insights tile-order + visibility layout (GET/PUT/DELETE) — the user's
   // own persisted preference blob, the insights peer of
   // `/api/dashboard/widgets`. Pure UI configuration, no module data; the
@@ -441,6 +479,12 @@ const EXEMPT_ROUTES: ReadonlyArray<string> = [
   // while the nav entry, the picker and the report leaf hide.
   "src/app/api/vaccinations/[id]/booster/route.ts",
   "src/app/api/vaccinations/suggest/route.ts",
+  // ── DATA LAYER (imaging) ──────────────────────────────────────────
+  // imaging exams are SURFACE-gated (nav entry, add menu,
+  // search, report leaf). The row store stays reachable so a restore keeps
+  // working with the module off and re-enabling finds every exam intact.
+  "src/app/api/imaging/route.ts",
+  "src/app/api/imaging/[id]/route.ts",
   // ── DATA LAYER (timeline) ─────────────────────────────────────────
   // v1.42 (#613) — the record's life events. Raw CRUD over the person's own
   // rows: the module decides whether they SURFACE (the timeline, the day's
@@ -490,6 +534,9 @@ const AI_CAPABILITY_GATE =
 // `requireCycleEnabled`. Recognised as a delegated gate so illness routes
 // are not flagged as ungated.
 const ILLNESS_GATE_NEEDLE = "requireIllnessEnabled(";
+// The seizure diary's wrapper, the same shape:
+// `requireModuleEnabled(userId, "seizures")` with the diary's errorCode.
+const SEIZURES_GATE_NEEDLE = "requireSeizuresEnabled(";
 
 /**
  * Trees whose routes must gate on ONE specific module key. Naming the key
@@ -744,6 +791,7 @@ describe("module API route gate inventory", () => {
       if (fileHasCall(text, MODULE_GATE_NEEDLE)) continue;
       if (fileHasCall(text, CYCLE_GATE_NEEDLE)) continue;
       if (fileHasCall(text, ILLNESS_GATE_NEEDLE)) continue;
+      if (fileHasCall(text, SEIZURES_GATE_NEEDLE)) continue;
       if (fileHasCapabilityGate(text)) continue;
 
       if (exempt.has(path)) continue;
@@ -865,6 +913,7 @@ describe("module API route gate inventory", () => {
         fileHasCall(text, MODULE_GATE_NEEDLE) ||
         fileHasCall(text, CYCLE_GATE_NEEDLE) ||
         fileHasCall(text, ILLNESS_GATE_NEEDLE) ||
+        fileHasCall(text, SEIZURES_GATE_NEEDLE) ||
         fileHasCapabilityGate(text)
       ) {
         stillGated.push(path);

@@ -6,7 +6,7 @@ import { decrypt, encrypt } from "@/lib/crypto";
 import { sendViaTelegram } from "@/lib/notifications/senders/telegram";
 import { sendViaNtfy } from "@/lib/notifications/senders/ntfy";
 import { sendViaWebPush } from "@/lib/notifications/senders/web-push";
-import { sendViaApns } from "@/lib/notifications/senders/apns";
+import { sendApnsTestPush } from "@/lib/push-relay/apns-channel";
 import { sendViaWebhook } from "@/lib/notifications/senders/webhook";
 import { sendViaEmail } from "@/lib/notifications/senders/email";
 import type { SendOutcome } from "@/lib/notifications/retry-policy";
@@ -23,7 +23,7 @@ import type {
   ChannelType,
   NotificationPayload,
 } from "@/lib/notifications/types";
-import { defaultLocale, isLocale, type Locale } from "@/lib/i18n/config";
+import { resolveServerLocale } from "@/lib/i18n/server-locale";
 import { getServerTranslator } from "@/lib/i18n/server-translator";
 
 export const dynamic = "force-dynamic";
@@ -136,8 +136,8 @@ export const POST = apiHandler(async () => {
     });
   }
 
-  // v1.4.27 — resolve the admin's persisted locale so the test
-  // notification arrives in their preferred language. The test route
+  // The test notification arrives in the admin's language: the stored one,
+  // else the request's (`resolveServerLocale`). The test route
   // talks to the senders directly (not the dispatcher) because it
   // needs per-channel success / error feedback for the UI, so we
   // compose the payload locally rather than via
@@ -146,10 +146,9 @@ export const POST = apiHandler(async () => {
     where: { id: user.id },
     select: { locale: true },
   });
-  const adminLocale: Locale = isLocale(adminLocaleRow?.locale)
-    ? adminLocaleRow.locale
-    : defaultLocale;
-  const t = getServerTranslator(adminLocale).t;
+  const t = getServerTranslator(
+    await resolveServerLocale({ userLocale: adminLocaleRow?.locale ?? null }),
+  ).t;
 
   const payload: NotificationPayload = {
     eventType: "SYSTEM_ALERT",
@@ -238,13 +237,11 @@ export const POST = apiHandler(async () => {
         }
         // v1.4.46 — APNs was missing from the admin-test switch even
         // though the dispatcher already routes the same payload to the
-        // sender in production. Mirrors the WEB_PUSH branch: the sender
-        // owns its own DB lookup (`prisma.device.findMany` for the
-        // user's iOS devices) and its own per-device fan-out, so the
-        // admin route just calls the per-channel entry point and reads
-        // the boolean outcome.
+        // sender in production. It takes the dispatcher's channel
+        // (`sendApnsTestPush`), so a device with a push key gets the test
+        // sealed and only a device without one gets it in plaintext.
         case "APNS": {
-          const apnsResult = await sendViaApns(user.id, {
+          const apnsResult = await sendApnsTestPush(user.id, {
             title: payload.title,
             message: payload.message,
             eventType: payload.eventType,

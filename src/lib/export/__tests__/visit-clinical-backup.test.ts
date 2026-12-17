@@ -31,6 +31,7 @@ function delegates(rows: unknown[] = []) {
 function db() {
   return {
     practitioner: delegates(),
+    treatmentSeries: delegates(),
     encounter: delegates(),
     encounterDocumentLink: delegates(),
     encounterLabLink: delegates(),

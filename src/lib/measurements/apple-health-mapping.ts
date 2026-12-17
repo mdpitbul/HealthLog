@@ -29,6 +29,7 @@ import type {
   RhythmClassification,
 } from "@/generated/prisma/client";
 import { convertHkValue } from "./hk-units";
+import { ownValue } from "@/lib/own-key";
 
 /**
  * How a batch of HealthKit samples for the same identifier should be
@@ -109,6 +110,14 @@ export interface AppleHealthMapping {
    * they rely on this fallback rather than enumerating the codepoint.
    */
   fallbackClassification?: RhythmClassification;
+  /**
+   * A category STATE rather than a fired event (menopausal state,
+   * bleeding after menopause). The stored value is the inbound
+   * `HKCategoryValue` codepoint (`categoryValue`, falling back to the legacy
+   * `sleepStage` slot), never the wire `value`, which the client sends as the
+   * event placeholder 1. An entry without a codepoint does not map.
+   */
+  valueFromCategory?: boolean;
 }
 
 /**
@@ -183,9 +192,8 @@ export const APPLE_HEALTH_SLEEP_STAGE_MAP: Record<number, SleepStage> = {
  * releases pre-multiplied those two identifiers by ×100 before
  * upload (a footgun the audit team flagged); the iOS client is on
  * track to drop the pre-multiplication so every HK percent flows
- * through the same canonical server-side scaling path. The coord
- * note in `.planning/ios-coord/` documents the one-release shim and
- * the migration window.
+ * through the same canonical server-side scaling path. The shim is
+ * meant to last one release.
  *
  * ── Convention split — percent vs raw SI ───────────────────────────
  *
@@ -245,12 +253,24 @@ const UNIT_FIXED_AUDIO_SPL =
   "Sound-pressure level: Apple emits `dBASPL` only, and a decibel is logarithmic — a sibling unit would need its own formula, never a factor.";
 const UNIT_FIXED_COMPOSITE_VO2 =
   "Compound rate Apple emits verbatim as `mL/(kg*min)`; the Health app exposes no other spelling and the compound has no sibling unit to convert from.";
+const UNIT_FIXED_PHYSICAL_EFFORT =
+  "Compound intensity Apple emits verbatim as `kcal/(hr*kg)` (METs-like); the Health app offers no sibling spelling, so there is nothing to convert from.";
+const UNIT_FIXED_RUNNING_POWER =
+  "Running power rides in watts (`W`), the only power unit HealthKit offers for it and the Health app displays, so no record unit can rescale the reading.";
 const UNIT_FIXED_STAND_HOUR =
   "Stand hours are a tally of hour samples: the importer maps `Stood` to 1 and drops `Idle`, and a daily row carries the count, so no record unit can rescale it.";
 const UNIT_FIXED_VALENCE =
   "State of Mind valence is a dimensionless −1..1 self-report; HealthKit has no unit for it and nothing to convert from.";
 const UNIT_FIXED_AFIB_FRACTION =
   "Apple writes the percent unit but the value rides as a 0..1 fraction, scaled ×100 in `convertToDbUnit`; branching on the record unit would double-scale it.";
+const UNIT_FIXED_CATEGORY_STATE =
+  "Category state: the stored value is the HealthKit category codepoint read from `categoryValue`, not a quantity, so no unit attribute can move it.";
+const UNIT_FIXED_LITRES =
+  "Lung volume: Apple emits `L` for spirometry volumes in every locale and the Health app offers no other display unit, so there is nothing to convert from.";
+const UNIT_FIXED_LITRES_PER_MINUTE =
+  "Compound flow rate Apple emits verbatim as `L/min`; the Health app exposes no other spelling and the compound has no sibling unit to convert from.";
+const UNIT_FIXED_INSULIN_IU =
+  "Insulin rides in International Units (`IU`), a biological-activity unit with no factor to any mass or volume, so no record unit can rescale it.";
 const UNIT_FIXED_SLEEP_CATEGORY =
   "Sleep samples carry a symbolic category value, not a quantity: the importer derives the duration in minutes from the sample's own dates, so the record's unit attribute (empty in Apple's archive) says nothing about the reading.";
 
@@ -362,9 +382,8 @@ export const APPLE_HEALTH_TYPE_MAP: Record<string, AppleHealthMapping> = {
   // ── Activity (cumulative) ───────────────────────────────────
   HKQuantityTypeIdentifierStepCount: {
     hkIdentifier: "HKQuantityTypeIdentifierStepCount",
-    // Reuses existing enum value (the W1 research recommended this
-    // over a parallel STEP_COUNT value to avoid analytics-side
-    // duplication; see `.planning/phase-W1-v1423-research.md`).
+    // Reuses the existing enum value rather than a parallel
+    // STEP_COUNT value, to avoid analytics-side duplication.
     measurementType: "ACTIVITY_STEPS",
     hkUnit: "count",
     unitFixedReason: UNIT_FIXED_DIMENSIONLESS_COUNT,
@@ -390,6 +409,109 @@ export const APPLE_HEALTH_TYPE_MAP: Record<string, AppleHealthMapping> = {
     dbUnit: "kcal",
     convertToDbUnit: (v) => v,
     aggregation: "sum",
+  },
+  // Workout effort (iOS 18). The person's own rating and the watch's
+  // estimate are the same 0–10 scale but different readings, so they are
+  // different types: a day mean of one cannot blend the other in. A mean,
+  // never a sum.
+  HKQuantityTypeIdentifierWorkoutEffortScore: {
+    hkIdentifier: "HKQuantityTypeIdentifierWorkoutEffortScore",
+    measurementType: "WORKOUT_EFFORT_SCORE",
+    hkUnit: "count",
+    unitFixedReason: UNIT_FIXED_DIMENSIONLESS_COUNT,
+    dbUnit: "score",
+    convertToDbUnit: (v) => v,
+    aggregation: "mean",
+  },
+  HKQuantityTypeIdentifierEstimatedWorkoutEffortScore: {
+    hkIdentifier: "HKQuantityTypeIdentifierEstimatedWorkoutEffortScore",
+    measurementType: "ESTIMATED_WORKOUT_EFFORT_SCORE",
+    hkUnit: "count",
+    unitFixedReason: UNIT_FIXED_DIMENSIONLESS_COUNT,
+    dbUnit: "score",
+    convertToDbUnit: (v) => v,
+    aggregation: "mean",
+  },
+  // Physical effort (iOS 17+). A rate of energy per hour per kilogram,
+  // kept apart from active and resting energy, which are kilocalories.
+  HKQuantityTypeIdentifierPhysicalEffort: {
+    hkIdentifier: "HKQuantityTypeIdentifierPhysicalEffort",
+    measurementType: "PHYSICAL_EFFORT",
+    hkUnit: "kcal/(hr*kg)",
+    unitFixedReason: UNIT_FIXED_PHYSICAL_EFFORT,
+    dbUnit: "kcal/(hr·kg)",
+    convertToDbUnit: (v) => v,
+    aggregation: "mean",
+  },
+  // Apple sport quantities (#1415). Raw SI on the wire, identity
+  // conversion (see the convention block at the top of this file). The two
+  // distances are day sums of per-workout increments, like walking +
+  // running distance; speeds, power and the stride measures are per-sample
+  // readings whose day reduction is the mean.
+  HKQuantityTypeIdentifierDistanceCycling: {
+    hkIdentifier: "HKQuantityTypeIdentifierDistanceCycling",
+    measurementType: "CYCLING_DISTANCE",
+    hkUnit: "m",
+    dbUnit: "m",
+    convertToDbUnit: (v) => v,
+    aggregation: "sum",
+  },
+  HKQuantityTypeIdentifierDistanceRowing: {
+    hkIdentifier: "HKQuantityTypeIdentifierDistanceRowing",
+    measurementType: "ROWING_DISTANCE",
+    hkUnit: "m",
+    dbUnit: "m",
+    convertToDbUnit: (v) => v,
+    aggregation: "sum",
+  },
+  HKQuantityTypeIdentifierRowingSpeed: {
+    hkIdentifier: "HKQuantityTypeIdentifierRowingSpeed",
+    measurementType: "ROWING_SPEED",
+    hkUnit: "m/s",
+    dbUnit: "m/s",
+    convertToDbUnit: (v) => v,
+    aggregation: "mean",
+  },
+  HKQuantityTypeIdentifierRunningSpeed: {
+    hkIdentifier: "HKQuantityTypeIdentifierRunningSpeed",
+    measurementType: "RUNNING_SPEED",
+    hkUnit: "m/s",
+    dbUnit: "m/s",
+    convertToDbUnit: (v) => v,
+    aggregation: "mean",
+  },
+  HKQuantityTypeIdentifierRunningPower: {
+    hkIdentifier: "HKQuantityTypeIdentifierRunningPower",
+    measurementType: "RUNNING_POWER",
+    hkUnit: "W",
+    unitFixedReason: UNIT_FIXED_RUNNING_POWER,
+    dbUnit: "W",
+    convertToDbUnit: (v) => v,
+    aggregation: "mean",
+  },
+  HKQuantityTypeIdentifierRunningGroundContactTime: {
+    hkIdentifier: "HKQuantityTypeIdentifierRunningGroundContactTime",
+    measurementType: "RUNNING_GROUND_CONTACT_TIME",
+    hkUnit: "ms",
+    dbUnit: "ms",
+    convertToDbUnit: (v) => v,
+    aggregation: "mean",
+  },
+  HKQuantityTypeIdentifierRunningVerticalOscillation: {
+    hkIdentifier: "HKQuantityTypeIdentifierRunningVerticalOscillation",
+    measurementType: "RUNNING_VERTICAL_OSCILLATION",
+    hkUnit: "cm",
+    dbUnit: "cm",
+    convertToDbUnit: (v) => v,
+    aggregation: "mean",
+  },
+  HKQuantityTypeIdentifierRunningStrideLength: {
+    hkIdentifier: "HKQuantityTypeIdentifierRunningStrideLength",
+    measurementType: "RUNNING_STRIDE_LENGTH",
+    hkUnit: "m",
+    dbUnit: "m",
+    convertToDbUnit: (v) => v,
+    aggregation: "mean",
   },
   HKQuantityTypeIdentifierFlightsClimbed: {
     hkIdentifier: "HKQuantityTypeIdentifierFlightsClimbed",
@@ -457,7 +579,7 @@ export const APPLE_HEALTH_TYPE_MAP: Record<string, AppleHealthMapping> = {
     sleepStageMap: APPLE_HEALTH_SLEEP_STAGE_MAP,
   },
 
-  // ── v1.4.25 W8d Apple Health server-prep ────────────────────
+  // ── v1.4.25 Apple Health server-prep ────────────────────
   // Environmental audio exposure — Watch + iPhone microphone, sampled
   // every ~30 s while the Watch is worn. Apple's HK identifier is
   // `HKQuantityTypeIdentifierEnvironmentalAudioExposure` despite the
@@ -693,6 +815,122 @@ export const APPLE_HEALTH_TYPE_MAP: Record<string, AppleHealthMapping> = {
     isPrivacySensitive: true,
     fallbackClassification: "FIRED",
   },
+  // Hypertension notification (iOS 26) — the watch's certified algorithm
+  // flagged signs of possible hypertension across a 30-day window. A
+  // notification, not a blood-pressure reading: it never lands on the BP
+  // series. Single neutral `FIRED` verdict, like the heart-rate events.
+  HKCategoryTypeIdentifierHypertensionEvent: {
+    hkIdentifier: "HKCategoryTypeIdentifierHypertensionEvent",
+    measurementType: "HYPERTENSION_EVENT",
+    hkUnit: "event",
+    unitFixedReason: UNIT_FIXED_EVENT_PIN,
+    dbUnit: "event",
+    convertToDbUnit: () => 1,
+    aggregation: "sum",
+    isPrivacySensitive: true,
+    fallbackClassification: "FIRED",
+  },
+  // Low cardio fitness notification — the phone flagged a VO2 max below the
+  // low-fitness threshold for the person's age and sex. Its one category
+  // value (1, `lowFitness`) is the verdict LOW_FITNESS. The threshold the
+  // phone compared against (`HKMetadataKeyLowCardioFitnessEventThreshold`)
+  // has no column on a measurement row and is not kept; the VO2 max readings
+  // themselves arrive as VO2_MAX.
+  HKCategoryTypeIdentifierLowCardioFitnessEvent: {
+    hkIdentifier: "HKCategoryTypeIdentifierLowCardioFitnessEvent",
+    measurementType: "LOW_CARDIO_FITNESS_EVENT",
+    hkUnit: "event",
+    unitFixedReason: UNIT_FIXED_EVENT_PIN,
+    dbUnit: "event",
+    convertToDbUnit: () => 1,
+    aggregation: "sum",
+    isPrivacySensitive: true,
+    eventClassificationMap: { 1: "LOW_FITNESS" },
+    fallbackClassification: "LOW_FITNESS",
+  },
+
+  // ── Apple Health ingest v2 ──────────────────────────
+  // Menopausal state (iOS 27). A self-reported state, stored as its
+  // codepoint: 1 menopause, 2 perimenopause, 3 none. Never a cycle record.
+  HKCategoryTypeIdentifierMenopausalState: {
+    hkIdentifier: "HKCategoryTypeIdentifierMenopausalState",
+    measurementType: "MENOPAUSAL_STATE",
+    hkUnit: "state",
+    unitFixedReason: UNIT_FIXED_CATEGORY_STATE,
+    dbUnit: "state",
+    convertToDbUnit: (v) => v,
+    aggregation: "latest",
+    isPrivacySensitive: true,
+    valueFromCategory: true,
+  },
+  // Bleeding after menopause (iOS 27), stored as its
+  // `HKCategoryValueVaginalBleeding` codepoint: 1 unspecified, 2 light,
+  // 3 medium, 4 heavy, 5 none. Deliberately NOT routed to the cycle
+  // day-log: it must never open or extend a period.
+  HKCategoryTypeIdentifierBleedingAfterMenopause: {
+    hkIdentifier: "HKCategoryTypeIdentifierBleedingAfterMenopause",
+    measurementType: "BLEEDING_AFTER_MENOPAUSE",
+    hkUnit: "flow",
+    unitFixedReason: UNIT_FIXED_CATEGORY_STATE,
+    dbUnit: "flow",
+    convertToDbUnit: (v) => v,
+    // A codepoint, not a magnitude (5 is "none"): the latest state stands.
+    aggregation: "latest",
+    isPrivacySensitive: true,
+    valueFromCategory: true,
+  },
+  // Insulin delivery — one delivered dose in IU from a pump or pen. Basal
+  // and bolus share the type; the wire's `insulinDeliveryReason` has no
+  // column on a measurement row and is ignored.
+  HKQuantityTypeIdentifierInsulinDelivery: {
+    hkIdentifier: "HKQuantityTypeIdentifierInsulinDelivery",
+    measurementType: "INSULIN_DELIVERY",
+    hkUnit: "IU",
+    unitFixedReason: UNIT_FIXED_INSULIN_IU,
+    dbUnit: "IU",
+    convertToDbUnit: (v) => v,
+    aggregation: "sum",
+    isPrivacySensitive: true,
+  },
+  // Inhaler usage — puffs per sample from a connected inhaler.
+  HKQuantityTypeIdentifierInhalerUsage: {
+    hkIdentifier: "HKQuantityTypeIdentifierInhalerUsage",
+    measurementType: "INHALER_USAGE",
+    hkUnit: "count",
+    unitFixedReason: UNIT_FIXED_DIMENSIONLESS_COUNT,
+    dbUnit: "count",
+    convertToDbUnit: (v) => v,
+    aggregation: "sum",
+  },
+  // Spirometry: FEV1 and FVC in litres, peak flow in litres per minute.
+  // Spot readings from a spirometer or peak-flow meter.
+  HKQuantityTypeIdentifierForcedExpiratoryVolume1: {
+    hkIdentifier: "HKQuantityTypeIdentifierForcedExpiratoryVolume1",
+    measurementType: "FEV1",
+    hkUnit: "L",
+    unitFixedReason: UNIT_FIXED_LITRES,
+    dbUnit: "L",
+    convertToDbUnit: (v) => v,
+    aggregation: "latest",
+  },
+  HKQuantityTypeIdentifierForcedVitalCapacity: {
+    hkIdentifier: "HKQuantityTypeIdentifierForcedVitalCapacity",
+    measurementType: "FVC",
+    hkUnit: "L",
+    unitFixedReason: UNIT_FIXED_LITRES,
+    dbUnit: "L",
+    convertToDbUnit: (v) => v,
+    aggregation: "latest",
+  },
+  HKQuantityTypeIdentifierPeakExpiratoryFlowRate: {
+    hkIdentifier: "HKQuantityTypeIdentifierPeakExpiratoryFlowRate",
+    measurementType: "PEAK_EXPIRATORY_FLOW",
+    hkUnit: "L/min",
+    unitFixedReason: UNIT_FIXED_LITRES_PER_MINUTE,
+    dbUnit: "L/min",
+    convertToDbUnit: (v) => v,
+    aggregation: "max",
+  },
 
   // ── v1.5.5 iOS-coord — six previously-deferred identifiers ───
   // Background: each entry below sat in `HK_QUANTITY_TYPE_DEFERRED`.
@@ -898,8 +1136,7 @@ export const APPLE_HEALTH_TYPE_MAP: Record<string, AppleHealthMapping> = {
  * stay on `AVG`.
  *
  * Used by `src/app/api/measurements/route.ts` when picking the SQL
- * aggregator. Mirrors the canonical list documented in
- * `.planning/research/v15-r-a-step-aggregation.md` §6.
+ * aggregator.
  */
 export const CUMULATIVE_HK_TYPES: ReadonlySet<MeasurementType> =
   new Set<MeasurementType>([
@@ -920,6 +1157,10 @@ export const CUMULATIVE_HK_TYPES: ReadonlySet<MeasurementType> =
     "STAND_MINUTES",
     "STAND_HOURS",
     "MINDFUL_MINUTES",
+    // #1415 — cycling and rowing distance accrue per workout, like walking
+    // + running distance.
+    "CYCLING_DISTANCE",
+    "ROWING_DISTANCE",
   ]);
 
 /**
@@ -972,6 +1213,15 @@ export const HIGH_FREQUENCY_MEAN_TYPES: ReadonlySet<MeasurementType> =
     // CUMULATIVE_HK_TYPES by construction.
     "STAIR_ASCENT_SPEED",
     "STAIR_DESCENT_SPEED",
+    // #1415 — the running dynamics and rowing speed arrive per sample
+    // during a workout (tens of thousands a year); the day MEAN is the
+    // consolidation, like walking speed.
+    "ROWING_SPEED",
+    "RUNNING_SPEED",
+    "RUNNING_POWER",
+    "RUNNING_GROUND_CONTACT_TIME",
+    "RUNNING_VERTICAL_OSCILLATION",
+    "RUNNING_STRIDE_LENGTH",
   ]);
 
 /**
@@ -990,10 +1240,8 @@ export const HIGH_FREQUENCY_MEAN_TYPES: ReadonlySet<MeasurementType> =
  * collide on the deterministic `"stats:..."` key for idempotent
  * UPSERTs.
  *
- * Locked contract — see
- * `.planning/v15-ios-handoff/08-locked-contracts.md` §13 and
- * `.planning/v15-ios-handoff/06-ios-responsibilities.md` Domain 1
- * "Cumulative metrics: daily aggregation on iOS".
+ * Locked contract with the iOS client, which aggregates cumulative
+ * metrics daily before upload.
  *
  * The helper accepts the date string as-is: iOS generates it from
  * the user's IANA timezone via `DateFormatter` with the
@@ -1011,8 +1259,7 @@ export function dailyStatsExternalId(
 
 /**
  * v1.30.7 (iOS #34) — go-forward aggregated heart-rate wire contract.
- * Supersedes the v1.19.0 HOURLY shape (which no client ever adopted) —
- * see `.planning/research/2026-07-18-hr-aggregation-contract.md`.
+ * Supersedes the v1.19.0 HOURLY shape (which no client ever adopted).
  *
  * iOS uploads ONE PULSE row per 10-MINUTE heart-rate bucket instead of
  * one row per raw HealthKit sample (~500–16k rows/user/day → ~144). The
@@ -1197,50 +1444,43 @@ export const HK_QUANTITY_TYPE_DEFERRED = new Set<string>([
   // v1.10.0 — `HeartRateRecoveryOneMinute` + `AppleSleepingWristTemperature`
   // moved into the mapping table (CARDIO_RECOVERY + WRIST_TEMPERATURE).
   // `BasalEnergyBurned` moved into the mapping table as BASAL_ENERGY_BURNED
-  // (#1340).
+  // (#1340). `WorkoutEffortScore`, `EstimatedWorkoutEffortScore` and
+  // `PhysicalEffort` moved into the mapping table as WORKOUT_EFFORT_SCORE,
+  // ESTIMATED_WORKOUT_EFFORT_SCORE and PHYSICAL_EFFORT.
   // Running / walking form — v1.5+
   // v1.5.5 — `WalkingStepLength` + `WalkingSpeed` moved into the
   // mapping table (raw SI on the wire — metres and m/s respectively).
   // v1.10.0 — `StairAscentSpeed`, `StairDescentSpeed`, and
   // `SixMinuteWalkTestDistance` moved into the mapping table
   // (STAIR_ASCENT_SPEED / STAIR_DESCENT_SPEED / SIX_MINUTE_WALK_DISTANCE).
-  "HKQuantityTypeIdentifierRunningSpeed",
-  "HKQuantityTypeIdentifierRunningPower",
-  "HKQuantityTypeIdentifierRunningStrideLength",
-  "HKQuantityTypeIdentifierRunningGroundContactTime",
-  "HKQuantityTypeIdentifierRunningVerticalOscillation",
+  // #1415 — `RunningSpeed`, `RunningPower`, `RunningStrideLength`,
+  // `RunningGroundContactTime` and `RunningVerticalOscillation` moved into
+  // the mapping table, as did `DistanceCycling`, `DistanceRowing` and
+  // `RowingSpeed`.
   // Cycling (iOS 17) — v1.5
   "HKQuantityTypeIdentifierCyclingCadence",
   "HKQuantityTypeIdentifierCyclingFunctionalThresholdPower",
   "HKQuantityTypeIdentifierCyclingPower",
   "HKQuantityTypeIdentifierCyclingSpeed",
-  "HKQuantityTypeIdentifierDistanceCycling",
   // Sport-specific distances + speeds (iOS 18) — v1.5+
   "HKQuantityTypeIdentifierDistanceCrossCountrySkiing",
   "HKQuantityTypeIdentifierCrossCountrySkiingSpeed",
   "HKQuantityTypeIdentifierDistancePaddleSports",
   "HKQuantityTypeIdentifierPaddleSportsSpeed",
-  "HKQuantityTypeIdentifierDistanceRowing",
-  "HKQuantityTypeIdentifierRowingSpeed",
   "HKQuantityTypeIdentifierDistanceSkatingSports",
   "HKQuantityTypeIdentifierDistanceSwimming",
   "HKQuantityTypeIdentifierSwimmingStrokeCount",
-  // Workout-effort scores (iOS 18) — v1.5+
-  "HKQuantityTypeIdentifierEstimatedWorkoutEffortScore",
-  "HKQuantityTypeIdentifierWorkoutEffortScore",
-  "HKQuantityTypeIdentifierPhysicalEffort",
   // Sleep apnea + breathing (iOS 18) — v1.5+
   // v1.10.0 — both signals now mapped, so neither stays deferred:
   // `AppleSleepingBreathingDisturbances` (the per-night quantity) →
   // BREATHING_DISTURBANCES, and `HKCategoryTypeIdentifierSleepApneaEvent`
   // (the fired screening event) → BREATHING_DISTURBANCE_EVENT.
   // Nutrition — the Measurement path stays PERMANENTLY closed to
-  // Dietary types. Energy / macros (and sodium): indefinite hold, the
-  // anti-goal against diet-app territory stands. Water + caffeine (and
-  // the 24 micro Dietary vitamin/mineral identifiers, which were never
+  // Dietary types. Water, caffeine, energy, the macros, sodium (and the
+  // other micro Dietary vitamin/mineral identifiers, which were never
   // listed here because no sample ever mapped) ride the dedicated
   // day-total endpoint `POST /api/nutrients/batch` (closed catalog in
-  // `src/lib/nutrients/catalog.ts`) — never Measurements, so the two
+  // `src/lib/nutrients/catalog.ts`) — never Measurements, so the
   // entries below stay deferred and a stray sample-grain post keeps
   // skipping as unmappable.
   "HKQuantityTypeIdentifierDietaryWater",
@@ -1249,8 +1489,12 @@ export const HK_QUANTITY_TYPE_DEFERRED = new Set<string>([
   "HKQuantityTypeIdentifierDietaryCarbohydrates",
   "HKQuantityTypeIdentifierDietaryProtein",
   "HKQuantityTypeIdentifierDietaryFatTotal",
+  "HKQuantityTypeIdentifierDietaryFatSaturated",
+  "HKQuantityTypeIdentifierDietaryFatMonounsaturated",
+  "HKQuantityTypeIdentifierDietaryFatPolyunsaturated",
   "HKQuantityTypeIdentifierDietarySugar",
   "HKQuantityTypeIdentifierDietaryFiber",
+  "HKQuantityTypeIdentifierDietaryCholesterol",
   "HKQuantityTypeIdentifierDietarySodium",
   // Pregnancy bleeding — stays deferred (pregnancy-mode is a later
   // release). v1.15.0 promoted the cycle-tracking reproductive types
@@ -1263,7 +1507,10 @@ export const HK_QUANTITY_TYPE_DEFERRED = new Set<string>([
   // branch runs.
   "HKCategoryTypeIdentifierBleedingAfterPregnancy",
   "HKCategoryTypeIdentifierBleedingDuringPregnancy",
-  // Clinical (FHIR) — v1.6+
+  // Clinical (FHIR). These never arrive as a `<Record>`; the export writes
+  // `<ClinicalRecord>` elements, which the parser handles itself: lab results
+  // are imported as lab readings (`src/lib/apple-health/clinical-labs-import.ts`),
+  // every other clinical type is counted in `clinical.skipped`.
   "HKClinicalTypeIdentifierAllergyRecord",
   "HKClinicalTypeIdentifierConditionRecord",
   "HKClinicalTypeIdentifierImmunizationRecord",
@@ -1273,10 +1520,11 @@ export const HK_QUANTITY_TYPE_DEFERRED = new Set<string>([
   "HKClinicalTypeIdentifierVitalSignRecord",
   // ECG / waveforms — defer
   "HKElectrocardiogramType",
-  // Scored assessments (iOS 18) — v1.5 (PHQ-9 / GAD-7 mapping TBD)
-  "HKScoredAssessmentTypeIdentifierGAD7",
-  "HKScoredAssessmentTypeIdentifierPHQ9",
-  // ── v1.4.25 W16a — iOS-17 + iOS-18 long-tail closure ──
+  // Scored assessments (iOS 18): PHQ-9 and GAD-7 are taken by the batch, but
+  // as screener administrations, never as measurements
+  // (`src/lib/mental-health/apple-health-assessment.ts`), so they appear in
+  // neither list here.
+  // ── v1.4.25 — iOS-17 + iOS-18 long-tail closure ──
   // Cardiovascular / clinical (iOS 16+) — no HealthLog counterpart yet;
   // clinical decision-support territory, defer behind a stricter user
   // opt-in than the existing Health-share prompt.
@@ -1287,14 +1535,11 @@ export const HK_QUANTITY_TYPE_DEFERRED = new Set<string>([
   // → FALL_COUNT (the continuous count), and
   // `AppleWalkingSteadinessEvent` → WALKING_STEADINESS_EVENT (the fired
   // severity event).
-  // Respiratory / pulmonary clinical (iOS 17) — pair with FHIR clinical
-  // bucket; no Measurement enum mapping today.
-  "HKQuantityTypeIdentifierForcedExpiratoryVolume1",
-  "HKQuantityTypeIdentifierForcedVitalCapacity",
-  "HKQuantityTypeIdentifierPeakExpiratoryFlowRate",
-  "HKQuantityTypeIdentifierInhalerUsage",
+  // `ForcedExpiratoryVolume1`, `ForcedVitalCapacity`,
+  // `PeakExpiratoryFlowRate`, `InhalerUsage` and `InsulinDelivery` moved into
+  // the mapping table (FEV1 / FVC / PEAK_EXPIRATORY_FLOW / INHALER_USAGE /
+  // INSULIN_DELIVERY).
   // Other quantity identifiers — explicit hold (privacy / not in scope).
-  "HKQuantityTypeIdentifierInsulinDelivery",
   "HKQuantityTypeIdentifierUVExposure",
   "HKQuantityTypeIdentifierElectrodermalActivity",
   "HKQuantityTypeIdentifierBloodAlcoholContent",
@@ -1304,8 +1549,8 @@ export const HK_QUANTITY_TYPE_DEFERRED = new Set<string>([
   // `HighHeartRateEvent` + `IrregularHeartRhythmEvent` moved into the
   // mapping table as the LOW/HIGH_HEART_RATE_EVENT +
   // IRREGULAR_RHYTHM_NOTIFICATION categorical events.
-  // `LowCardioFitnessEvent` stays deferred (no awareness surface yet).
-  "HKCategoryTypeIdentifierLowCardioFitnessEvent",
+  // `LowCardioFitnessEvent` moved into the mapping table as
+  // LOW_CARDIO_FITNESS_EVENT.
   // Audio-exposure events (iOS 13+) — Environmental + Headphone
   // moved into the mapping table in v1.4.30 (R-F T1.4) as
   // AUDIO_EXPOSURE_EVENT. The general "sound reduction" flag stays
@@ -1318,11 +1563,11 @@ export const HK_QUANTITY_TYPE_DEFERRED = new Set<string>([
   // Reproductive / fertility — v1.15.0 promoted Contraceptive,
   // PregnancyTestResult, ProgesteroneTestResult and SexualActivity OUT of
   // this list (they route into CYCLE day-logs via the cycle accumulator).
-  // Pregnancy + Lactation STATUS stay deferred: the v1.15.0 CycleProfile
-  // has no pregnant/lactating column (pregnancy-mode is a later release),
-  // so there is no destination yet — promoting them would only grow the
-  // importer's skip tally. The four awareness types are server-DERIVED
-  // from the cycle engine, never ingested.
+  // Pregnancy + Lactation STATUS: since v1.49 the `export.xml` importer
+  // routes them to the cycle's pregnancy state before this list is read
+  // (`CycleImportAccumulator.handlesStatus`); they never become a
+  // Measurement, so for every other path they stay deferred. The four
+  // awareness types are server-DERIVED from the cycle engine, never ingested.
   "HKCategoryTypeIdentifierLactation",
   "HKCategoryTypeIdentifierPregnancy",
   "HKCategoryTypeIdentifierPersistentIntermenstrualBleeding",
@@ -1446,7 +1691,7 @@ export function mapAppleHealthEntry(
   input: AppleHealthEntryInput,
   options: AppleHealthEntryOptions = {},
 ): AppleHealthEntryOutput | null {
-  const mapping = APPLE_HEALTH_TYPE_MAP[input.hkIdentifier];
+  const mapping = ownValue(APPLE_HEALTH_TYPE_MAP, input.hkIdentifier);
   if (!mapping) return null;
 
   const takenAt = new Date(input.endDate);
@@ -1483,6 +1728,14 @@ export function mapAppleHealthEntry(
   }
   if (typeof input.valueMax === "number" && Number.isFinite(input.valueMax)) {
     out.valueMax = mapping.convertToDbUnit(toHkUnit(input.valueMax));
+  }
+
+  // A category state stores its codepoint, never the wire value
+  // (the client sends the event placeholder 1 there).
+  if (mapping.valueFromCategory) {
+    const codepoint = input.categoryValue ?? input.sleepStage;
+    if (codepoint === undefined) return null;
+    out.value = mapping.convertToDbUnit(codepoint);
   }
 
   if (mapping.sleepStageMap) {

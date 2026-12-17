@@ -277,6 +277,8 @@ describe("i18n locale file integrity", () => {
   // See `docs/audit/v1415-i18n-coverage.md` §Legitimate EN==DE==key cases.
   const PLACEHOLDER_ALLOWLIST = new Set<string>([
     "settings.ntfy",
+    // "CT" is the same abbreviation for computed tomography in EN and DE.
+    "imaging.modality.CT",
     // v1.4.19 — "BMI" is the same acronym in EN and DE,
     // and the medical / fitness "Optimal", "Fitness", "Normal"
     // categories are technical terms that German clinics also use
@@ -388,9 +390,46 @@ describe("i18n locale file integrity", () => {
    * A singular plural form (`…One`) may name the count in words instead of
    * `{count}`, or name it where English does not.
    */
+  /**
+   * An ICU plural block (`{count, plural, one {…} other {…}}`) reads as its
+   * parameter followed by its branch texts, so `{count}` counts once and a
+   * `{name}` inside a branch counts as a placeholder while a branch body
+   * (`{once}`) does not.
+   */
+  function flattenPluralBlocks(value: string): string {
+    const head = /\{(\w+)\s*,\s*plural\s*,/.exec(value);
+    if (!head) return value;
+    let depth = 0;
+    let end = value.length;
+    for (let i = head.index; i < value.length; i++) {
+      if (value[i] === "{") depth++;
+      else if (value[i] === "}" && --depth === 0) {
+        end = i;
+        break;
+      }
+    }
+    const body = value.slice(head.index + head[0].length, end);
+    const branches: string[] = [];
+    let level = 0;
+    let start = 0;
+    for (let i = 0; i < body.length; i++) {
+      if (body[i] === "{") {
+        if (level === 0) start = i + 1;
+        level++;
+      } else if (body[i] === "}" && --level === 0) {
+        branches.push(body.slice(start, i));
+      }
+    }
+    return flattenPluralBlocks(
+      `${value.slice(0, head.index)}{${head[1]}} ${branches.join(" ")}${value.slice(end + 1)}`,
+    );
+  }
+
   function placeholderSet(value: string, singular: boolean): string {
     const names = new Set(
-      [...value.matchAll(/\{(\w+)\}/g)].map((match) => match[1]),
+      [...flattenPluralBlocks(value).matchAll(/\{(\w+)\}/g)].map(
+        (match) => match[1],
+      ),
     );
     if (singular) names.delete("count");
     return [...names].sort().join(",");
@@ -456,13 +495,11 @@ describe("i18n locale file integrity", () => {
 
   it("retained Health Score transparency keys resolve in every locale", () => {
     const transparencyKeys = [
-      "insights.healthScore.bandSetter",
-      "insights.healthScore.versionAndNoise",
-      "insights.healthScore.methodVersion",
-      "insights.healthScore.observed",
-      "insights.healthScore.reference",
-      "insights.healthScore.source",
-      "insights.healthScore.weightGoal.notScored",
+      "insights.healthScore.setter.outside",
+      "insights.healthScore.setter.attention",
+      "insights.healthScore.observedActivity",
+      "insights.healthScore.observedSleep",
+      "insights.healthScore.fastingObserved",
     ] as const;
     for (const { locale, path } of ALL_LOCALES) {
       const data = JSON.parse(readFileSync(path, "utf8")) as Record<

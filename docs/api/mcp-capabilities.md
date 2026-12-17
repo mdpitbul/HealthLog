@@ -68,7 +68,7 @@ server-authoritative path; no new analytics is computed at the wire.
 
 | Tool                        | What it returns                                                                                                                                                                                                                                                                                |
 | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `list_metrics`              | One row per domain: whether data is present, an approximate sample count, and the tool that retrieves it. **Call this first.**                                                                                                                                                                 |
+| `list_metrics`              | One row per domain: whether data is present in the last 30 days, its reading count there, and the tool that retrieves it. **Call this first.**                                                                                                                                                 |
 | `get_metric_series`         | One metric's aggregate (count, min, max, mean, slope) plus recent-daily and weekly timelines, with units and population reference bands.                                                                                                                                                       |
 | `get_metrics`               | Several metric series in one call — a paginated fan-out over `get_metric_series`, one grounded result per metric.                                                                                                                                                                              |
 | `get_glucose_panel`         | Per-context daily means plus the trailing-30-day clinical panel (time-in-range, GMI, CV%, estimated A1c).                                                                                                                                                                                      |
@@ -89,7 +89,7 @@ server-authoritative path; no new analytics is computed at the wire.
 | `get_visits`                | The user's own past doctor visits over a bounded window (default 12 months, optional practitioner-name filter): date, status, kind, practitioner + specialty, the visit's own reason/outcome, and any linked condition labels. `{ present: false }` when none was ever recorded.               |
 | `get_intraday_pulse`        | The 10-minute heart-rate shape for one local day (hourly grain outside the dense-retention window), with at most one cautious descriptive elevated-at-rest window. Gated on the `insights` module.                                                                                             |
 | `get_ecg_recordings`        | Metadata for the user's ECG recordings (time, duration, sampling rate, lead, the device's own rhythm classification). Never the waveform, never a re-classification. Gated on the `insights` module.                                                                                           |
-| `get_nutrients`             | Without an argument, the presence overview per logged nutrient code; with one, that code's per-day summed series plus its EFSA reference. Gated on the opt-in `nutrients` module.                                                                                                              |
+| `get_nutrients`             | Without an argument, the presence overview per logged nutrient code; with one, that code's per-day summed series (only days with logged data; a missing day is not zero) plus its EFSA reference. Gated on the opt-in `nutrients` module.                                                      |
 | `search`                    | Free-text search over the user's record: metric domains, medications, lab analytes, and the clinical records (visits including procedures, conditions, documents, vaccinations). Ranked, deterministic, record results capped at 50. Returns `{ results: [{ id, title, url }], nextCursor? }`. |
 | `fetch`                     | Hydrate one record by the id `search` returned (`metric:weight`, `med:<id>`, `lab:LDL`, `visit:<id>`, `condition:<id>`, `document:<id>`, `vaccination:<id>`). Returns `{ id, title, text, url, metadata }` with a citation deep-link; clinical records carry their one-hop links.              |
 
@@ -185,7 +185,7 @@ The v1.25 clinical-signals set — **grip strength**, **pain (0–10 NRS)**,
 **waist circumference**, and **waist-to-height ratio** — is reachable
 through the rollup-backed reads `get_metric_baseline`, `compare_metric`,
 and `detect_changepoints` (pass the signal name, e.g. `grip strength` or
-`waist-to-height ratio`), and through `search` → `fetch` (`search`
+`waist-to-height ratio`), and through `search` then `fetch` (`search`
 surfaces a signal only when the user has recorded it; `fetch metric:<KEY>`
 hydrates it). Each carries its unit and population reference band from the
 single signal registry; absence is the usual `{ present: false }`. They
@@ -199,7 +199,7 @@ The **longevity lab panel** (ApoB, Lp(a), hs-CRP, HbA1c, fasting glucose,
 fasting insulin, eGFR, GGT, ferritin, omega-3 index) is reached like any
 other biomarker: `get_labs` (latest per analyte or, with `history:true`, a
 paginated trajectory), the `healthlog://lab/{analyte}` resource template,
-and `search` → `fetch` (`lab:<analyte>`). Reference bounds come from the
+and `search` then `fetch` (`lab:<analyte>`). Reference bounds come from the
 curated biomarker catalogue.
 
 **Off the MCP surface by construction.** The PHQ-9 / GAD-7 mental-health
@@ -294,10 +294,10 @@ credential. It only admits the in-process write tools below.
 ### Write tools
 
 Registered only for a write-scoped session. The remote `/mcp` wire is
-stateless (no server→client elicitation), so each write tool uses an
-explicit **confirm-flag preview→commit** handshake instead:
+stateless (no server > client elicitation), so each write tool uses an
+explicit **confirm-flag preview > commit** handshake instead:
 
-- **`confirm:false`** (default) → nothing is written. The tool returns
+- **`confirm:false`** (default) > nothing is written. The tool returns
   the exact normalized record it _would_ write, plus
   `requiresConfirmation:true` and an instruction to confirm the value
   with the user and re-call with `confirm:true` and the **same**
@@ -307,7 +307,7 @@ explicit **confirm-flag preview→commit** handshake instead:
   return — so a preview and its commit never disagree. The `measuredAt`
   instant is bounded exactly like the manual route (no future beyond a
   5-minute skew, nothing before 1900).
-- **`confirm:true`** → the write executes. The idempotency derived from
+- **`confirm:true`** > the write executes. The idempotency derived from
   `idempotencyKey` makes a retried call a safe no-op
   (`alreadyLogged:true`) rather than a duplicate.
 

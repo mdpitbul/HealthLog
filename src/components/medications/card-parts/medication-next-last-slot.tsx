@@ -1,4 +1,6 @@
+import { cn } from "@/lib/utils";
 import { useTranslations } from "@/lib/i18n/context";
+import { isoWeekdayOf, weekdayName } from "@/lib/i18n/weekdays";
 
 /**
  * Shared "next / last intake" middle slot for the medication cards.
@@ -17,7 +19,8 @@ import { useTranslations } from "@/lib/i18n/context";
  * This part fixes the order (next then last), the colour
  * (`text-muted-foreground` on both lines), the spacing (`space-y-3.5`), and
  * the gating (the caller only passes `next` when it should render, and the
- * placeholder branch is gone). The reserved `min-h-[2.75rem]` keeps a card
+ * placeholder branch is gone). The reserved `min-h-[3.375rem]` (two 20 px
+ * lines plus the 14 px between them) keeps a card
  * whose last-dose line is absent the same vertical footprint as a sibling
  * that renders both lines, so the dose rows line up across the grid.
  *
@@ -44,16 +47,23 @@ interface MedicationNextLastSlotProps {
   next: React.ReactNode | null;
   /** The last-intake line content, or null when the med has never been taken. */
   last: React.ReactNode | null;
+  /**
+   * Hold the height of both rows whether or not both are shown, so the cards
+   * of a grid row keep their bars on one line. Off for an inactive
+   * medication, which shows the one row it has and nothing under it.
+   */
+  reserve?: boolean;
 }
 
 export function MedicationNextLastSlot({
   next,
   last,
+  reserve = true,
 }: MedicationNextLastSlotProps) {
   const { t } = useTranslations();
 
   return (
-    <div className="min-h-[2.75rem] space-y-3.5 text-sm">
+    <div className={cn(reserve && "min-h-[3.375rem]", "space-y-3.5 text-sm")}>
       {next && (
         <div className="text-muted-foreground flex items-baseline justify-between gap-3">
           <span className="min-w-0 flex-shrink truncate font-medium">
@@ -74,16 +84,6 @@ export function MedicationNextLastSlot({
   );
 }
 
-const WEEKDAY_KEYS = [
-  "medications.daysSun",
-  "medications.daysMon",
-  "medications.daysTue",
-  "medications.daysWed",
-  "medications.daysThu",
-  "medications.daysFri",
-  "medications.daysSat",
-] as const;
-
 /**
  * Single weekday-label helper shared by both medication cards. Before this
  * the generic card used the `medications.weekday{Monday…}` (full-name) key
@@ -96,6 +96,7 @@ const WEEKDAY_KEYS = [
  * 6 = Saturday) to its localised abbreviated weekday name.
  */
 export function useWeekdayLabel(): (dayIndex: number) => string {
-  const { t } = useTranslations();
-  return (dayIndex: number) => t(WEEKDAY_KEYS[dayIndex]);
+  const { locale } = useTranslations();
+  return (dayIndex: number) =>
+    weekdayName(locale, isoWeekdayOf(dayIndex), "short");
 }

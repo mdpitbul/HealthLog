@@ -37,11 +37,11 @@ This installs the app and its database together, exactly as the project's
 
 1. Install **Compose Manager** from Community Applications (search "Compose
    Manager", by dcflachs).
-2. **Settings → Docker → Compose Manager → Add New Stack**, name it `healthlog`.
+2. **Settings > Docker > Compose Manager > Add New Stack**, name it `healthlog`.
 3. Paste the project
    [`docker-compose.yml`](https://github.com/MBombeck/HealthLog/blob/main/docker-compose.yml)
    into the stack's compose file.
-4. Edit the stack's `.env` (the "Edit Stack → env" field) and set:
+4. Edit the stack's `.env` (the "Edit Stack > env" field) and set:
 
    ```env
    POSTGRES_PASSWORD=<your openssl rand -hex 32>
@@ -76,8 +76,10 @@ then add HealthLog pointed at it.
 
 1. In **Apps** (Community Applications), search for a **PostgreSQL** container
    (for example jj9987's `postgresql`). Install version 18; an existing 16
-   works too. Moving a 16 to 18 later is a dump and restore, see
-   [Moving to a newer Postgres major](../ops/postgres-major-upgrade.md#by-hand).
+   works too, and so does 19. Do not go past the PostgreSQL client major in
+   the HealthLog image (19 today): the app cannot dump a newer server, and
+   then refuses to migrate. Moving a 16 to 18 later is a dump and restore, see
+   [Moving to a newer Postgres major](../ops/postgres-major-upgrade.md#the-highest-server-major-this-image-supports).
 2. Set:
    - `POSTGRES_USER` = `healthlog`
    - `POSTGRES_PASSWORD` = your generated password
@@ -91,7 +93,7 @@ then add HealthLog pointed at it.
 
 The template lives at
 [`docs/self-hosting/unraid/healthlog.xml`](unraid/healthlog.xml). Add it via
-**Docker → Add Container → Template** and paste the raw URL, or copy it into
+**Docker > Add Container > Template** and paste the raw URL, or copy it into
 `/boot/config/plugins/dockerMan/templates-user/` and pick it from the template
 dropdown.
 

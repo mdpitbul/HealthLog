@@ -75,7 +75,7 @@ import { CUMULATIVE_HK_TYPES } from "./apple-health-mapping";
  * (used by the measurements route + nightly drain + chart). This
  * array is the same membership in stable alphabetical order so
  * downstream consumers (analytics route, exports) can iterate
- * deterministically. The W10 reconcile pass collapses the previously
+ * deterministically. The reconcile pass collapses the previously
  * duplicated literal to a single derivation so adding a sixth type
  * in `apple-health-mapping.ts` automatically flows through every
  * cumulative-day-sum consumer.
@@ -122,6 +122,11 @@ export function cumulativeMetricKey(
     case "ACTIVITY_STEPS":
       return "steps";
     case "ACTIVE_ENERGY_BURNED":
+    // Resting energy rides the active-energy ladder: Garmin and Apple Health
+    // both write a day total for it, and Garmin Connect copies its own into
+    // Apple Health, so without a ladder a day read added the two. One ladder
+    // also keeps a day's resting and active energy from the same source.
+    case "BASAL_ENERGY_BURNED":
       return "activeEnergy";
     case "WALKING_RUNNING_DISTANCE":
       return "walkingRunningDistance";

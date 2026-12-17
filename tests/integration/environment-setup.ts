@@ -1,7 +1,8 @@
-import { afterEach, beforeEach, inject, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, inject, vi } from "vitest";
 
 import { quarantineEntryFor } from "../quarantine/quarantine";
 import { watchSwallowedMockErrors } from "../support/swallowed-mock-errors";
+import { readSchemaEntries, schemaDrift } from "./schema-fingerprint";
 import { prepareWorkerDatabase } from "./worker-database";
 
 // Each worker runs against its own clone of the migrated template (see
@@ -41,6 +42,31 @@ afterEach(async () => {
   checkSwallowedMockErrors();
 });
 
+/**
+ * A file leaves the worker's schema as it found it (`schema-fingerprint.ts`).
+ * Registered here, before the file's own hooks, so this `afterAll` runs after
+ * the file's own clean-up.
+ */
+let schemaAtStart: string[] = [];
+beforeAll(async () => {
+  schemaAtStart = await readSchemaEntries(process.env.DATABASE_URL ?? "");
+});
+afterAll(async () => {
+  const { added, removed } = schemaDrift(
+    schemaAtStart,
+    await readSchemaEntries(process.env.DATABASE_URL ?? ""),
+  );
+  if (added.length > 0 || removed.length > 0) {
+    throw new Error(
+      [
+        "This file changed the schema of the worker database and left it changed; the next file in the worker inherits it. Put the head schema back in an afterAll or finally.",
+        ...added.map((e) => `  left behind: ${e}`),
+        ...removed.map((e) => `  missing:     ${e}`),
+      ].join("\n"),
+    );
+  }
+});
+
 /** The flaky-test quarantine, as in the unit setup (`vitest.setup.ts`). */
 beforeEach((context) => {
   const entry = quarantineEntryFor(context.task);
@@ -74,27 +100,6 @@ vi.mock("next/headers", async () => {
       delete: (name: string) => {
         cookieJar.delete(name);
       },
-    })),
-  };
-});
-
-/**
- * The same pin the unit setup applies (see `vitest.setup.ts`): the Fitbit
- * suites run before the Web API turndown, whatever the real date, and a test
- * about the turndown flips `isFitbitRetired` itself. The factory imports the
- * module lazily, so nothing of the application loads before DATABASE_URL is
- * bridged above.
- */
-vi.mock("@/lib/fitbit/retirement", async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import("@/lib/fitbit/retirement")>();
-  const isFitbitRetired = vi.fn((_now?: Date) => false);
-  return {
-    ...actual,
-    isFitbitRetired,
-    fitbitRetirement: vi.fn((now?: Date) => ({
-      ...actual.fitbitRetirement(now),
-      ended: isFitbitRetired(now),
     })),
   };
 });

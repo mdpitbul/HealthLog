@@ -66,7 +66,10 @@ vi.mock("@/hooks/use-auth", () => ({
 
 import { I18nProvider } from "@/lib/i18n/context";
 import { SettingsSectionFrame } from "./section-frame-harness";
-import { MedicationsSection } from "../medications-section";
+import {
+  MedicationsSection,
+  clearSubmittedDraft,
+} from "../medications-section";
 import { primeLocales } from "@/__tests__/helpers/prime-locales";
 
 primeLocales("de");
@@ -102,9 +105,8 @@ describe("<MedicationsSection> — SSR smoke", () => {
     const html = render("de");
     // The order card shares its title with the Labs order card.
     expect(html).toContain(">Reihenfolge<");
-    expect(html).toContain(
-      "Wähle, ob deine Medikamente als Karten oder als Tabelle angezeigt werden.",
-    );
+    // The cards carry no subtitle.
+    expect(html).not.toContain('data-slot="settings-card-description"');
   });
 
   it("hosts the view toggle bound to the persisted layout (cards pressed)", () => {
@@ -144,6 +146,39 @@ describe("<MedicationsSection> — SSR smoke", () => {
     expect(html).not.toContain("Globally excluded injection sites");
   });
 
+  it("shows the grouping card, and its open-mode control only while grouping is on", () => {
+    const flat = render();
+    expect(flat).toContain('id="medications-groups"');
+    expect(flat).not.toContain('data-slot="medications-groups-open"');
+
+    queryState.layout = {
+      version: 1,
+      view: "cards",
+      order: [],
+      groupBy: "category",
+      groupsOpen: "expanded",
+    };
+    const grouped = render("de");
+    expect(grouped).toContain('data-slot="medications-groups-open"');
+  });
+
+  it("renders the category order card when grouping is on", () => {
+    queryState.layout = {
+      version: 1,
+      view: "cards",
+      order: [],
+      groupBy: "category",
+      groupsOpen: "expanded",
+      categoryOrder: [],
+    };
+    const html = render("de");
+    expect(html).toContain('id="medications-category-order"');
+    expect(html).toContain('data-slot="medications-category-order-editor"');
+    // A clean draft shows no Save or Cancel button.
+    expect(html).not.toContain(">Speichern<");
+    expect(html).not.toContain(">Abbrechen<");
+  });
+
   it("feeds the editor the saved order (active block re-sorted by layout.order)", () => {
     // Alphabetical default would put Aspirin first; the saved order pins
     // Ramipril to the top — the editor must open showing exactly what
@@ -151,5 +186,17 @@ describe("<MedicationsSection> — SSR smoke", () => {
     queryState.layout = { version: 1, view: "cards", order: ["a1", "a2"] };
     const html = render();
     expect(html.indexOf("Ramipril")).toBeLessThan(html.indexOf("Aspirin"));
+  });
+});
+
+describe("clearSubmittedDraft", () => {
+  it("clears the draft that was saved, but keeps edits made while the save was in flight", () => {
+    const saved = ["BLOOD_PRESSURE", "PAIN_RELIEF"];
+    const editedDuringSave = ["PAIN_RELIEF", "BLOOD_PRESSURE"];
+
+    expect(clearSubmittedDraft(saved, saved)).toBeNull();
+    expect(clearSubmittedDraft(editedDuringSave, saved)).toEqual(
+      editedDuringSave,
+    );
   });
 });

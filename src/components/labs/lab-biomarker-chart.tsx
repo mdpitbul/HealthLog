@@ -22,7 +22,7 @@ import {
   useFormatters,
   useTranslations,
 } from "@/lib/i18n/context";
-import { dateOnlyKey, isNoonUtcAnchor } from "@/lib/tz/date-only";
+import { isLabDateOnly, labReadingDay } from "@/lib/labs/reading-day";
 
 import { RichChartTooltip, type RichTooltipRow } from "../charts/chart-tooltip";
 import {
@@ -30,9 +30,9 @@ import {
   OPEN_DAY_LINE,
   useChartDayLinks,
 } from "../day/chart-day-links";
-import { dateKeyOfInstant } from "../day/day-url";
 import type { LabResultDto } from "./types";
 import { useLabNumber } from "./use-lab-format";
+import { labSourceLabel } from "./lab-source-line";
 import { Segmented } from "@/components/ui/segmented";
 import { ChartEmptyState } from "@/components/charts/chart-empty-state";
 
@@ -66,6 +66,14 @@ const RANGE_DAYS = [
 
 type RangeKey = (typeof RANGE_DAYS)[number]["key"];
 
+/** The day ranges read as every chart's range control does ("30T"). */
+const RANGE_LABEL_KEY: Record<RangeKey, string> = {
+  "30": "charts.days30Label",
+  "90": "charts.days90Label",
+  "365": "labs.chart.range.365",
+  all: "labs.chart.range.all",
+};
+
 interface ChartPoint {
   /** The reading's id, to find the one before it for the day's focus. */
   id: string;
@@ -78,6 +86,8 @@ interface ChartPoint {
   sourceReferenceText: string | null;
   /** What the report printed, for a converted reading; sets its precision. */
   sourceValue: number | null;
+  /** How the reading reached the record (`LabResult.source`). */
+  source: string;
 }
 
 /** The source window drawn as the second band, resolved from the readings in view. */
@@ -110,23 +120,18 @@ export function LabBiomarkerChart({
   const { t } = useTranslations();
   const labNumber = useLabNumber();
   const fmt = useFormatters();
-  // A reading from a report that states only its date is stored at noon UTC
-  // and is dated by that calendar date; one typed with its time of day is
-  // dated in the reader's zone (the rule `useLabDate` applies to the lists).
+  // A reading from a report that states only its date is dated by that
+  // calendar date; one typed with its time of day is dated in the reader's
+  // zone (`isLabDateOnly`, the rule `useLabDate` applies to the lists).
   const labShortDate = (value: number | string) => {
     const instant = new Date(value);
-    return isNoonUtcAnchor(instant)
+    return isLabDateOnly(instant)
       ? fmt.dateShortSmartCalendar(instant)
       : fmt.dateShortSmart(instant);
   };
   const [range, setRange] = useState<RangeKey>("365");
   const timeZone = useDisplayTimezone();
-  const dayOf = (timestamp: number) => {
-    const instant = new Date(timestamp);
-    return isNoonUtcAnchor(instant)
-      ? dateOnlyKey(instant)
-      : dateKeyOfInstant(instant, timeZone);
-  };
+  const dayOf = (timestamp: number) => labReadingDay(timestamp, timeZone);
   // Capture "now" once at mount so the recency filter stays pure across
   // re-renders (an inline `Date.now()` in render is impure).
   const [nowMs] = useState(() => Date.now());
@@ -157,6 +162,7 @@ export function LabBiomarkerChart({
       referenceOrigin: r.referenceOrigin,
       sourceReferenceText: r.sourceReferenceText,
       sourceValue: r.sourceValue,
+      source: r.source,
     }));
   }, [readings, range, nowMs]);
 
@@ -257,7 +263,7 @@ export function LabBiomarkerChart({
           size="sm"
           options={RANGE_DAYS.map((r) => ({
             value: r.key,
-            label: t(`labs.chart.range.${r.key}`),
+            label: t(RANGE_LABEL_KEY[r.key]),
           }))}
           value={range}
           onChange={setRange}
@@ -385,6 +391,7 @@ export function LabBiomarkerChart({
                         name: t("labs.chart.valueLabel"),
                         value: `${labNumber(point.value, point.sourceValue)} ${unit}`,
                         color: primary,
+                        delta: labSourceLabel(point.source, t) ?? undefined,
                       },
                     ];
                     // Name the window THIS reading was judged against. Two

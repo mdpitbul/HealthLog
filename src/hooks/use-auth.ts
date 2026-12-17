@@ -21,6 +21,10 @@ import type {
 import { isTimeFormatPreference, storeTimeFormat } from "@/lib/time-format";
 import { isDateFormatPreference, storeDateFormat } from "@/lib/date-format";
 import { storeTimezone } from "@/lib/timezone-mirror";
+import {
+  isMedicineRegistryChoice,
+  type MedicineRegistryChoice,
+} from "@/lib/medications/leaflet-registries";
 import type { ModuleKey } from "@/lib/modules/registry";
 import type { AiCapabilities } from "@/lib/ai/capabilities/types";
 import type { CoachReasoningState } from "@/lib/ai/reasoning/resolve";
@@ -42,6 +46,7 @@ import {
 } from "@/lib/query-keys/record-session-transition";
 import type { AccountAccess } from "@/lib/sharing/account-access-view";
 import { parseAccountAccess } from "@/lib/sharing/account-access-parse";
+import { readMeEmergency, type MeEmergency } from "@/lib/auth/me-emergency";
 
 /**
  * v1.36.0 — an account with no sharing at all. The shape `fetchMe` falls back
@@ -67,6 +72,14 @@ export type AuthTourProgress = TourProgress;
 export interface AuthUser {
   id: string;
   username: string;
+  /**
+   * Set only on the account the root layout wrote into the page
+   * (`src/lib/auth/account-seed.ts`): the identity, insurance and saved-report
+   * fields are `null` there because they were withheld, not because they are
+   * unset. Gone once the shell's own `/api/auth/me` read lands. Read it
+   * through `useAuth().profileLoaded`.
+   */
+  accountSeed?: true;
   /**
    * When the account was created (ISO). Absent from an older server image,
    * which every reader treats as an established account.
@@ -108,13 +121,13 @@ export interface AuthUser {
   onboarding?: OnboardingStateDto | null;
   /**
    * v1.18.6 — ISO timestamp of the one-time medical-disclaimer
-   * acknowledgment, or null when never acknowledged. The onboarding welcome
-   * step gates "Get started" on a non-null value for a fresh account.
-   * Optional in the type so a stale /me payload (older server image without
-   * the field) and existing test fixtures coerce to "never acknowledged"
-   * rather than failing the shape.
+   * acknowledgment, or null when never acknowledged; the welcome step gates
+   * "Get started" on it. Optional so an older payload and test fixtures
+   * coerce to "never acknowledged" rather than failing the shape.
    */
   disclaimerAcknowledgedAt?: string | null;
+  /** Second-factor policy: `grace` until `dueAt` shows the prompt; may be absent. */
+  mfaEnrollment?: { state: string; dueAt: string | null };
   /**
    * The disclaimer version that acknowledgment was given for. The welcome
    * gate compares it against the current `DISCLAIMER_VERSION` so a revised
@@ -154,6 +167,18 @@ export interface AuthUser {
    */
   dateFormat: DateFormatPreference;
   /**
+   * #1430 — which official medicine registry the "Find leaflet" link opens,
+   * or `NONE`. Independent of the interface language; settled once by the
+   * server. Coerced to `NONE` against a stale /me payload.
+   */
+  medicineRegistry: MedicineRegistryChoice;
+  /**
+   * #1113 — whether the sidebar and the More sheet show their counts (off: no
+   * count, no `/api/nav/counts` read). `true` against a stale /me payload.
+   */
+  showNavCounts: boolean;
+  dismissedHints?: string[]; // closed hints, read via `useDismissedHints`
+  /**
    * v1.4.47 — the signed-in person's own stored Coach opt-out. It is
    * the value the Activate-Coach switch and the module toggle edit, and
    * nothing else should read it: it belongs to the account, not to the
@@ -173,16 +198,16 @@ export interface AuthUser {
   /**
    * v1.7.0 — optional patient-identity fields used by the health-record
    * export (PDF cover + FHIR Patient). All optional; `insuranceNumber`
-   * is the German KVNR, decrypted server-side for the form prefill.
+   * is decrypted server-side for the form prefill.
    */
   fullName: string | null;
   insurerName: string | null;
-  /**
-   * v1.8.6 — optional German insurer institution number (IKNR, 9 digits).
-   * Surfaced on the FHIR `Coverage` resource's payor Organization.
-   */
+  /** German insurer institution number (IKNR) for the FHIR Coverage payor. */
   insurerIkNumber: string | null;
   insuranceNumber: string | null;
+  /** ISO 3166-1 alpha-2; DE for a number stored without one. */
+  insuranceNumberCountry: string | null;
+  insuranceGroupNumber: string | null;
   /**
    * Practice / clinic name from the last health-record export, so the export
    * panel opens pre-filled instead of asking for it again every month. The
@@ -254,6 +279,7 @@ export interface AuthUser {
    * against a payload that does not carry a well-formed block.
    */
   ai?: AiCapabilities | null;
+  emergencyCard?: MeEmergency | null;
   /**
    * v1.41 — the Coach's thinking depth, resolved on the server: the level a
    * turn runs at, the person's own pick, the highest option the operator
@@ -298,6 +324,20 @@ export interface AuthUser {
    * safe.
    */
   recordSession?: { epoch: number; scope: string | null } | null;
+  /**
+   * The push block. The web reads one thing of it: the operator's answer to
+   * the relay question (`push.relay.operatorDecision`, `canDecide`) and the
+   * relay's documents the question links, for `PushRelayQuestion`. The rest
+   * is the native app's.
+   */
+  push?: {
+    relay?: {
+      operatorDecision?: "undecided" | "on" | "off";
+      canDecide?: boolean;
+      termsUrl?: string | null;
+      privacyUrl?: string | null;
+    } | null;
+  } | null;
 }
 
 /**
@@ -370,7 +410,7 @@ export function isAuthVerdictUnknown(error: unknown): boolean {
  */
 const SUPERSEDED_ME_RETRIES = 3;
 
-type MePayload = Partial<AuthUser> & {
+export type MePayload = Partial<AuthUser> & {
   id: string;
   username: string;
   role: string;
@@ -403,6 +443,22 @@ async function getCurrentMe(): Promise<MePayload> {
 }
 
 export async function fetchMe(): Promise<AuthUser> {
+  return adoptMePayload(await getCurrentMe());
+}
+
+/**
+ * Turn a `/api/auth/me` payload into the cached account, and (in the browser)
+ * act on it: mirror the display preferences, adopt the record-session
+ * context, set the cache scope and release a held transition.
+ *
+ * `apply: false` is the server render's form (`AuthMeSeed`): the same account
+ * value, with none of the browser-side effects, which would otherwise write
+ * module state shared by every request the server renders.
+ */
+export function adoptMePayload(
+  data: MePayload,
+  { apply = true }: { apply?: boolean } = {},
+): AuthUser {
   // v1.16.4 — routed through the typed wrapper; a non-OK /me (401)
   // throws `ApiError`, which `useAuth` treats as "not authenticated"
   // exactly like the old hand-rolled throw.
@@ -410,7 +466,6 @@ export async function fetchMe(): Promise<AuthUser> {
   // v1.4.47 — coerce `disableCoach` against `undefined` so a stale
   // /me payload from a partial-deploy rollback (older server image
   // without the field) keeps the Coach surface visible by default.
-  const data = await getCurrentMe();
   // Hour-cycle preference: coerce against a stale /me payload, then mirror
   // into localStorage so `useFormatters()` and the legacy format helpers
   // (which cannot reach the query cache) render the same clock.
@@ -419,7 +474,7 @@ export async function fetchMe(): Promise<AuthUser> {
   )
     ? data.timeFormat
     : "AUTO";
-  storeTimeFormat(timeFormat);
+  if (apply) storeTimeFormat(timeFormat);
   // Date-order preference: coerce against a stale /me payload, then mirror
   // into localStorage so `useFormatters()` and the `<DateField>` primitive
   // (which cannot reach the query cache) render the same field order.
@@ -428,15 +483,17 @@ export async function fetchMe(): Promise<AuthUser> {
   )
     ? data.dateFormat
     : "AUTO";
-  storeDateFormat(dateFormat);
+  if (apply) storeDateFormat(dateFormat);
   // Profile timezone (issue #490): mirror into localStorage so
   // `useFormatters()` and the legacy format helpers render timestamps in
   // the user's zone. `storeTimezone` validates the IANA name and CLEARS
   // the mirror on garbage, so a poison value falls back to Berlin instead
   // of reaching `Intl.DateTimeFormat` (RangeError).
-  storeTimezone(typeof data.timezone === "string" ? data.timezone : "");
+  if (apply) {
+    storeTimezone(typeof data.timezone === "string" ? data.timezone : "");
+  }
   // A confirmed session: refresh the non-sensitive offline-relaunch marker.
-  storeWasAuthenticated();
+  if (apply) storeWasAuthenticated();
   // v1.36.0 — the record this browser is reading, straight from the server's
   // resolved answer. This is the correcting write for the cache-scope mirror:
   // whatever the switch flow stamped before its reload, the block is what the
@@ -448,22 +505,24 @@ export async function fetchMe(): Promise<AuthUser> {
   // the shell back on screen with every subsequent request still asserting
   // `bootstrap`. Adoption first means a released hold is always released onto
   // a context the next request can prove.
-  adoptRecordFenceState(data.recordSession);
   const { accountAccess, status: accountAccessStatus } =
     resolveAccountAccess(data);
-  if (accountAccessStatus === "invalid") {
-    setRefusedRecordScope();
-  } else {
-    setRecordScope(accountAccess.active?.accountId ?? null);
-  }
-  // A cross-tab switch holds the shell until this server-resolved payload
-  // confirms the record the transition committed. The malformed branch has
-  // already installed its refusal sentinel, so it may release only into the
-  // refusal door rather than being mistaken for the caller's own record.
-  if (accountAccessStatus === "invalid") {
-    settleRefusedRecordSessionTransition();
-  } else {
-    settleRecordSessionTransition(accountAccess.active?.accountId ?? null);
+  if (apply) {
+    adoptRecordFenceState(data.recordSession);
+    if (accountAccessStatus === "invalid") {
+      setRefusedRecordScope();
+    } else {
+      setRecordScope(accountAccess.active?.accountId ?? null);
+    }
+    // A cross-tab switch holds the shell until this server-resolved payload
+    // confirms the record the transition committed. The malformed branch has
+    // already installed its refusal sentinel, so it may release only into the
+    // refusal door rather than being mistaken for the caller's own record.
+    if (accountAccessStatus === "invalid") {
+      settleRefusedRecordSessionTransition();
+    } else {
+      settleRecordSessionTransition(accountAccess.active?.accountId ?? null);
+    }
   }
   return {
     ...(data as AuthUser),
@@ -480,6 +539,12 @@ export async function fetchMe(): Promise<AuthUser> {
     unitPreference: data.unitPreference === "imperial" ? "imperial" : "metric",
     timeFormat,
     dateFormat,
+    medicineRegistry: isMedicineRegistryChoice(data.medicineRegistry)
+      ? data.medicineRegistry
+      : "NONE",
+    // #1113 — on unless the payload says off, so a stale payload keeps the
+    // counts the way they were before the switch existed.
+    showNavCounts: data.showNavCounts !== false,
     // v1.15.0 — coerce against a stale /me payload so the cycle nav entry
     // stays hidden by default when the field is absent.
     cycleTrackingEnabled: data.cycleTrackingEnabled === true,
@@ -515,6 +580,7 @@ export async function fetchMe(): Promise<AuthUser> {
       typeof data.ai.provider === "object"
         ? data.ai
         : null,
+    emergencyCard: readMeEmergency(data.emergencyCard),
     // v1.41 — an older server image publishes no reasoning block; null, which
     // the hook reads as "not available here".
     coachReasoning:
@@ -548,6 +614,16 @@ function resolveAccountAccess(value: object): {
   return accountAccess
     ? { accountAccess, status: "valid" }
     : { accountAccess: NO_ACCOUNT_ACCESS, status: "invalid" };
+}
+
+/**
+ * Whether `user` is the full `/api/auth/me` payload rather than the
+ * server-rendered seed (`src/lib/auth/account-seed.ts`), which writes the
+ * identity, insurance and saved-report fields as `null` because it withholds
+ * them. Read a withheld field only once this is true.
+ */
+export function isFullAccount(user: AuthUser | null): user is AuthUser {
+  return user !== null && user.accountSeed !== true;
 }
 
 export function useAuth() {
@@ -585,6 +661,14 @@ export function useAuth() {
     user,
     isLoading: query.isLoading,
     isAuthenticated,
+    /**
+     * True once `user` is the full `/api/auth/me` payload rather than the
+     * server-rendered seed, which withholds the identity, insurance and
+     * saved-report fields (`ACCOUNT_SEED_WITHHELD`). A reader of one of those
+     * fields waits for this before it seeds a form or draws a conclusion
+     * from a `null`: in the seed, `null` means "not sent", not "not set".
+     */
+    profileLoaded: isFullAccount(user),
     /**
      * True while the session question is genuinely unanswered — the auth
      * probe failed at the transport level (or 5xx) and no cached `/me`

@@ -32,7 +32,7 @@ import {
  *      `medications.treatmentClassGlp1` string into the slot.
  *   3. Take-now status pill — when the current time is inside a
  *      configured schedule window and `lastTakenAt` is null/older, both
- *      cards render the `medications.takeNow` localised text.
+ *      cards render the due state (`medications.dose.state.due`).
  *   4. Primary actions row — exactly two buttons (Eingenommen /
  *      Übersprungen).
  *   5. Purple dose accent — both cards render
@@ -62,7 +62,39 @@ function render(
 // v1.16.8 — the cards read ONE batched summary key and `select` their
 // own row, so seeding merges into the shared array instead of writing a
 // per-medication key.
-function seedCompliance(client: QueryClient, medId: string) {
+/** The server's resolved open dose: due now (the frozen clock, 12:00Z). */
+const DOSE = {
+  status: "on_time_window",
+  targetAt: "2026-06-02T12:00:00.000Z",
+  state: "due",
+  takenLate: false,
+  dueAt: "2026-06-02T11:00:00.000Z",
+  overdueSince: "2026-06-02T13:00:00.000Z",
+  missedAfter: "2026-06-02T16:00:00.000Z",
+  lateTakeCounts: true,
+};
+const DUE_DISPLAY = {
+  shortDays: 7,
+  longDays: 30,
+  expectedShort: 7,
+  expectedLong: 30,
+  minStableDoses: 4,
+  short: { rate: 100, taken: 7, expected: 7, missed: 0, streak: 7 },
+  long: { rate: 100, taken: 30, expected: 30, missed: 0 },
+  currentCycle: {
+    state: "due",
+    nextDueAt: DOSE.targetAt,
+    graceUntil: DOSE.overdueSince,
+    hasClosedCycles: true,
+  },
+  currentDose: DOSE,
+};
+
+function seedCompliance(
+  client: QueryClient,
+  medId: string,
+  complianceDisplay?: typeof DUE_DISPLAY,
+) {
   const key = ["medications", "compliance-summary"];
   const existing =
     (client.getQueryData(key) as Array<{ medicationId: string }>) ?? [];
@@ -72,6 +104,7 @@ function seedCompliance(client: QueryClient, medId: string) {
       medicationId: medId,
       compliance7: { rate: 90, streak: 0, totalExpected: 7, taken: 6 },
       compliance30: { rate: 88 },
+      ...(complianceDisplay && { applicable: true, complianceDisplay }),
     },
   ]);
 }
@@ -234,18 +267,18 @@ describe("medication card symmetry — Ramipril vs Mounjaro", () => {
       client,
     );
 
-    // Ramipril → BLOOD_PRESSURE → "Blood Pressure".
-    expect(ramiprilHtml).toContain("Blood Pressure");
+    // Ramipril → BLOOD_PRESSURE → "Blood pressure".
+    expect(ramiprilHtml).toContain("Blood pressure");
     // Mounjaro → HORMONE → "Hormones".  The card must NOT hard-code
     // the treatment-class label into the slot any more.
     expect(mounjaroHtml).toContain("Hormones");
     expect(mounjaroHtml).not.toContain("GLP-1 injection");
   });
 
-  it("both cards render the take-now pill when inside the current schedule window", () => {
+  it("both cards render the take-now pill for the server's due dose", () => {
     const client = makeClient();
-    seedCompliance(client, ramipril.id);
-    seedCompliance(client, mounjaro.id);
+    seedCompliance(client, ramipril.id, DUE_DISPLAY);
+    seedCompliance(client, mounjaro.id, DUE_DISPLAY);
     seedGlp1Details(client, mounjaro.id);
 
     const ramiprilHtml = render(
@@ -266,7 +299,7 @@ describe("medication card symmetry — Ramipril vs Mounjaro", () => {
     );
 
     for (const html of [ramiprilHtml, mounjaroHtml]) {
-      expect(html).toContain("Take now");
+      expect(html).toContain('data-state="due"');
       // Coloured-pill contract — the in_window pill class carries
       // the success token, not the warning token.
       expect(html).toContain("text-success");
@@ -297,11 +330,13 @@ describe("medication card symmetry — Ramipril vs Mounjaro", () => {
     );
 
     for (const html of [ramiprilHtml, mounjaroHtml]) {
-      // Taken / Skipped — and no third in-row button.  We assert the
-      // primary-actions buttons via icon class names since those
-      // surface on both cards.
-      expect(html).toContain("lucide-check");
-      expect(html).toContain("lucide-skip-forward");
+      // Taken / Skipped through the shared pair, and no third button in it.
+      const pair = html.slice(html.indexOf('data-slot="action-pair"'));
+      expect(pair).toContain('data-slot="medication-intake-skip"');
+      expect(pair).toContain('data-slot="medication-intake-take"');
+      expect(
+        pair.slice(0, pair.indexOf("</div>")).match(/<button/g),
+      ).toHaveLength(2);
     }
     // The Stethoscope glyph is GLP-1-only; SSR doesn't open the
     // Radix Portal so even when wired the menu item is hidden from
@@ -434,7 +469,7 @@ describe("medication card symmetry — Ramipril vs Mounjaro", () => {
 
     for (const html of [ramiprilHtml, mounjaroHtml]) {
       // Identical reserved-height wrapper with identical spacing.
-      expect(html).toContain('class="min-h-[2.75rem] space-y-3.5 text-sm"');
+      expect(html).toContain('class="min-h-[3.375rem] space-y-3.5 text-sm"');
       // The slot's lines paint with the muted token on both cards — the
       // brighter `text-foreground/85` GLP-1 next-line is gone.
       expect(html).not.toContain("text-foreground/85");
@@ -444,7 +479,7 @@ describe("medication card symmetry — Ramipril vs Mounjaro", () => {
       // label-left / value-right row (`flex … justify-between`) so the
       // label and the time read as distinct columns rather than crammed
       // onto one run of text. Two such rows in the slot.
-      const slotStart = html.indexOf("min-h-[2.75rem]");
+      const slotStart = html.indexOf("min-h-[3.375rem]");
       const slot = html.slice(slotStart, slotStart + 1200);
       const rows =
         slot.match(
@@ -547,7 +582,7 @@ describe("medication card symmetry — Ramipril vs Mounjaro", () => {
       // Action row carries the bottom-pin.
       expect(html).toContain("mt-auto");
       // Reserved next/last slot is present on every type (constant height).
-      expect(html).toContain("min-h-[2.75rem] space-y-3.5 text-sm");
+      expect(html).toContain("min-h-[3.375rem] space-y-3.5 text-sm");
     }
 
     // The two cards left without compliance render the skeleton so their

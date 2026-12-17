@@ -147,7 +147,7 @@ export function AuditCPanel({
 
       {data.history.length > 0 ? (
         <div className="space-y-1">
-          <h4 className="text-muted-foreground text-xs font-medium tracking-wide uppercase">
+          <h4 className="text-muted-foreground text-xs font-medium">
             {t("records.life.auditC.history")}
           </h4>
           <ul className="divide-border divide-y text-sm">
@@ -230,7 +230,6 @@ export function AuditCPanel({
           type="button"
           size="sm"
           variant={data.offerDue ? "default" : "outline"}
-          className="min-h-11 sm:min-h-9"
           onClick={() => setOpen(true)}
           data-slot="audit-c-start"
         >

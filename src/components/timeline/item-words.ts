@@ -15,7 +15,9 @@ import { useMemo } from "react";
 
 import { encounterKindText } from "@/components/encounters/encounter-labels";
 import type { TimelineItem } from "@/lib/day/contract";
+import type { Locale } from "@/lib/i18n/config";
 import { useTranslations } from "@/lib/i18n/context";
+import { formatDose } from "@/lib/medications/format-dose";
 
 import {
   DOCUMENT_KIND_KEY,
@@ -81,9 +83,18 @@ export function visitKindWords(t: Translate, code: string): string | null {
 export function makeItemWords(
   t: Translate,
   tCount: TranslateCount,
+  locale: Locale,
 ): ItemWordsFn {
   return (item) => {
     switch (item.kind) {
+      case "medication":
+      case "course":
+      case "doseChange":
+        // A dose reads as the medication card prints it ("400 mg").
+        return {
+          label: item.label,
+          sub: item.sub ? formatDose(item.sub, t, locale) : null,
+        };
       case "lifeEvent":
         return {
           label: item.label,
@@ -94,6 +105,10 @@ export function makeItemWords(
         return { label: t("day.travel"), sub: null };
       case "cycle":
         return { label: t("nav.cycle"), sub: null };
+      case "pregnancy":
+        return { label: t("timeline.item.pregnancy"), sub: null };
+      case "postpartum":
+        return { label: t("timeline.item.postpartum"), sub: null };
       case "pause":
         return {
           label: t("day.event.paused", { label: item.label }),
@@ -107,6 +122,20 @@ export function makeItemWords(
           ? { label: item.label, sub: kind }
           : { label: kind ?? "", sub: null };
       }
+      case "treatmentSeries": {
+        // `sub` is "done/planned", or "done" for an open-ended series.
+        const [done, planned] = (item.sub ?? "").split("/").map(Number);
+        return {
+          label: item.label || t("treatmentSeries.untitled"),
+          sub: null,
+          tag:
+            Number.isInteger(done) && Number.isInteger(planned)
+              ? t("treatmentSeries.progress", { done, planned })
+              : Number.isInteger(done)
+                ? t("treatmentSeries.sessionsDoneCount", { count: done })
+                : null,
+        };
+      }
       case "labDay": {
         const count = Number(item.sub);
         // The label lists analyte names; the count is set apart from them.
@@ -116,6 +145,19 @@ export function makeItemWords(
           tag:
             Number.isInteger(count) && count > 0
               ? tCount("timeline.item.labValues", count)
+              : null,
+        };
+      }
+      case "seizureDay": {
+        const count = Number(item.sub);
+        // The label lists the day's types; a day of untyped seizures is
+        // named by the diary itself.
+        return {
+          label: item.label || t("nav.seizures"),
+          sub: null,
+          tag:
+            Number.isInteger(count) && count > 0
+              ? tCount("timeline.item.seizures", count)
               : null,
         };
       }
@@ -129,6 +171,15 @@ export function makeItemWords(
         return { label: item.label, sub: item.sub };
     }
   };
+}
+
+/** A dose of `item`'s medication, as {@link makeItemWords} words one. */
+export function doseText(
+  item: TimelineItem,
+  dose: string | null,
+  words: ItemWordsFn,
+): string | null {
+  return dose ? words({ ...item, kind: "doseChange", sub: dose }).sub : null;
 }
 
 /**
@@ -156,6 +207,6 @@ export function itemLine(
 
 /** {@link makeItemWords} with the bundle in hand. */
 export function useItemWords(): ItemWordsFn {
-  const { t, tCount } = useTranslations();
-  return useMemo(() => makeItemWords(t, tCount), [t, tCount]);
+  const { t, tCount, locale } = useTranslations();
+  return useMemo(() => makeItemWords(t, tCount, locale), [t, tCount, locale]);
 }

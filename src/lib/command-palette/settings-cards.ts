@@ -18,7 +18,10 @@ import type { ModuleKey } from "@/lib/modules/registry";
  * sections that are a single card, where the section entry is the card.
  */
 export interface SettingsCardEntry {
-  /** The settings section slug, or a `layout/<module>` sub-page. */
+  /**
+   * The settings section slug, or a module's page under it
+   * (`modules/<module>`, `layout/<module>`).
+   */
   section: string;
   anchor: string;
   /** i18n key of the card title, as the card itself renders it. */
@@ -36,6 +39,7 @@ export const SETTINGS_CARDS: ReadonlyArray<SettingsCardEntry> = [
     anchor: "display",
     titleKey: "settings.displayCard.title",
   },
+  { section: "account", anchor: "theme", titleKey: "nav.theme" },
   // ── Security ──
   {
     section: "security",
@@ -87,6 +91,16 @@ export const SETTINGS_CARDS: ReadonlyArray<SettingsCardEntry> = [
   },
   {
     section: "privacy",
+    anchor: "who-has-access",
+    titleKey: "settings.privacy.whoHasAccess.title",
+  },
+  {
+    section: "privacy",
+    anchor: "workout-routes",
+    titleKey: "settings.privacy.workoutRoutes.title",
+  },
+  {
+    section: "privacy",
     anchor: "stored-data",
     titleKey: "settings.privacy.stored.title",
   },
@@ -120,14 +134,18 @@ export const SETTINGS_CARDS: ReadonlyArray<SettingsCardEntry> = [
     anchor: "security-activity",
     titleKey: "settings.security.activityTitle",
   },
-  // ── Integrations: connections (wrapper ids) ──
+  // ── Integrations: the two lists, then each anchor opens that sheet ──
+  {
+    section: "integrations",
+    anchor: "sources",
+    titleKey: "settings.integrationList.sources",
+  },
   {
     section: "integrations",
     anchor: "withings",
     titleKey: "settings.withings",
   },
   { section: "integrations", anchor: "whoop", titleKey: "settings.whoop" },
-  { section: "integrations", anchor: "fitbit", titleKey: "settings.fitbit" },
   {
     section: "integrations",
     anchor: "google-health",
@@ -148,6 +166,11 @@ export const SETTINGS_CARDS: ReadonlyArray<SettingsCardEntry> = [
   },
   {
     section: "integrations",
+    anchor: "import-health-connect-remote",
+    titleKey: "settings.sections.export.import.healthConnectRemote.title",
+  },
+  {
+    section: "integrations",
     anchor: "garmin",
     titleKey: "settings.garmin",
   },
@@ -162,11 +185,6 @@ export const SETTINGS_CARDS: ReadonlyArray<SettingsCardEntry> = [
     section: "integrations",
     anchor: "channels",
     titleKey: "settings.sections.integrations.channelsHeading",
-  },
-  {
-    section: "integrations",
-    anchor: "delivery-status",
-    titleKey: "settings.notificationStatus.title",
   },
   { section: "integrations", anchor: "webhook", titleKey: "settings.webhook" },
   // ── Health record ──
@@ -184,6 +202,16 @@ export const SETTINGS_CARDS: ReadonlyArray<SettingsCardEntry> = [
     section: "health-record",
     anchor: "share-links-active",
     titleKey: "settings.sharing.activeTitle",
+  },
+  {
+    section: "health-record",
+    anchor: "report-schedule",
+    titleKey: "reportSchedule.title",
+  },
+  {
+    section: "health-record",
+    anchor: "calendar",
+    titleKey: "careFeed.title",
   },
   // ── Export and import ──
   {
@@ -218,6 +246,21 @@ export const SETTINGS_CARDS: ReadonlyArray<SettingsCardEntry> = [
   },
   {
     section: "export",
+    anchor: "import-fit",
+    titleKey: "settings.sections.export.import.fit.title",
+  },
+  {
+    section: "export",
+    anchor: "import-gadgetbridge",
+    titleKey: "settings.sections.export.import.recordFile.gadgetbridge.title",
+  },
+  {
+    section: "export",
+    anchor: "import-fhir-bundle",
+    titleKey: "settings.sections.export.import.recordFile.fhirBundle.title",
+  },
+  {
+    section: "export",
     anchor: "import-json",
     titleKey: "settings.sections.export.import.json.title",
   },
@@ -230,6 +273,16 @@ export const SETTINGS_CARDS: ReadonlyArray<SettingsCardEntry> = [
     section: "export",
     anchor: "import-dose-history",
     titleKey: "settings.sections.export.import.doseHistory.title",
+  },
+  {
+    section: "export",
+    anchor: "import-labs-csv",
+    titleKey: "recordImport.row.labs",
+  },
+  {
+    section: "export",
+    anchor: "import-medications-csv",
+    titleKey: "recordImport.row.medications",
   },
   // ── Thresholds ──
   {
@@ -257,8 +310,34 @@ export const SETTINGS_CARDS: ReadonlyArray<SettingsCardEntry> = [
   },
   {
     section: "notifications",
+    anchor: "dose-snooze",
+    titleKey: "settings.sections.notifications.snooze.title",
+    modules: ["medications"],
+  },
+  {
+    section: "notifications",
     anchor: "vorsorge-reminders",
     titleKey: "notifications.checkupReminders.title",
+  },
+  {
+    section: "notifications",
+    anchor: "security-alerts",
+    titleKey: "notifications.eventSecurityAlert",
+  },
+  {
+    section: "notifications",
+    anchor: "lasting-change",
+    titleKey: "notifications.eventMeasurementAnomaly",
+  },
+  {
+    section: "notifications",
+    anchor: "sync-stalled",
+    titleKey: "notifications.eventSyncStalled",
+  },
+  {
+    section: "notifications",
+    anchor: "per-channel",
+    titleKey: "settings.sections.notifications.matrixLink",
   },
   // ── Anamnesis ──
   {
@@ -299,6 +378,24 @@ export const SETTINGS_CARDS: ReadonlyArray<SettingsCardEntry> = [
     anchor: "emergency",
     titleKey: "records.emergency.cardTitle",
   },
+  {
+    section: "anamnesis",
+    anchor: "screening-hints",
+    titleKey: "records.life.screening.cardTitle",
+  },
+  // ── Modules > Medications ──
+  {
+    section: "modules/medications",
+    anchor: "medicine-registry",
+    titleKey: "settings.sections.medications.registry.title",
+    modules: ["medications"],
+  },
+  {
+    section: "modules/medications",
+    anchor: "injection-sites",
+    titleKey: "settings.globalExcludedInjectionSitesLabel",
+    modules: ["medications"],
+  },
   // ── Environment ──
   {
     section: "environment",
@@ -334,6 +431,21 @@ export const SETTINGS_CARDS: ReadonlyArray<SettingsCardEntry> = [
     section: "ai",
     anchor: "provider-chain",
     titleKey: "settings.ai.providerChain.title",
+  },
+  {
+    section: "ai",
+    anchor: "provider-chains",
+    titleKey: "settings.ai.namedChains.title",
+  },
+  {
+    section: "ai",
+    anchor: "coach-budget",
+    titleKey: "settings.ai.coachBudgetHeading",
+  },
+  {
+    section: "ai",
+    anchor: "ai-usage",
+    titleKey: "settings.ai.usage.title",
   },
   {
     section: "ai",
@@ -380,25 +492,14 @@ export const SETTINGS_CARDS: ReadonlyArray<SettingsCardEntry> = [
   // ── API ──
   {
     section: "api",
-    anchor: "api-endpoints",
-    titleKey: "settings.apiEndpointsTitle",
+    anchor: "api-tokens",
+    titleKey: "settings.tokenList.title",
   },
   {
     section: "api",
-    anchor: "measurements-token",
-    titleKey: "settings.measurementsToken.title",
+    anchor: "api-address",
+    titleKey: "settings.tokenList.api.title",
   },
-  {
-    section: "api",
-    anchor: "workouts-token",
-    titleKey: "settings.workoutsToken.title",
-  },
-  {
-    section: "api",
-    anchor: "documents-token",
-    titleKey: "settings.documentsToken.title",
-  },
-  { section: "api", anchor: "api-tokens", titleKey: "settings.apiTokens" },
   // ── MCP ──
   {
     section: "mcp",

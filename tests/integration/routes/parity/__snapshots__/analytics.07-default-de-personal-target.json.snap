@@ -1,6 +1,6 @@
 {
   "status": 200,
-  "cacheControl": "private, max-age=0, must-revalidate",
+  "cacheControl": "private, no-store",
   "body": {
     "data": {
       "summaries": {
@@ -648,6 +648,20 @@
           "avg30LastMonth": null,
           "avg30LastYear": null
         },
+        "HYPERTENSION_EVENT": {
+          "count": 0,
+          "latest": null,
+          "min": null,
+          "max": null,
+          "mean": null,
+          "median": null,
+          "avg7": null,
+          "avg30": null,
+          "slope7": null,
+          "slope30": null,
+          "avg30LastMonth": null,
+          "avg30LastYear": null
+        },
         "RECOVERY_SCORE": {
           "count": 0,
           "latest": null,
@@ -1207,6 +1221,272 @@
           "slope30": null,
           "avg30LastMonth": null,
           "avg30LastYear": null
+        },
+        "LOW_CARDIO_FITNESS_EVENT": {
+          "count": 0,
+          "latest": null,
+          "min": null,
+          "max": null,
+          "mean": null,
+          "median": null,
+          "avg7": null,
+          "avg30": null,
+          "slope7": null,
+          "slope30": null,
+          "avg30LastMonth": null,
+          "avg30LastYear": null
+        },
+        "MENOPAUSAL_STATE": {
+          "count": 0,
+          "latest": null,
+          "min": null,
+          "max": null,
+          "mean": null,
+          "median": null,
+          "avg7": null,
+          "avg30": null,
+          "slope7": null,
+          "slope30": null,
+          "avg30LastMonth": null,
+          "avg30LastYear": null
+        },
+        "BLEEDING_AFTER_MENOPAUSE": {
+          "count": 0,
+          "latest": null,
+          "min": null,
+          "max": null,
+          "mean": null,
+          "median": null,
+          "avg7": null,
+          "avg30": null,
+          "slope7": null,
+          "slope30": null,
+          "avg30LastMonth": null,
+          "avg30LastYear": null
+        },
+        "INHALER_USAGE": {
+          "count": 0,
+          "latest": null,
+          "min": null,
+          "max": null,
+          "mean": null,
+          "median": null,
+          "avg7": null,
+          "avg30": null,
+          "slope7": null,
+          "slope30": null,
+          "avg30LastMonth": null,
+          "avg30LastYear": null
+        },
+        "FEV1": {
+          "count": 0,
+          "latest": null,
+          "min": null,
+          "max": null,
+          "mean": null,
+          "median": null,
+          "avg7": null,
+          "avg30": null,
+          "slope7": null,
+          "slope30": null,
+          "avg30LastMonth": null,
+          "avg30LastYear": null
+        },
+        "FVC": {
+          "count": 0,
+          "latest": null,
+          "min": null,
+          "max": null,
+          "mean": null,
+          "median": null,
+          "avg7": null,
+          "avg30": null,
+          "slope7": null,
+          "slope30": null,
+          "avg30LastMonth": null,
+          "avg30LastYear": null
+        },
+        "PEAK_EXPIRATORY_FLOW": {
+          "count": 0,
+          "latest": null,
+          "min": null,
+          "max": null,
+          "mean": null,
+          "median": null,
+          "avg7": null,
+          "avg30": null,
+          "slope7": null,
+          "slope30": null,
+          "avg30LastMonth": null,
+          "avg30LastYear": null
+        },
+        "WORKOUT_EFFORT_SCORE": {
+          "count": 0,
+          "latest": null,
+          "min": null,
+          "max": null,
+          "mean": null,
+          "median": null,
+          "avg7": null,
+          "avg30": null,
+          "slope7": null,
+          "slope30": null,
+          "avg30LastMonth": null,
+          "avg30LastYear": null
+        },
+        "ESTIMATED_WORKOUT_EFFORT_SCORE": {
+          "count": 0,
+          "latest": null,
+          "min": null,
+          "max": null,
+          "mean": null,
+          "median": null,
+          "avg7": null,
+          "avg30": null,
+          "slope7": null,
+          "slope30": null,
+          "avg30LastMonth": null,
+          "avg30LastYear": null
+        },
+        "PHYSICAL_EFFORT": {
+          "count": 0,
+          "latest": null,
+          "min": null,
+          "max": null,
+          "mean": null,
+          "median": null,
+          "avg7": null,
+          "avg30": null,
+          "slope7": null,
+          "slope30": null,
+          "avg30LastMonth": null,
+          "avg30LastYear": null
+        },
+        "CYCLING_DISTANCE": {
+          "count": 0,
+          "latest": null,
+          "min": null,
+          "max": null,
+          "mean": null,
+          "median": null,
+          "avg7": null,
+          "avg30": null,
+          "slope7": null,
+          "slope30": null,
+          "avg30LastMonth": null,
+          "avg30LastYear": null
+        },
+        "ROWING_DISTANCE": {
+          "count": 0,
+          "latest": null,
+          "min": null,
+          "max": null,
+          "mean": null,
+          "median": null,
+          "avg7": null,
+          "avg30": null,
+          "slope7": null,
+          "slope30": null,
+          "avg30LastMonth": null,
+          "avg30LastYear": null
+        },
+        "ROWING_SPEED": {
+          "count": 0,
+          "latest": null,
+          "min": null,
+          "max": null,
+          "mean": null,
+          "median": null,
+          "avg7": null,
+          "avg30": null,
+          "slope7": null,
+          "slope30": null,
+          "avg30LastMonth": null,
+          "avg30LastYear": null
+        },
+        "RUNNING_SPEED": {
+          "count": 0,
+          "latest": null,
+          "min": null,
+          "max": null,
+          "mean": null,
+          "median": null,
+          "avg7": null,
+          "avg30": null,
+          "slope7": null,
+          "slope30": null,
+          "avg30LastMonth": null,
+          "avg30LastYear": null
+        },
+        "RUNNING_POWER": {
+          "count": 0,
+          "latest": null,
+          "min": null,
+          "max": null,
+          "mean": null,
+          "median": null,
+          "avg7": null,
+          "avg30": null,
+          "slope7": null,
+          "slope30": null,
+          "avg30LastMonth": null,
+          "avg30LastYear": null
+        },
+        "RUNNING_GROUND_CONTACT_TIME": {
+          "count": 0,
+          "latest": null,
+          "min": null,
+          "max": null,
+          "mean": null,
+          "median": null,
+          "avg7": null,
+          "avg30": null,
+          "slope7": null,
+          "slope30": null,
+          "avg30LastMonth": null,
+          "avg30LastYear": null
+        },
+        "RUNNING_VERTICAL_OSCILLATION": {
+          "count": 0,
+          "latest": null,
+          "min": null,
+          "max": null,
+          "mean": null,
+          "median": null,
+          "avg7": null,
+          "avg30": null,
+          "slope7": null,
+          "slope30": null,
+          "avg30LastMonth": null,
+          "avg30LastYear": null
+        },
+        "RUNNING_STRIDE_LENGTH": {
+          "count": 0,
+          "latest": null,
+          "min": null,
+          "max": null,
+          "mean": null,
+          "median": null,
+          "avg7": null,
+          "avg30": null,
+          "slope7": null,
+          "slope30": null,
+          "avg30LastMonth": null,
+          "avg30LastYear": null
+        },
+        "SLEEP_DEBT": {
+          "count": 0,
+          "latest": null,
+          "min": null,
+          "max": null,
+          "mean": null,
+          "median": null,
+          "avg7": null,
+          "avg30": null,
+          "slope7": null,
+          "slope30": null,
+          "avg30LastMonth": null,
+          "avg30LastYear": null
         }
       },
       "bmi": 25.9,
@@ -1575,6 +1855,7 @@
           "value": {
             "score": 76,
             "band": "green",
+            "numberBand": "green",
             "bandSetter": null,
             "composition": [
               "BLOOD_PRESSURE",
@@ -1587,6 +1868,16 @@
               "tier": "partial",
               "physiological": true
             },
+            "weights": [
+              {
+                "id": "BLOOD_PRESSURE",
+                "weight": 0.5
+              },
+              {
+                "id": "ACTIVITY",
+                "weight": 0.5
+              }
+            ],
             "noiseFloor": 3,
             "scoreVersion": 4
           },
@@ -1630,7 +1921,7 @@
                 "observed": {
                   "value": 130,
                   "unit": "mmHg",
-                  "label": "130/82 mmHg",
+                  "label": "130/82 mmHg",
                   "asOf": "anchor+0d+00:00:00",
                   "sources": [
                     "MANUAL"
@@ -1640,19 +1931,20 @@
                   "kind": "clinical-threshold",
                   "low": 120,
                   "high": 129,
-                  "label": "120–129/70–79 mmHg",
+                  "label": "120–129/70–79 mmHg",
                   "source": "ESH 2023"
                 },
                 "personalReference": {
                   "kind": "guideline-band",
                   "low": 100,
                   "high": 125,
-                  "label": "100–125/60–80 mmHg",
+                  "label": "100–125/60–80 mmHg",
                   "source": "personal target"
                 },
                 "noiseFloor": 1,
                 "deltaEligible": true,
-                "deltaIdentity": "graded_bp_pair_series"
+                "deltaIdentity": "graded_bp_pair_series",
+                "band": "green"
               },
               "coverage": {
                 "requiredInputs": 12,
@@ -1723,7 +2015,8 @@
                 },
                 "noiseFloor": 5,
                 "deltaEligible": true,
-                "deltaIdentity": "ACTIVITY_STEPS"
+                "deltaIdentity": "ACTIVITY_STEPS",
+                "band": "green"
               },
               "coverage": {
                 "requiredInputs": 21,
@@ -1819,7 +2112,7 @@
           }
         ],
         "delta": null,
-        "deltaReason": "first_eligibility_window",
+        "deltaReason": "no_previous_window",
         "scoreVersion": 4,
         "weightGoal": {
           "status": "insufficient",
@@ -1851,7 +2144,8 @@
           "active": true,
           "since": "anchor-3d+12:00:00",
           "episodeCount": 1
-        }
+        },
+        "shortLabel": "Gesundheit"
       },
       "sleepStages": {
         "windowDays": 30,
@@ -2125,6 +2419,7 @@
         "LOW_HEART_RATE_EVENT": null,
         "WALKING_STEADINESS_EVENT": null,
         "BREATHING_DISTURBANCE_EVENT": null,
+        "HYPERTENSION_EVENT": null,
         "RECOVERY_SCORE": null,
         "STRESS_SCORE": null,
         "STRAIN_SCORE": null,
@@ -2164,7 +2459,26 @@
         "STRESS_LEVEL": null,
         "TRAINING_READINESS": null,
         "ACUTE_TRAINING_LOAD": null,
-        "BASAL_ENERGY_BURNED": null
+        "BASAL_ENERGY_BURNED": null,
+        "LOW_CARDIO_FITNESS_EVENT": null,
+        "MENOPAUSAL_STATE": null,
+        "BLEEDING_AFTER_MENOPAUSE": null,
+        "INHALER_USAGE": null,
+        "FEV1": null,
+        "FVC": null,
+        "PEAK_EXPIRATORY_FLOW": null,
+        "WORKOUT_EFFORT_SCORE": null,
+        "ESTIMATED_WORKOUT_EFFORT_SCORE": null,
+        "PHYSICAL_EFFORT": null,
+        "CYCLING_DISTANCE": null,
+        "ROWING_DISTANCE": null,
+        "ROWING_SPEED": null,
+        "RUNNING_SPEED": null,
+        "RUNNING_POWER": null,
+        "RUNNING_GROUND_CONTACT_TIME": null,
+        "RUNNING_VERTICAL_OSCILLATION": null,
+        "RUNNING_STRIDE_LENGTH": null,
+        "SLEEP_DEBT": null
       }
     },
     "error": null

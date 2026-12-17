@@ -1,10 +1,9 @@
-import { annotate } from "@/lib/logging/context";
 import {
   getReadingTransform,
   type UnitPreferences,
 } from "@/lib/measurements/display-transform";
 import type { ReferenceMetric } from "@/lib/reference-ranges";
-import { sourceCluster } from "../clusters";
+import { HRV_MEASURES } from "@/lib/measurements/hrv-measure";
 import {
   bucketWeekly,
   buildDailyValueRows,
@@ -44,11 +43,12 @@ const VALUE_BLOCKS: readonly ValueBlock[] = [
     metric: "hrv",
     source: "hrv",
     snapshotKey: "heartRateVariability",
-    type: ["HEART_RATE_VARIABILITY", "HRV_RMSSD"],
-    measures: [
-      { type: "HEART_RATE_VARIABILITY", label: "SDNN" },
-      { type: "HRV_RMSSD", label: "RMSSD" },
-    ],
+    // The HRV rule's order (`hrv-measure.ts`): RMSSD first, then SDNN.
+    type: HRV_MEASURES,
+    measures: HRV_MEASURES.map((type) => ({
+      type,
+      label: type === "HRV_RMSSD" ? "RMSSD" : "SDNN",
+    })),
   },
   {
     metric: "resting_hr",
@@ -290,16 +290,7 @@ export function buildValueSeriesBlocks(
         row.measuredAt >= blockCutoff,
     );
 
-    if (inWindow.length === 0) {
-      const cluster = sourceCluster(block.source);
-      if (cluster) {
-        annotate({
-          action: { name: "coach.cluster.empty_skipped" },
-          meta: { cluster, source: block.source },
-        });
-      }
-      continue;
-    }
+    if (inWindow.length === 0) continue;
 
     const present = block.measures?.filter((measure) =>
       inWindow.some((row) => row.type === measure.type),
@@ -310,7 +301,9 @@ export function buildValueSeriesBlocks(
       writeValueSection(
         ctx,
         block,
-        typeof block.type === "string" ? block.type : block.type[0]!,
+        // The one measure present, never a fixed member of the list.
+        present?.[0]?.type ??
+          (typeof block.type === "string" ? block.type : block.type[0]!),
         inWindow,
       );
     }

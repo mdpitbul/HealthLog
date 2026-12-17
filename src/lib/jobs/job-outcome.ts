@@ -63,6 +63,9 @@ export const JOB_FACT_ALLOWLIST: ReadonlySet<string> = new Set([
   // An admission delivery that found its import still running from an
   // earlier delivery of the same job and did nothing.
   "already_running",
+  // A fresh offer of a full-history import that found another job of the
+  // import waiting and sent nothing (`integration-backfill-claim.ts`).
+  "already_waiting",
   "appointment_addresses_cleared",
   "assessments_warmed",
   "auto_resolved",
@@ -79,6 +82,8 @@ export const JOB_FACT_ALLOWLIST: ReadonlySet<string> = new Set([
   "candidates_scanned",
   // The nightly sign-in ledger cleanup (`auth-ledger-cleanup`).
   "challenges_deleted",
+  // The nightly ledger retention (`ledger-retention-cleanup`).
+  "coach_usage_days_deleted",
   "connect_tickets_deleted",
   "connections_deleted",
   "considered",
@@ -152,6 +157,9 @@ export const JOB_FACT_ALLOWLIST: ReadonlySet<string> = new Set([
   "geo_backfill_skipped",
   "geo_backfill_still_unresolved",
   "geolite2_fetch_status",
+  "healthkit_catch_up_candidates",
+  "healthkit_catch_up_limited",
+  "healthkit_catch_up_sent",
   "host_metric_pruned",
   "hourly_rows_upserted",
   "import_staging_swept",
@@ -165,9 +173,16 @@ export const JOB_FACT_ALLOWLIST: ReadonlySet<string> = new Set([
   "intake_auto_skip_count",
   "intake_auto_take_medications",
   "intake_auto_take_recorded",
+  // The DATA_CHANGED minute pass: intake syncs the silent budget held back
+  // and this pass sent.
+  "intake_sync_owed_sent",
   "intakes_pruned",
   "inventory_expired_count",
   "inventory_items_migrated",
+  // A fan-out pass's items: how many it attempted, how many it caught a
+  // failure for and carried on past, and whether any did (`FanOutTally`).
+  "items_attempted",
+  "items_failed",
   "jobs",
   // A batch whose every job named an account pending deletion
   // (`pending-deletion-gate.ts`): completed without running.
@@ -219,6 +234,7 @@ export const JOB_FACT_ALLOWLIST: ReadonlySet<string> = new Set([
   "offhost_purge_objects_deleted",
   "offhost_purge_pending",
   "outcome",
+  "partial_failed",
   "passes_failed",
   "per_sample_rows_deleted",
   "per_sample_rows_soft_deleted",
@@ -233,6 +249,24 @@ export const JOB_FACT_ALLOWLIST: ReadonlySet<string> = new Set([
   "pr_detection_users_failed",
   "processed",
   "provider",
+  "push_data_changed_flushed",
+  "push_live_activity_devices",
+  "push_live_activity_ended",
+  "push_live_activity_rebind_nudge_failed",
+  "push_live_activity_rebind_nudged",
+  "push_live_activity_started",
+  "push_live_activity_updated",
+  "push_relay_conflicts_expired",
+  "push_relay_instance_key_rotated",
+  "push_relay_probed",
+  "push_relay_pruned",
+  "push_relay_receipts_sent",
+  "push_relay_registered",
+  "push_relay_retried",
+  "push_relay_rotated",
+  "push_relay_status_checked",
+  "push_relay_unbound",
+  "push_wakes_pruned",
   "queued",
   "rearmed",
   "records_oversized",
@@ -243,6 +277,9 @@ export const JOB_FACT_ALLOWLIST: ReadonlySet<string> = new Set([
   "reminders_due",
   "removed",
   "resting_corrected",
+  // The nightly audit of the DAY rollup tier: days a failed recompute had
+  // left behind, refolded (`rollup-audit.ts`).
+  "rollup_days_refolded",
   "rows_written",
   // #1384 — how many accounts a fan-out pass attempted; 0 marks a run that
   // neither failed nor recovered, which the failure streak steps over.
@@ -282,6 +319,20 @@ export const JOB_FACT_ALLOWLIST: ReadonlySet<string> = new Set([
   "rotate_errors",
   "rotate_rotated",
   "rotate_scanned",
+  // The scheduled doctor report: records with a schedule, the ones due, and
+  // how each due one ended; the due ones past the tick's render cap.
+  "report_schedules_read",
+  "reports_already_filed",
+  "reports_deferred",
+  "reports_deleted_by_owner",
+  "reports_due",
+  "reports_failed",
+  "reports_gone",
+  "reports_module_off",
+  "reports_no_selection",
+  "reports_over_quota",
+  "reports_stored",
+  "reports_too_large",
   "rows_deleted",
   "rows_normalised",
   "rows_reinserted",
@@ -306,6 +357,11 @@ export const JOB_FACT_ALLOWLIST: ReadonlySet<string> = new Set([
   "skipped_not_due",
   "skipped_outside_window",
   "slots_collapsed",
+  // The stall notice after the watchdog: iPhones newly flagged as quiet,
+  // and the owner notices sent and failed.
+  "stall_devices_flagged",
+  "stall_notices_failed",
+  "stall_notices_sent",
   "states_deleted",
   "stopped_early",
   "stored",
@@ -319,6 +375,7 @@ export const JOB_FACT_ALLOWLIST: ReadonlySet<string> = new Set([
   "system_job_admins",
   "system_job_notices",
   "system_jobs_failing",
+  "telegram_reminder_messages_deleted",
   "thumbnails_enqueued",
   "tls_pin_monitor_known_count",
   "tls_pin_monitor_outcome",
@@ -343,6 +400,19 @@ export const JOB_FACT_ALLOWLIST: ReadonlySet<string> = new Set([
   "users_skipped_restoring",
   "users_synced",
   "users_useful",
+  // The Apple Wallet pass jobs (v1.50): passes rebuilt, changed, withdrawn,
+  // held back by the push throttle or past retention, and their pushes.
+  "wallet_passes_changed",
+  "wallet_passes_deferred",
+  "wallet_passes_deleted",
+  "wallet_passes_refreshed",
+  "wallet_passes_voided",
+  "wallet_pushes_accepted",
+  "wallet_pushes_rejected",
+  // The Wallet ready push: people told their pass is ready for Wallet.
+  "wallet_ready_pushes_sent",
+  "wallet_registrations_dropped",
+  "wallet_registrations_unreadable",
   "wedge_skipped",
   // The full rollup backfill: calendar-year windows one run folded.
   "windows_folded",

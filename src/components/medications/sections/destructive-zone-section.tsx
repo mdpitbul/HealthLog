@@ -47,22 +47,71 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
-import { Switch } from "@/components/ui/switch";
+import { SwitchRow } from "@/components/ui/switch-row";
 import { useTranslations } from "@/lib/i18n/context";
 import { invalidateMedicationReads, queryKeys } from "@/lib/query-keys";
 import { apiDelete, apiPost, apiPut } from "@/lib/api/api-fetch";
 
 const PAUSE_SWITCH_ID = "medication-detail-pause-switch";
-const PAUSE_TITLE_ID = "medication-detail-pause-title";
-const PAUSE_HELPER_ID = "medication-detail-pause-helper";
+
+/**
+ * Pause and resume: `PUT { active }`, optimistic, with the toast and the
+ * reads refreshed. Shared by the settings row and the header menu, so both
+ * say and do the same.
+ */
+export function usePauseToggle({
+  medicationId,
+  active,
+  onAfterAction,
+}: {
+  medicationId: string;
+  active: boolean;
+  onAfterAction?: () => void;
+}) {
+  const { t } = useTranslations();
+  const queryClient = useQueryClient();
+  // The stored `active` is the one source. The write in flight overrides it
+  // until the refreshed reads land, so the header menu and the settings
+  // switch (two callers of this hook) can never disagree for longer than
+  // that, and a pause made elsewhere shows here without a reload.
+  const [pending, setPending] = useState<boolean | null>(null);
+  const paused = pending ?? !active;
+  const busy = pending !== null;
+
+  async function toggle(pauseNext: boolean) {
+    if (busy) return;
+    setPending(pauseNext);
+    try {
+      await apiPut(`/api/medications/${medicationId}`, { active: !pauseNext });
+      await invalidateMedicationReads(queryClient);
+      toast.success(
+        pauseNext
+          ? t("medications.detail.zone.pause.pausedToast")
+          : t("medications.detail.zone.pause.resumedToast"),
+      );
+      onAfterAction?.();
+    } catch (failure) {
+      showErrorToast(t("medications.detail.zone.pause.failed"), {
+        cause: failure,
+      });
+    } finally {
+      setPending(null);
+    }
+  }
+
+  return { paused, busy, toggle };
+}
 
 /**
  * v1.7.0 — reversible lifecycle controls: pause/resume + end course.
  * Bare (no section / card chrome); the caller supplies its own grouping.
+ * `compact` drops the helper lines: the settings tab shows one line per
+ * control.
  */
 export function LifecycleManageBody({
   medication,
   onAfterAction,
+  compact = false,
 }: {
   medication: {
     id: string;
@@ -76,78 +125,120 @@ export function LifecycleManageBody({
     canEndCourse?: boolean;
   };
   onAfterAction?: () => void;
+  compact?: boolean;
+}) {
+  const { t } = useTranslations();
+  const { paused, busy, toggle } = usePauseToggle({
+    medicationId: medication.id,
+    active: medication.active,
+    onAfterAction,
+  });
+
+  return (
+    <div
+      className={compact ? "divide-border/60 divide-y" : "space-y-4"}
+      data-slot="destructive-zone-card-a"
+    >
+      <SwitchRow
+        label={t("medications.detail.zone.pause.title")}
+        description={
+          compact ? undefined : t("medications.detail.zone.pause.helper")
+        }
+        id={PAUSE_SWITCH_ID}
+        checked={paused}
+        disabled={busy}
+        onCheckedChange={(checked) => void toggle(checked)}
+        className={compact ? "py-3" : undefined}
+      />
+
+      {medication.canEndCourse === true && (
+        <EndCourseControl
+          medicationId={medication.id}
+          medicationName={medication.name}
+          onAfterAction={onAfterAction}
+          compact={compact}
+        />
+      )}
+    </div>
+  );
+}
+
+/**
+ * The end-course confirmation, controlled by its caller: the settings row
+ * and the header menu open the same dialog.
+ */
+export function EndCourseDialog({
+  medicationId,
+  medicationName,
+  open,
+  onOpenChange,
+  onAfterAction,
+}: {
+  medicationId: string;
+  medicationName: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onAfterAction?: () => void;
 }) {
   const { t } = useTranslations();
   const queryClient = useQueryClient();
-  const medicationId = medication.id;
+  const [busy, setBusy] = useState(false);
 
-  const [paused, setPaused] = useState(!medication.active);
-  const [tier1Busy, setTier1Busy] = useState(false);
-
-  async function tier1Toggle(pauseNext: boolean) {
-    if (tier1Busy) return;
-    setTier1Busy(true);
-    const previous = paused;
-    setPaused(pauseNext);
+  async function end() {
+    if (busy) return;
+    setBusy(true);
     try {
-      // v1.5.5 — body carries `{ active }` only; server derives
-      // pausedAt. No client-side pausedAt literal.
-      await apiPut(`/api/medications/${medicationId}`, { active: !pauseNext });
+      await apiPost(`/api/medications/${medicationId}/courses/end`);
       await invalidateMedicationReads(queryClient);
-      toast.success(
-        pauseNext
-          ? t("medications.detail.zone.pause.pausedToast")
-          : t("medications.detail.zone.pause.resumedToast"),
-      );
+      toast.success(t("medications.detail.zone.end.toast"));
+      onOpenChange(false);
       onAfterAction?.();
     } catch (failure) {
-      setPaused(previous);
-      showErrorToast(t("medications.detail.zone.pause.failed"), {
+      showErrorToast(t("medications.detail.zone.end.failed"), {
         cause: failure,
       });
+      void invalidateMedicationReads(queryClient);
     } finally {
-      setTier1Busy(false);
+      setBusy(false);
     }
   }
 
   return (
-    <div className="space-y-4" data-slot="destructive-zone-card-a">
-      <label
-        htmlFor={PAUSE_SWITCH_ID}
-        className="flex items-center justify-between gap-3"
-      >
-        <span className="space-y-1">
-          <span
-            id={PAUSE_TITLE_ID}
-            className="text-foreground block text-sm font-medium"
+    <AlertDialog open={open} onOpenChange={onOpenChange}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>
+            {t("medications.detail.zone.end.dialogTitle", {
+              name: medicationName,
+            })}
+          </AlertDialogTitle>
+          <AlertDialogDescription>
+            {t("medications.detail.zone.end.dialogBody")}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>{t("common.cancel")}</AlertDialogCancel>
+          <AlertDialogAction
+            variant="destructive"
+            onClick={(e) => {
+              e.preventDefault();
+              void end();
+            }}
+            disabled={busy}
+            aria-busy={busy || undefined}
+            className="font-semibold"
           >
-            {t("medications.detail.zone.pause.title")}
-          </span>
-          <span
-            id={PAUSE_HELPER_ID}
-            className="text-muted-foreground block text-xs"
-          >
-            {t("medications.detail.zone.pause.helper")}
-          </span>
-        </span>
-        <Switch
-          id={PAUSE_SWITCH_ID}
-          checked={paused}
-          disabled={tier1Busy}
-          onCheckedChange={(checked) => void tier1Toggle(checked)}
-          aria-labelledby={PAUSE_TITLE_ID}
-          aria-describedby={PAUSE_HELPER_ID}
-        />
-      </label>
-
-      {medication.canEndCourse === true && (
-        <EndCourseControl
-          medicationId={medicationId}
-          medicationName={medication.name}
-          onAfterAction={onAfterAction}
-        />
-      )}
-    </div>
+            {busy && (
+              <Loader2
+                aria-hidden="true"
+                className="mr-2 h-4 w-4 animate-spin motion-reduce:animate-none"
+              />
+            )}
+            {t("medications.detail.zone.end.button")}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
   );
 }
 
@@ -160,99 +251,56 @@ function EndCourseControl({
   medicationId,
   medicationName,
   onAfterAction,
+  compact,
 }: {
   medicationId: string;
   medicationName: string;
   onAfterAction?: () => void;
+  compact: boolean;
 }) {
   const { t } = useTranslations();
-  const queryClient = useQueryClient();
-
   const [endDialogOpen, setEndDialogOpen] = useState(false);
-  const [tier2Busy, setTier2Busy] = useState(false);
-
-  async function tier2End() {
-    if (tier2Busy) return;
-    setTier2Busy(true);
-    try {
-      await apiPost(`/api/medications/${medicationId}/courses/end`);
-      await invalidateMedicationReads(queryClient);
-      toast.success(t("medications.detail.zone.end.toast"));
-      setEndDialogOpen(false);
-      onAfterAction?.();
-    } catch (failure) {
-      showErrorToast(t("medications.detail.zone.end.failed"), {
-        cause: failure,
-      });
-      // A 409 means the course is no longer running (ended in another tab):
-      // refetch, so the served `canEndCourse` takes the button away.
-      void invalidateMedicationReads(queryClient);
-    } finally {
-      setTier2Busy(false);
-    }
-  }
 
   return (
     <>
-      <Separator />
+      {!compact && <Separator />}
 
-      <div className="flex items-center justify-between gap-3">
+      <div
+        className={
+          compact
+            ? "flex items-center justify-between gap-3 py-3"
+            : "flex items-center justify-between gap-3"
+        }
+      >
         <div className="space-y-1">
           <p className="text-foreground text-sm font-medium">
             {t("medications.detail.zone.end.title")}
           </p>
-          <p className="text-muted-foreground text-xs">
-            {t("medications.detail.zone.end.helper")}
-          </p>
+          {!compact && (
+            <p className="text-muted-foreground text-xs">
+              {t("medications.detail.zone.end.helper")}
+            </p>
+          )}
         </div>
         <Button
-          variant="destructive"
+          variant={compact ? "outline" : "destructive"}
           size="sm"
           onClick={() => setEndDialogOpen(true)}
           className="min-h-11 font-semibold sm:min-h-9"
           data-slot="destructive-zone-end"
         >
-          <Archive aria-hidden="true" className="h-4 w-4" />
+          {!compact && <Archive aria-hidden="true" className="h-4 w-4" />}
           {t("medications.detail.zone.end.button")}
         </Button>
       </div>
 
-      {/* Tier 2 — Beenden confirm */}
-      <AlertDialog open={endDialogOpen} onOpenChange={setEndDialogOpen}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              {t("medications.detail.zone.end.dialogTitle", {
-                name: medicationName,
-              })}
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              {t("medications.detail.zone.end.dialogBody")}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t("common.cancel")}</AlertDialogCancel>
-            <AlertDialogAction
-              variant="destructive"
-              onClick={(e) => {
-                e.preventDefault();
-                void tier2End();
-              }}
-              disabled={tier2Busy}
-              aria-busy={tier2Busy || undefined}
-              className="font-semibold"
-            >
-              {tier2Busy && (
-                <Loader2
-                  aria-hidden="true"
-                  className="mr-2 h-4 w-4 animate-spin motion-reduce:animate-none"
-                />
-              )}
-              {t("medications.detail.zone.end.button")}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <EndCourseDialog
+        medicationId={medicationId}
+        medicationName={medicationName}
+        open={endDialogOpen}
+        onOpenChange={setEndDialogOpen}
+        onAfterAction={onAfterAction}
+      />
     </>
   );
 }
@@ -269,11 +317,14 @@ export function DangerZoneBody({
   medicationName,
   intakeCount,
   onAfterAction,
+  compact = false,
 }: {
   medicationId: string;
   medicationName: string;
   intakeCount: number;
   onAfterAction?: () => void;
+  /** One line per row: a short name, a count, the button. */
+  compact?: boolean;
 }) {
   const { t } = useTranslations();
   const router = useRouter();
@@ -343,14 +394,23 @@ export function DangerZoneBody({
       {/* Tier 3a — Verlauf löschen. Matched pair with the delete row
           below: identical `py-3` spacing, identical destructive button. */}
       <div className="flex items-center justify-between gap-3 py-3">
-        <div className="space-y-1">
-          <p className="text-foreground text-sm font-medium">
-            {t("medications.detail.zone.purge.title")}
-          </p>
-          <p className="text-muted-foreground text-xs">
-            {t("medications.detail.zone.purge.helper", { count: intakeCount })}
-          </p>
-        </div>
+        <ZoneRowText
+          compact={compact}
+          name={
+            compact
+              ? t("medications.detail.settingsTab.rows.history")
+              : t("medications.detail.zone.purge.title")
+          }
+          detail={
+            compact
+              ? t("medications.detail.settingsTab.intakeCount", {
+                  count: intakeCount,
+                })
+              : t("medications.detail.zone.purge.helper", {
+                  count: intakeCount,
+                })
+          }
+        />
         <Button
           variant="destructive"
           size="sm"
@@ -359,21 +419,28 @@ export function DangerZoneBody({
           className="min-h-11 font-semibold sm:min-h-9"
           data-slot="destructive-zone-purge"
         >
-          <Trash2 aria-hidden="true" className="h-4 w-4" />
-          {t("medications.detail.zone.purge.button")}
+          {!compact && <Trash2 aria-hidden="true" className="h-4 w-4" />}
+          {compact
+            ? t("common.delete")
+            : t("medications.detail.zone.purge.button")}
         </Button>
       </div>
 
       {/* Tier 3b — Medikament löschen */}
       <div className="flex items-center justify-between gap-3 py-3">
-        <div className="space-y-1">
-          <p className="text-foreground text-sm font-medium">
-            {t("medications.detail.zone.delete.title")}
-          </p>
-          <p className="text-muted-foreground text-xs">
-            {t("medications.detail.zone.delete.helper")}
-          </p>
-        </div>
+        <ZoneRowText
+          compact={compact}
+          name={
+            compact
+              ? t("medications.detail.settingsTab.rows.medication")
+              : t("medications.detail.zone.delete.title")
+          }
+          detail={
+            compact
+              ? t("medications.detail.settingsTab.withAllData")
+              : t("medications.detail.zone.delete.helper")
+          }
+        />
         <Button
           variant="destructive"
           size="sm"
@@ -381,84 +448,117 @@ export function DangerZoneBody({
           className="min-h-11 font-semibold sm:min-h-9"
           data-slot="destructive-zone-delete"
         >
-          <Trash2 aria-hidden="true" className="h-4 w-4" />
+          {!compact && <Trash2 aria-hidden="true" className="h-4 w-4" />}
           {t("medications.detail.zone.delete.button")}
         </Button>
       </div>
 
       {/* Tier 3a — Verlauf purge confirm */}
-      <AlertDialog open={purgeDialogOpen} onOpenChange={setPurgeDialogOpen}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              {t("medications.detail.zone.purge.dialogTitle")}
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              {t("medications.detail.zone.purge.dialogBody", {
-                count: intakeCount,
-              })}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t("common.cancel")}</AlertDialogCancel>
-            <AlertDialogAction
-              variant="destructive"
-              onClick={(e) => {
-                e.preventDefault();
-                void tier3aPurge();
-              }}
-              disabled={tier3aBusy}
-              aria-busy={tier3aBusy || undefined}
-              className="font-semibold"
-            >
-              {tier3aBusy && (
-                <Loader2
-                  aria-hidden="true"
-                  className="mr-2 h-4 w-4 animate-spin motion-reduce:animate-none"
-                />
-              )}
-              {t("medications.detail.zone.purge.button")}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <DestructiveConfirm
+        open={purgeDialogOpen}
+        onOpenChange={setPurgeDialogOpen}
+        title={t("medications.detail.zone.purge.dialogTitle")}
+        body={t("medications.detail.zone.purge.dialogBody", {
+          count: intakeCount,
+        })}
+        action={t("medications.detail.zone.purge.button")}
+        busy={tier3aBusy}
+        onConfirm={() => void tier3aPurge()}
+      />
 
       {/* Tier 3b — Medikament delete confirm */}
-      <AlertDialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              {t("medications.detail.zone.delete.dialogTitle", {
-                name: medicationName,
-              })}
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              {t("medications.detail.zone.delete.dialogBody")}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t("common.cancel")}</AlertDialogCancel>
-            <AlertDialogAction
-              variant="destructive"
-              onClick={(e) => {
-                e.preventDefault();
-                void tier3bDelete();
-              }}
-              disabled={tier3bBusy}
-              aria-busy={tier3bBusy || undefined}
-              className="font-semibold"
-            >
-              {tier3bBusy && (
-                <Loader2
-                  aria-hidden="true"
-                  className="mr-2 h-4 w-4 animate-spin motion-reduce:animate-none"
-                />
-              )}
-              {t("medications.detail.zone.delete.button")}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <DestructiveConfirm
+        open={deleteDialogOpen}
+        onOpenChange={setDeleteDialogOpen}
+        title={t("medications.detail.zone.delete.dialogTitle", {
+          name: medicationName,
+        })}
+        body={t("medications.detail.zone.delete.dialogBody")}
+        action={t("medications.detail.zone.delete.button")}
+        busy={tier3bBusy}
+        onConfirm={() => void tier3bDelete()}
+      />
     </div>
+  );
+}
+
+/**
+ * A danger-zone row's words: the name over its helper, or (compact) the
+ * name with a short detail beside it on one line.
+ */
+function ZoneRowText({
+  compact,
+  name,
+  detail,
+}: {
+  compact: boolean;
+  name: string;
+  detail: string;
+}) {
+  if (compact) {
+    return (
+      <div className="flex min-w-0 flex-1 items-center justify-between gap-3">
+        <p className="text-foreground text-sm font-medium">{name}</p>
+        <p className="text-muted-foreground text-sm tabular-nums">{detail}</p>
+      </div>
+    );
+  }
+  return (
+    <div className="space-y-1">
+      <p className="text-foreground text-sm font-medium">{name}</p>
+      <p className="text-muted-foreground text-xs">{detail}</p>
+    </div>
+  );
+}
+
+/** A destructive confirmation: Cancel keeps the default focus. */
+function DestructiveConfirm({
+  open,
+  onOpenChange,
+  title,
+  body,
+  action,
+  busy,
+  onConfirm,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  title: string;
+  body: string;
+  action: string;
+  busy: boolean;
+  onConfirm: () => void;
+}) {
+  const { t } = useTranslations();
+  return (
+    <AlertDialog open={open} onOpenChange={onOpenChange}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{title}</AlertDialogTitle>
+          <AlertDialogDescription>{body}</AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>{t("common.cancel")}</AlertDialogCancel>
+          <AlertDialogAction
+            variant="destructive"
+            onClick={(e) => {
+              e.preventDefault();
+              onConfirm();
+            }}
+            disabled={busy}
+            aria-busy={busy || undefined}
+            className="font-semibold"
+          >
+            {busy && (
+              <Loader2
+                aria-hidden="true"
+                className="mr-2 h-4 w-4 animate-spin motion-reduce:animate-none"
+              />
+            )}
+            {action}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
   );
 }

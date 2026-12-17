@@ -25,8 +25,9 @@
  * every affected client's second write into a visible error with no way for
  * the person to recover the value.
  */
+import { unstable_rethrow } from "next/navigation";
+import { requestOwnBearerToken } from "@/lib/auth/token-transport";
 import type { NextRequest } from "next/server";
-import { headers } from "next/headers";
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { getSession } from "@/lib/auth/session";
@@ -148,12 +149,9 @@ export function canonicalJson(value: unknown): string {
     return `[${value.map((v) => canonicalJson(v)).join(",")}]`;
   }
   if (value !== null && typeof value === "object") {
-    const entries = Object.keys(value)
-      .sort()
-      .map(
-        (k) =>
-          `${JSON.stringify(k)}:${canonicalJson((value as Record<string, unknown>)[k])}`,
-      );
+    const entries = Object.entries(value)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`);
     return `{${entries.join(",")}}`;
   }
   return JSON.stringify(value);
@@ -529,31 +527,27 @@ export function isCachableStatus(status: number): boolean {
 }
 
 /**
- * Default resolver: cookie session first, then Bearer token, without which
- * a Bearer retry (iOS, n8n) ran the handler again and duplicated readings
- * (audit C-4). A pending account's token resolves nobody, as in `bearer.ts`.
+ * Default resolver: the Bearer when the request presents one, else the cookie
+ * session, as `requireAuth()` decides (a Bearer retry used to run twice, audit
+ * C-4). A pending or unresolvable token resolves nobody, never the cookie.
  *
- * It resolves the CALLER and only the caller — which record they are aiming at
- * is a separate question, answered by `readClaimedRecordContext()` above and
- * folded into the key. Neither answer authorises anything: the handler runs
- * its own `requireAuth()` / `requireRecordAuth()` either way.
- *
+ * It resolves the CALLER only; the record aimed at comes from
+ * `readClaimedRecordContext()` above. Neither answer authorises anything: the
+ * handler runs its own `requireAuth()` / `requireRecordAuth()` either way.
  * Exported for unit testing; `withIdempotency()` uses it by default.
  */
 export async function defaultUserIdResolver(): Promise<string | null> {
-  const session = await getSession().catch(() => null);
-  if (session) return session.user.id;
-
-  let authHeader: string | null = null;
-  try {
-    const headerList = await headers();
-    authHeader = headerList.get("authorization");
-  } catch {
-    authHeader = null;
+  // The choice `authenticateCaller` makes: only the app's own Bearer decides.
+  const ownToken = await requestOwnBearerToken();
+  if (ownToken === null) {
+    const session = await getSession().catch((error: unknown) => {
+      unstable_rethrow(error);
+      return null;
+    });
+    return session ? session.user.id : null;
   }
-  if (!authHeader?.startsWith("Bearer ")) return null;
 
-  const tokenHashValue = hashToken(authHeader.slice(7));
+  const tokenHashValue = hashToken(ownToken);
   const apiToken = await prisma.apiToken
     .findUnique({
       where: { tokenHash: tokenHashValue },
@@ -659,16 +653,10 @@ async function delegatedGrantFacet(
  * single-row read, only when a Bearer header is present.
  */
 async function narrowTokenFacet(): Promise<string | null> {
-  let authHeader: string | null = null;
-  try {
-    const headerList = await headers();
-    authHeader = headerList.get("authorization");
-  } catch {
-    return null;
-  }
-  if (!authHeader?.startsWith("Bearer ")) return null;
+  const ownToken = await requestOwnBearerToken();
+  if (ownToken === null) return null;
 
-  const presentedHash = hashToken(authHeader.slice(7));
+  const presentedHash = hashToken(ownToken);
   const apiToken = await prisma.apiToken
     .findUnique({
       where: { tokenHash: presentedHash },
@@ -697,6 +685,19 @@ function runUncached<Args extends [Request | NextRequest, ...unknown[]]>(
   return handler(...args);
 }
 
+/**
+ * Internal header a handler sets (`markNotReplayable`) on an answer that
+ * reports a transient failure, so a retry under the same key writes again.
+ * Not `no-store`: `apiHandler` sends every API answer so. Never leaves the
+ * server: `withIdempotency` removes it on every path.
+ */
+export const NOT_REPLAYABLE_HEADER = "X-HealthLog-Not-Replayable";
+
+export function markNotReplayable<T extends Response>(response: T): T {
+  response.headers.set(NOT_REPLAYABLE_HEADER, "1");
+  return response;
+}
+
 export function withIdempotency<
   Args extends [Request | NextRequest, ...unknown[]],
 >(
@@ -705,7 +706,7 @@ export function withIdempotency<
     ...args: Args
   ) => Promise<string | null> = defaultUserIdResolver,
 ): (...args: Args) => Promise<Response> {
-  return async (...args: Args): Promise<Response> => {
+  const run = async (...args: Args): Promise<Response> => {
     const request = args[0];
     if (!SUPPORTED_METHODS.has(request.method)) {
       return handler(...args);
@@ -853,7 +854,8 @@ export function withIdempotency<
       .get("Cache-Control")
       ?.split(",")
       .some((directive) => directive.trim().toLowerCase() === "no-store");
-    if (isCachableStatus(response.status) && !noStore) {
+    const notReplayable = response.headers.has(NOT_REPLAYABLE_HEADER);
+    if (isCachableStatus(response.status) && !noStore && !notReplayable) {
       // Defence-in-depth: never persist a body that carries a freshly-issued
       // bearer / refresh token or a third-party AI provider key. Auth and
       // settings routes shouldn't be wrapped in withIdempotency to begin
@@ -869,11 +871,16 @@ export function withIdempotency<
         await releaseClaim(ctx);
       }
     } else {
-      // Non-cachable status or an explicit `no-store` response releases the
+      // Non-cachable status or an answer marked not replayable releases the
       // claim so a retry gets a fresh attempt.
       await releaseClaim(ctx);
     }
 
+    return response;
+  };
+  return async (...args: Args): Promise<Response> => {
+    const response = await run(...args);
+    response.headers.delete(NOT_REPLAYABLE_HEADER);
     return response;
   };
 }

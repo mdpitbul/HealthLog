@@ -83,7 +83,7 @@ export function useVaultLibrary({
   // persisted per user and changed behind the wrench.
   const { layout, isLayoutLoading } = useDocumentsLayout(moduleEnabled);
 
-  // Pull-to-refresh parity with labs/checkups/mood/
+  // Pull-to-refresh parity with labs/care/mood/
   // measurements/medications. The vault is one of the sharpest PWA-resume-
   // staleness surfaces named in the audit: a document indexed server-side
   // while the tab was backgrounded (auto-index / AI summary) otherwise
@@ -139,6 +139,8 @@ export function useVaultLibrary({
   const reindexAll = useReindexAll();
   const contentIndex = usage.data?.contentIndex;
   const canIndexContent = contentIndex?.enabled ?? false;
+  // Index all is AI work under the record's capability: the owner's, and a
+  // managed profile's guardian's (#1403).
   const showIndexAll =
     canManageDocuments &&
     canIndexContent &&

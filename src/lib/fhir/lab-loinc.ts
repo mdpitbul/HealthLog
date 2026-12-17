@@ -39,6 +39,7 @@
 
 import { localisedValues } from "@/lib/i18n/shared-resolve";
 import { stripDiacritics } from "@/lib/i18n/fold-for-match";
+import { ownRecord, ownValue, type OwnRecord } from "@/lib/own-key";
 
 /** A curated biomarker → LOINC + canonical-UCUM entry. */
 export interface LabLoincMapping {
@@ -65,7 +66,13 @@ export function normaliseLabKey(s: string): string {
   // Hangul syllables are kept alongside the ASCII range: stripping to
   // [a-z0-9] alone reduced every Korean analyte name to the empty string, so
   // `buildLocalisedAliases` indexed none of them and no Korean label resolved.
-  return stripDiacritics(s.toLowerCase()).replace(/[^a-z0-9а-яё가-힣]/g, "");
+  // Han ideographs join the kept ranges for the same reason Hangul did:
+  // stripping to [a-z0-9] reduced every Chinese analyte name to the empty
+  // string, so none of them reached the index either.
+  return stripDiacritics(s.toLowerCase()).replace(
+    /[^a-z0-9а-яё가-힣\u4e00-\u9fff]/g,
+    "",
+  );
 }
 
 /**
@@ -341,13 +348,14 @@ export const CATALOG_SLUG_TO_LOINC_KEY: Record<string, string> = {
  * `labs.catalog.<slug>` string orphans the biomarkers minted under the old
  * wording; the fix for that is a legacy row in `LAB_ALIASES`, not a migration.
  */
-function buildLocalisedAliases(): Record<string, string> {
-  const index: Record<string, string> = {};
+function buildLocalisedAliases(): OwnRecord<string> {
+  const index = ownRecord<string>();
   for (const [slug, loincKey] of Object.entries(CATALOG_SLUG_TO_LOINC_KEY)) {
     for (const name of localisedValues(`labs.catalog.${slug}`)) {
       const key = normaliseLabKey(name);
       if (!key) continue;
-      if (LAB_LOINC_BY_KEY[key] || LAB_ALIASES[key]) continue;
+      if (ownValue(LAB_LOINC_BY_KEY, key) || ownValue(LAB_ALIASES, key))
+        continue;
       if (index[key] && index[key] !== loincKey) continue;
       index[key] = loincKey;
     }
@@ -431,9 +439,10 @@ function normaliseUnit(unit: string): string {
   // punctuation-stripped form (covers "mg dl" / "mgdl"). Both routes resolve
   // through the same table so equivalent spellings collapse.
   const lower = trimmed.toLowerCase();
-  if (UNIT_NORMALISATION[lower]) return UNIT_NORMALISATION[lower];
+  const direct = ownValue(UNIT_NORMALISATION, lower);
+  if (direct) return direct;
   const stripped = normaliseLabKey(trimmed);
-  return UNIT_NORMALISATION[stripped] ?? trimmed;
+  return ownValue(UNIT_NORMALISATION, stripped) ?? trimmed;
 }
 
 /** The resolved coding for one lab result, or null when the analyte is unmapped. */
@@ -470,12 +479,58 @@ export function resolveLabCoding(
   // Canonical key first, then the hand-verified aliases, then the names the
   // shipped bundles carry. The order is the confidence order, and it keeps
   // every resolution that worked before working the same way.
-  const resolvedKey = LAB_LOINC_BY_KEY[key]
+  const resolvedKey = ownValue(LAB_LOINC_BY_KEY, key)
     ? key
-    : (LAB_ALIASES[key] ?? memoLocalisedLabAliases()[key]);
+    : (ownValue(LAB_ALIASES, key) ?? ownValue(memoLocalisedLabAliases(), key));
   if (!resolvedKey) return null;
-  const mapping = LAB_LOINC_BY_KEY[resolvedKey];
+  const mapping = ownValue(LAB_LOINC_BY_KEY, resolvedKey);
   if (!mapping) return null;
   const ucum = normaliseUnit(unit) === mapping.ucum ? mapping.ucum : null;
   return { loinc: mapping.loinc, display: mapping.display, ucum };
+}
+
+/**
+ * LOINC codes a FHIR import meets that this module does not export under, by
+ * the catalog slug they belong to. Each names the same analyte in the same
+ * kind of unit as the slug's own code, differing only in method or formula:
+ * LDL by calculation (13457-7) or by direct assay (18262-6); eGFR by MDRD
+ * (33914-3, 48642-3, 48643-1, 50044-7) or CKD-EPI (62238-1, 98979-8); HbA1c by
+ * HPLC (17856-6); TSH by a detection-limit method (11579-0). Import only: the
+ * exporter keeps its own method-less code.
+ */
+const IMPORT_ONLY_LOINC_TO_SLUG: Readonly<Record<string, string>> = {
+  "13457-7": "ldl",
+  "18262-6": "ldl",
+  "33914-3": "egfr",
+  "48642-3": "egfr",
+  "48643-1": "egfr",
+  "50044-7": "egfr",
+  "62238-1": "egfr",
+  "98979-8": "egfr",
+  "17856-6": "hba1c",
+  "11579-0": "tsh",
+};
+
+let loincToSlug: ReadonlyMap<string, string> | null = null;
+
+/**
+ * The labs-catalog slug a LOINC code names, or null. The inverse of
+ * {@link CATALOG_SLUG_TO_LOINC_KEY} over {@link LAB_LOINC_BY_KEY}, plus the
+ * import-only method variants above. A FHIR lab result carrying one of these
+ * codes is matched to the account's marker for that analyte whatever the
+ * sending system called it.
+ */
+export function catalogSlugForLoinc(code: string): string | null {
+  if (!loincToSlug) {
+    const map = new Map<string, string>();
+    for (const [slug, key] of Object.entries(CATALOG_SLUG_TO_LOINC_KEY)) {
+      const mapping = ownValue(LAB_LOINC_BY_KEY, key);
+      if (mapping) map.set(mapping.loinc, slug);
+    }
+    for (const [loinc, slug] of Object.entries(IMPORT_ONLY_LOINC_TO_SLUG)) {
+      map.set(loinc, slug);
+    }
+    loincToSlug = map;
+  }
+  return loincToSlug.get(code.trim()) ?? null;
 }

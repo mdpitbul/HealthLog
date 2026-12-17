@@ -74,6 +74,29 @@ describe("POST /api/internal/web-vitals", () => {
     expect(res.status).toBe(204);
   });
 
+  it("accepts every navigation type the web-vitals library reports", async () => {
+    for (const navigationType of [
+      "navigate",
+      "reload",
+      "back-forward",
+      "back-forward-cache",
+      "prerender",
+      "restore",
+      "soft-navigation",
+    ]) {
+      const res = await POST(
+        postRequest({
+          name: "INP",
+          value: 80,
+          // The id shape web-vitals 6 builds: `v6-<epoch ms>-<13 digits>`.
+          id: "v6-1765450000000-1234567890123",
+          navigationType,
+        }),
+      );
+      expect(res.status).toBe(204);
+    }
+  });
+
   it("returns 400 when the name is not in the documented set", async () => {
     const res = await POST(
       postRequest({

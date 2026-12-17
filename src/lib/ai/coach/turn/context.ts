@@ -93,12 +93,14 @@ export async function assembleTurnContext(args: {
   guidedQuestion: string | undefined;
   workoutId: string | undefined;
   conversation: TurnConversation;
+  /** The snapshot cap the turn's provider chain allows. */
+  snapshotChars?: number;
 }): Promise<TurnContext> {
   const { userId, locale, message, scope, guidedQuestion, workoutId } = args;
   const { conversationId, priorTurns, priorSummary } = args.conversation;
 
   // Build the prompt: system + (optional) snapshot + recent history +
-  // the new user message. v1.4.23 H4 — fold per-user prefs into the
+  // the new user message. v1.4.23 — fold per-user prefs into the
   // system-prompt prefix; the snapshot builder reads the same prefs
   // separately so excluded metrics never even leave the DB.
   //
@@ -133,7 +135,10 @@ export async function assembleTurnContext(args: {
       ? { window: clampWindow(requestedWindow, reach) }
       : {}),
   };
-  const snapshot = await buildCoachSnapshot(userId, effectiveScope, { reach });
+  const snapshot = await buildCoachSnapshot(userId, effectiveScope, {
+    reach,
+    maxChars: args.snapshotChars,
+  });
   // v1.15.20 — the user-authored "about me" self-description (Settings →
   // AI) rides the system prompt as a delimited, user-provided context
   // block. Fail-open: a missing / undecryptable text yields null and the

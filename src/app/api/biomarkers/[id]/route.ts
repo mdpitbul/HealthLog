@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 
+import type { Prisma } from "@/generated/prisma/client";
 import { apiHandler, requireRecordAuth } from "@/lib/api-handler";
 import {
   apiError,
@@ -24,8 +25,11 @@ import { serialiseBiomarker } from "@/lib/labs/biomarker-dto";
 import { mergedInto } from "@/lib/labs/biomarker-merge";
 import { encryptContextToBytes } from "@/lib/labs/biomarker-store";
 import { matchAnalyteKey } from "@/lib/labs/analyte-match";
+import { DIMENSIONLESS_UNIT, markerHasNoUnit } from "@/lib/labs/dimensionless";
+import { sameLabUnit } from "@/lib/labs/unit-normalise";
 import { annotate } from "@/lib/logging/context";
 import { computeLabTrend } from "@/lib/labs/lab-trend";
+import { retireLabImportKeys } from "@/lib/labs/fhir-import/import-keys";
 
 /** Upper bound on readings the trend line reads. */
 const LAB_TREND_READ_CAP = 2000;
@@ -93,7 +97,6 @@ export const GET = apiHandler(
       meta: {
         biomarkerId: id,
         trend: trend.status,
-        ...(trend.status === "ok" ? { projection: trend.projection } : {}),
       },
     });
 
@@ -103,6 +106,132 @@ export const GET = apiHandler(
     });
   },
 );
+
+/**
+ * A marker without a unit (minted from a text result, or the unity) holds a
+ * range that came with no unit. Given a real unit, those numbers are not a
+ * window in it, so they give way to the bounds the edit sends, or to none:
+ * the rule the first numeric import reading follows (`adoptFirstNumericUnit`).
+ * Moving to the unity keeps them. Sets the cleared bounds on `data` and says
+ * whether the stored ones are gone.
+ */
+function dropUnitlessBounds(
+  storedUnit: string,
+  edit: {
+    unit?: string;
+    lowerBound?: number | null;
+    upperBound?: number | null;
+  },
+  data: Record<string, unknown>,
+): boolean {
+  if (edit.unit === undefined) return false;
+  if (!markerHasNoUnit(storedUnit) || markerHasNoUnit(edit.unit)) return false;
+  if (edit.lowerBound === undefined) data.lowerBound = null;
+  if (edit.upperBound === undefined) data.upperBound = null;
+  return true;
+}
+
+/**
+ * The readings a unit change would relabel: live numbers only. A marker whose
+ * readings were all deleted holds nothing the new unit could misstate, and
+ * the undo of such a delete refuses to bring a number back under a unit it
+ * was not written in (`labs/restore`, #1116).
+ */
+function liveNumericReadings(userId: string, biomarkerId: string) {
+  return {
+    userId,
+    biomarkerId,
+    value: { not: null },
+    deletedAt: null,
+  } satisfies Prisma.LabResultWhereInput;
+}
+
+/**
+ * A marker's unit labels every number linked to it: readers resolve the unit
+ * from the marker, and the stored numbers are in the old unit. A change while
+ * numeric readings exist would relabel history without converting a single
+ * value, so it is refused. Only live readings count (`liveNumericReadings`).
+ *
+ * Only a real change is one: another spelling of the same unit relabels
+ * nothing, and the caller does not ask. And only numbers lock it: a text
+ * result ("negative") carries no value the unit could misstate.
+ *
+ * A marker without a unit (empty, or the unity) is not locked and never gets
+ * here. Its numbers state no unit, so there is none to convert from: naming
+ * one is the person's statement about every number the marker holds, and
+ * those readings take it with the marker (`stampFirstUnit`). Older reports
+ * that printed a count bare and newer ones that print its unit meet this way
+ * (#1785). Once it has a real unit the lock holds as for any other.
+ */
+async function refuseLockedUnit(userId: string, biomarkerId: string) {
+  const readingCount = await prisma.labResult.count({
+    where: liveNumericReadings(userId, biomarkerId),
+  });
+  if (readingCount === 0) return null;
+  annotate({
+    action: { name: "labs.biomarker.update.unit-locked" },
+    meta: { biomarkerId, readingCount },
+  });
+  return apiError(
+    "The unit of a biomarker with readings cannot be changed",
+    422,
+    { errorCode: "biomarkers.unit.locked", readingCount },
+  );
+}
+
+/**
+ * The numbers of a marker that had no unit, written under the unit it was
+ * just given. Values are untouched: they never stated a unit, so there is
+ * nothing to convert. Deleted readings are included, so an undo brings them
+ * back under the unit the marker now has (`labs/restore` compares the two).
+ * A reading that states a real unit is never matched.
+ */
+/**
+ * Asks before a first unit is stamped onto numbers. The stamp cannot be taken
+ * back: afterwards the readings carry the unit like any reading entered under
+ * it, nothing on the row tells the two apart, and the ordinary lock holds. A
+ * wrong unit (mg/dL for mmol/L, or a ratio such as the INR kept in `"1"` on
+ * purpose) would label the whole history. So the change waits for
+ * `confirmUnitStamp: true`, and the refusal carries how many live numbers
+ * would take the unit, for the question the editor asks. Nothing to stamp,
+ * nothing to ask.
+ */
+async function askBeforeStamp(userId: string, biomarkerId: string) {
+  const readingCount = await prisma.labResult.count({
+    where: {
+      ...liveNumericReadings(userId, biomarkerId),
+      unit: { in: ["", DIMENSIONLESS_UNIT] },
+    },
+  });
+  if (readingCount === 0) return null;
+  annotate({
+    action: { name: "labs.biomarker.update.unit-stamp-unconfirmed" },
+    meta: { biomarkerId, readingCount },
+  });
+  return apiError(
+    "Giving this biomarker a unit relabels its readings; confirm first",
+    409,
+    { errorCode: "biomarkers.unit.confirmStamp", readingCount },
+  );
+}
+
+async function stampFirstUnit(
+  tx: Prisma.TransactionClient,
+  userId: string,
+  biomarkerId: string,
+  unit: string,
+): Promise<number> {
+  const { count } = await tx.labResult.updateMany({
+    where: {
+      userId,
+      biomarkerId,
+      value: { not: null },
+      unit: { in: ["", DIMENSIONLESS_UNIT] },
+    },
+    data: { unit },
+  });
+  return count;
+}
 
 export const PUT = apiHandler(
   async (request: NextRequest, { params }: RouteParams) => {
@@ -160,26 +289,16 @@ export const PUT = apiHandler(
       }
     }
 
-    // A marker's unit labels every reading linked to it: readers resolve the
-    // unit from the marker, and the stored numbers are in the old unit. A
-    // change while readings exist would relabel history without converting a
-    // single value, so it is refused. Tombstoned readings count too, since an
-    // undo brings them back under the new label.
-    if (d.unit !== undefined && d.unit !== existing.unit) {
-      const readingCount = await prisma.labResult.count({
-        where: { userId: user.id, biomarkerId: id },
-      });
-      if (readingCount > 0) {
-        annotate({
-          action: { name: "labs.biomarker.update.unit-locked" },
-          meta: { biomarkerId: id, readingCount },
-        });
-        return apiError(
-          "The unit of a biomarker with readings cannot be changed",
-          422,
-          { errorCode: "biomarkers.unit.locked", readingCount },
-        );
-      }
+    const unitChanges =
+      d.unit !== undefined && !sameLabUnit(d.unit, existing.unit);
+    const namesFirstUnit = unitChanges && markerHasNoUnit(existing.unit);
+    if (unitChanges && !namesFirstUnit) {
+      const locked = await refuseLockedUnit(user.id, id);
+      if (locked) return locked;
+    }
+    if (namesFirstUnit && d.confirmUnitStamp !== true) {
+      const unconfirmed = await askBeforeStamp(user.id, id);
+      if (unconfirmed) return unconfirmed;
     }
 
     // v1.43 — the aliases, when sent, become the marker's whole set. A
@@ -216,6 +335,7 @@ export const PUT = apiHandler(
       });
     }
 
+    const unitless = dropUnitlessBounds(existing.unit, d, data);
     // Inverted-range guard for a PARTIAL bound update. The schema refine only
     // fires when both bounds arrive together; moving a single bound past the
     // row's existing other bound would otherwise persist an inverted window.
@@ -223,8 +343,8 @@ export const PUT = apiHandler(
     // both resolve to concrete numbers with low > high.
     if (
       isInvertedRange(
-        effectiveBound(d.lowerBound, existing.lowerBound),
-        effectiveBound(d.upperBound, existing.upperBound),
+        effectiveBound(d.lowerBound, unitless ? null : existing.lowerBound),
+        effectiveBound(d.upperBound, unitless ? null : existing.upperBound),
       )
     ) {
       return apiError("lowerBound must not exceed upperBound", 422, {
@@ -239,8 +359,12 @@ export const PUT = apiHandler(
 
     const aliasesBefore =
       (await aliasNamesByMarker(prisma, user.id, [existing])).get(id) ?? [];
+    let restamped = 0;
     const updated = await prisma.$transaction(async (tx) => {
       const row = await tx.biomarker.update({ where: { id }, data });
+      if (namesFirstUnit) {
+        restamped = await stampFirstUnit(tx, user.id, id, row.unit);
+      }
       if (d.aliases !== undefined) {
         await replaceAliases(tx, user.id, row, d.aliases);
       }
@@ -259,6 +383,8 @@ export const PUT = apiHandler(
       // never quoted; it is encrypted on the row.
       details: {
         biomarkerId: id,
+        // How many stored numbers took the unit a marker without one was given.
+        ...(restamped > 0 ? { restampedReadings: restamped } : {}),
         ...overwriteDetails({
           before: {
             name: existing.name,
@@ -289,7 +415,7 @@ export const PUT = apiHandler(
 
     annotate({
       action: { name: "labs.biomarker.update" },
-      meta: { biomarkerId: id },
+      meta: { biomarkerId: id, restampedReadings: restamped },
     });
 
     return apiSuccess(serialiseBiomarker(updated, aliasesAfter));
@@ -312,14 +438,17 @@ export const DELETE = apiHandler(
     // Hard delete the marker AND its readings in one transaction. Deleting a
     // biomarker is a deliberate "remove this and its history" action, so the
     // readings go with it rather than lingering as orphaned, unlinked rows.
-    // Both legs are userId-narrowed so a cross-user id can never reach another
-    // account's data.
-    const [removedReadings] = await prisma.$transaction([
-      prisma.labResult.deleteMany({
-        where: { userId: user.id, biomarkerId: id },
-      }),
-      prisma.biomarker.delete({ where: { id } }),
-    ]);
+    // Every leg is userId-narrowed so a cross-user id can never reach another
+    // account's data. A reading imported from Health Records leaves its
+    // identity in the import ledger first, so the next export or resend does
+    // not write it again.
+    const removedReadings = await prisma.$transaction(async (tx) => {
+      const where = { userId: user.id, biomarkerId: id };
+      await retireLabImportKeys(tx, user.id, where);
+      const removed = await tx.labResult.deleteMany({ where });
+      await tx.biomarker.delete({ where: { id } });
+      return removed;
+    });
     invalidateUserHealthScore(user.id);
 
     await auditLog("biomarker.delete", {

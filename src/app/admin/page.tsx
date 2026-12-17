@@ -9,14 +9,16 @@ import { SystemStatusSummary } from "@/components/admin/system-status-summary";
 import { VersionTileSection } from "@/components/admin/version-tile-section";
 import { RecentAuditPreview } from "@/components/admin/recent-audit-preview";
 import { useAdminSettings } from "@/components/admin/_shared";
+import { PushRelayQuestion } from "@/components/admin/push-relay-question";
+import { ServerSetupNotice } from "@/components/admin/server-setup-notice";
 
 /**
- * `/admin` — overview landing page. v1.4.15 (phase A2) replaces the
+ * `/admin` — overview landing page. v1.4.15 replaces the
  * previous status-card grid + section quick-jump menu with two
  * at-a-glance panes: a compact system snapshot and the 10 most recent
  * audit entries. The section navigation is already exposed in the
- * shell sidebar (and in the global app sidebar after Phase 4b), so the
- * old grid duplicated existing nav. See `.planning/phase-A2-report.md`.
+ * shell sidebar (and in the global app sidebar), so the
+ * old grid duplicated existing nav.
  */
 export default function AdminOverviewPage() {
   const { user } = useAuth();
@@ -35,7 +37,7 @@ export default function AdminOverviewPage() {
 
   return (
     <AdminShell>
-      <div className="space-y-6">
+      <div className="space-y-4">
         {/* v1.18.6.1 — the console title + subtitle render in `<AdminShell>`
             now (its own grid row, so the nav lines up with the first card). */}
         {settingsError && (
@@ -45,6 +47,12 @@ export default function AdminOverviewPage() {
             onRetry={() => void refetchSettings()}
           />
         )}
+
+        {/* Once per admin: the server setup is not finished (1.49). */}
+        <ServerSetupNotice />
+
+        {/* Once for the server, until an admin answers: the relay question. */}
+        <PushRelayQuestion />
 
         <VersionTileSection />
 

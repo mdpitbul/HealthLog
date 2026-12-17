@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { shouldRunWeb } from "@/lib/process-type";
+import { isScannerProbe, scannerProbeResponse } from "@/lib/http/scanner-probe";
 import { readSessionCookie } from "@/lib/auth/session-cookie";
 import {
   findRetiredRoute,
@@ -7,7 +8,18 @@ import {
   RETIRED_ROUTE_STATUS,
 } from "@/lib/http/retired-routes";
 import { setBaselineSecurityHeaders } from "@/lib/http/proxy-bypass-routes";
-import { setPathCredentialHeaders } from "@/lib/http/path-credential-headers";
+import {
+  credentialRedirect,
+  setPathCredentialHeaders,
+} from "@/lib/http/path-credential-headers";
+import {
+  SHARE_VIEW_GATE_COOKIE,
+  shareViewGateBounce,
+} from "@/lib/clinician-share/view-gate";
+import {
+  forwardAccountSeedPermission,
+  setPageCachePolicy,
+} from "@/lib/http/page-cache-headers";
 import { DEMO_REFUSAL_BODY } from "@/lib/demo-refusal";
 import { resolveRequestId } from "@/lib/http/request-id";
 import { redactSecrets } from "@/lib/logging/redact";
@@ -24,6 +36,7 @@ export const PUBLIC_PATHS = [
   "/api/auth/login",
   "/api/auth/register",
   "/api/auth/registration-status",
+  "/api/auth/password-strength", // the meter on the sign-up form; stores nothing
   "/api/auth/passkey/login-options",
   "/api/auth/passkey/login-verify",
   // OIDC SSO login. `login` starts the redirect to the IdP, `callback`
@@ -47,11 +60,14 @@ export const PUBLIC_PATHS = [
   "/api/notifications/vapid",
   // v1.42.2 — notification quick answers. A notification app (ntfy's `http`
   // action) calls this with no session; the signed, single-use, short-lived
-  // token in the path is the whole credential, verified by the route after
-  // its rate limit. Trailing slash: admits only `/action/<token>`.
+  // path token is the credential, verified after the route's rate limit.
   "/api/notifications/action/",
-  // #1350 — the calendar feed; the `hlf_` path token is the credential.
+  // #1350 — the calendar feeds; the `hlf_` path token is the credential.
+  // `/e/<hle_token>`, the emergency card's read-only QR view, the same.
   "/api/cycle/feed/",
+  "/api/care/feed/",
+  "/e/",
+  "/api/wallet/apple/v1/", // Apple Wallet; a pass token or a device id, checked in the routes
   "/api/monitoring/",
   "/api/withings/webhook",
   // v1.11.0 — WHOOP webhook (`recovery.updated` / `sleep.updated` /
@@ -61,13 +77,11 @@ export const PUBLIC_PATHS = [
   "/api/whoop/webhook",
   "/api/telegram/webhook",
   "/api/ingest/",
-  // v1.4.26 — `/privacy` is a public legal page. iOS App Store Connect
-  // requires a publicly reachable Privacy-Policy URL during submission;
-  // GDPR Art. 13 expects the same for any visitor before they sign up.
+  // v1.4.26 — `/privacy` is a public legal page. App Store Connect needs a
+  // public privacy-policy URL; GDPR Art. 13 expects one before sign-up.
   "/privacy",
-  // v1.4.27 — `/about` carries the GeoLite2 CC BY-SA 4.0 attribution
-  // alongside the project credits. The CC licence requires the
-  // attribution to be reachable without a sign-in.
+  // v1.4.27 — `/about` carries the GeoLite2 CC BY-SA 4.0 attribution beside
+  // the credits; the licence requires it to be reachable without a sign-in.
   "/about",
   // v1.11.0 — `/c/<token>` is the public clinician view (Epic C). It is
   // authenticated solely by the unguessable `hls_` token in the path, NOT
@@ -263,7 +277,7 @@ const LEGACY_ADMIN_ANCHORS: Record<string, string> = {
   "/admin/section-admin-services": "/admin/services",
   "/admin/section-admin-umami": "/admin/integrations",
   "/admin/section-admin-glitchtip": "/admin/integrations",
-  "/admin/section-admin-webpush": "/admin/integrations",
+  "/admin/section-admin-webpush": "/admin/services",
   "/admin/section-admin-reminders": "/admin/reminders",
   "/admin/section-user-management": "/admin/users",
   "/admin/section-api-tokens": "/admin/api-tokens",
@@ -383,13 +397,9 @@ export function proxy(request: NextRequest) {
     );
   }
 
-  // A Server Action call. HealthLog defines no Server Actions (no module
-  // carries `"use server"`, which `no-server-actions-guard.test.ts` holds), so
-  // no bundle of this app, old or new, ever sends `Next-Action`: the requests
-  // that do are scanners probing the Server Action surface, nightly and in
-  // bursts. Left to Next, each one printed "Failed to find Server Action" at
-  // error level, unstructured, an error with no user behind it. Refused here
-  // instead, with one countable `warn` line: a refusal by design.
+  // A Server Action call. HealthLog defines none (`no-server-actions-guard`),
+  // so only scanners send `Next-Action`. Left to Next, each printed "Failed to
+  // find Server Action" at error level; refused here with one `warn` line.
   if (request.headers.has(SERVER_ACTION_HEADER)) {
     console.warn(
       JSON.stringify({
@@ -418,6 +428,9 @@ export function proxy(request: NextRequest) {
       ),
     );
   }
+
+  // Scanner probes get a few bytes, not a rendered not-found page.
+  if (isScannerProbe(pathname)) return scannerProbeResponse();
 
   // 301 redirects for renamed routes
   const redirect = LEGACY_REDIRECTS[pathname];
@@ -521,19 +534,9 @@ export function proxy(request: NextRequest) {
     if (/^hlv_[0-9a-f]{64}$/.test(token)) {
       target.searchParams.set("invite", token);
     }
-    const redirected = applyBaselineSecurityHeaders(
-      NextResponse.redirect(target, 307),
-    );
-    // The secret rides in the path of the request that produced this hop, so
-    // the hop itself carries the same defence the landing page earned in
-    // v1.17.0: uncacheable, unindexable, and never leaked as a `Referer`.
-    redirected.headers.set(
-      "Cache-Control",
-      "no-store, no-cache, must-revalidate",
-    );
-    redirected.headers.set("X-Robots-Tag", "noindex, nofollow");
-    redirected.headers.set("Referrer-Policy", "no-referrer");
-    return redirected;
+    // The secret rides in the path of this hop: uncacheable, unindexable,
+    // never leaked as a `Referer`.
+    return credentialRedirect(target);
   }
 
   // v1.42 (#959) — the managed-profile handover link answers at the edge for
@@ -547,17 +550,16 @@ export function proxy(request: NextRequest) {
     if (/^hlp_[0-9a-f]{64}$/.test(token)) {
       target.searchParams.set("token", token);
     }
-    const redirected = applyBaselineSecurityHeaders(
-      NextResponse.redirect(target, 307),
-    );
-    redirected.headers.set(
-      "Cache-Control",
-      "no-store, no-cache, must-revalidate",
-    );
-    redirected.headers.set("X-Robots-Tag", "noindex, nofollow");
-    redirected.headers.set("Referrer-Policy", "no-referrer");
-    return redirected;
+    return credentialRedirect(target);
   }
+
+  // The share page without its gate cookie goes back to `/c/<token>`.
+  const shareBack = shareViewGateBounce(
+    pathname,
+    request.nextUrl.searchParams,
+    request.cookies.has(SHARE_VIEW_GATE_COOKIE),
+  );
+  if (shareBack) return credentialRedirect(new URL(shareBack, request.url));
 
   // Server-side route protection for pages (not API routes — those have their own getSession checks)
   const isApiRoute = pathname.startsWith("/api/");
@@ -576,39 +578,39 @@ export function proxy(request: NextRequest) {
       return applyBaselineSecurityHeaders(NextResponse.redirect(signIn));
     }
 
-    // The onboarding redirect, here so it lands on the first response with no
-    // dashboard flash. The auth flows (login, passkey, register,
-    // /api/auth/me) keep the `hl_onboarding` cookie in step with the DB, so no
-    // DB round trip; `/onboarding` itself is public above.
-    const onboardingPending =
-      request.cookies.get("hl_onboarding")?.value === "pending";
-    // v1.4.22 — exact match the redirect
-    // short-circuit so a hypothetical `/onboarding-export` route can
-    // never inherit the silent-pass-through.
-    const isOnboardingSurface =
-      pathname === "/onboarding" || pathname.startsWith("/onboarding/");
-    if (onboardingPending && !isOnboardingSurface) {
+    // v1.23 — admin-enforced MFA forced-enrollment gate, ahead of onboarding.
+    // `/api/auth/me` (and every auth surface) sets `hl_mfa_enroll=required`
+    // when the account must enrol; the proxy reads it without a DB round trip
+    // and walls pages behind `/enroll-mfa` and `/settings/security` (logout
+    // and the enrolment APIs are `/api/*`, never page-gated here). The
+    // enrolment surface is also exempt from the onboarding redirect below,
+    // with or without the hint: the onboarding page's own session read sends
+    // a confined session back to `/enroll-mfa`, and the two redirects once
+    // looped, so a new account under a due policy got past neither.
+    const isMfaEnrollSurface =
+      pathname === "/enroll-mfa" ||
+      pathname === "/settings/security" ||
+      pathname.startsWith("/settings/security/");
+    if (
+      request.cookies.get("hl_mfa_enroll")?.value === "required" &&
+      !isMfaEnrollSurface
+    ) {
       return applyBaselineSecurityHeaders(
-        NextResponse.redirect(new URL("/onboarding", request.url)),
+        NextResponse.redirect(new URL("/enroll-mfa", request.url)),
       );
     }
 
-    // v1.23 — admin-enforced MFA forced-enrollment gate. When the operator
-    // requires a second factor and the account has none, `/api/auth/me` (and
-    // every auth surface) sets `hl_mfa_enroll=required`; the proxy reads it
-    // without a DB round-trip — mirroring the onboarding hint — and walls the
-    // app behind the enrollment surface. Only `/enroll-mfa` and
-    // `/settings/security` stay reachable so the user can actually enrol;
-    // logout + the enrollment APIs are `/api/*` and never page-gated here.
-    // Onboarding takes precedence (the branch above already returned), so a
-    // brand-new account finishes onboarding first.
-    const mfaEnrollRequired =
-      request.cookies.get("hl_mfa_enroll")?.value === "required";
-    const isMfaEnrollSurface =
-      pathname === "/enroll-mfa" || pathname.startsWith("/settings/security");
-    if (mfaEnrollRequired && !isMfaEnrollSurface && !isOnboardingSurface) {
+    // The onboarding redirect, here so it lands on the first response with no
+    // dashboard flash. The auth flows keep `hl_onboarding` in step with the
+    // DB, so no DB round trip; `/onboarding` itself is public above, matched
+    // exactly (v1.4.22) so `/onboarding-export` never passes through.
+    const onboardingPending =
+      request.cookies.get("hl_onboarding")?.value === "pending";
+    const isOnboardingSurface =
+      pathname === "/onboarding" || pathname.startsWith("/onboarding/");
+    if (onboardingPending && !isOnboardingSurface && !isMfaEnrollSurface) {
       return applyBaselineSecurityHeaders(
-        NextResponse.redirect(new URL("/enroll-mfa", request.url)),
+        NextResponse.redirect(new URL("/onboarding", request.url)),
       );
     }
   }
@@ -618,13 +620,14 @@ export function proxy(request: NextRequest) {
   // echoed and logged, so anything else is replaced with a fresh one.
   const requestId = resolveRequestId(request.headers.get("x-request-id"));
 
-  // 128 bits of random, base64-encoded. randomUUID().toString() only carries
-  // ~122 bits and has a predictable structure that base64-encodes to a
-  // partially guessable pattern.
+  // 128 random bits, base64 (randomUUID has ~122 and a guessable structure).
   const nonce = generateNonce();
   const requestHeaders = new Headers(request.headers);
   requestHeaders.set("x-nonce", nonce);
   requestHeaders.set("x-request-id", requestId);
+  // Overwritten on every request: read by the MFA confinement in getSession.
+  requestHeaders.set("x-healthlog-path", pathname);
+  forwardAccountSeedPermission(requestHeaders, isSessionGatedPage);
 
   const response = NextResponse.next({
     request: {
@@ -663,27 +666,6 @@ export function proxy(request: NextRequest) {
   // Both serve routes take the narrow, document-only header posture.
   const isServeRoute = isDocumentServeRoute || isShareDocumentServeRoute;
 
-  // Session-gated pages carry one account's health record in the document
-  // itself. Several of them server-prefetch their data and serialise it into
-  // the HTML through a TanStack `HydrationBoundary` — the dashboard, Insights,
-  // the workouts list, the medications list, the Coach. Those pages are
-  // dynamic today only as a side effect of reading the session cookie, which
-  // is a property of the page code, not a guarantee: a stray `revalidate`
-  // export, a `force-static` segment, or a caching proxy in front of the app
-  // would be enough to retain one account's record and hand it to the next
-  // caller. Pin the guarantee at the edge instead, where no page-level change
-  // can weaken it.
-  //
-  // `private` bars shared caches (CDN, reverse proxy) outright; `no-store`
-  // additionally stops the browser's own disk cache and the bfcache snapshot,
-  // so a back-navigation after logout cannot repaint the record. The public
-  // surfaces (`/auth/*`, `/privacy`, `/about`, `/i18n/*`) are excluded by the
-  // same predicate that governs the auth redirect, so the statically
-  // rendered marketing/legal pages stay cacheable.
-  if (isSessionGatedPage) {
-    response.headers.set("Cache-Control", "private, no-store");
-  }
-
   // Security headers. Framing is refused by the CSP's `frame-ancestors`; a
   // browser that reads it ignores X-Frame-Options, kept for older ones.
   response.headers.set("X-Content-Type-Options", "nosniff");
@@ -696,6 +678,13 @@ export function proxy(request: NextRequest) {
 
   // Paths whose credential is the URL itself (share view, invite, feed).
   setPathCredentialHeaders(pathname, response.headers);
+  // A page rendered for a session is `private, no-store`, path or cookie;
+  // only an anonymous one may be kept by the worker (see the module).
+  setPageCachePolicy(response.headers, {
+    sessionGated: isSessionGatedPage,
+    isPage: !isApiRoute && !isStaticFile && !pathname.startsWith("/i18n/"),
+    carriesSession: readSessionCookie(request.cookies) !== null,
+  });
   // COOP isolates this BrowsingContextGroup from cross-origin popups,
   // closing the Spectre-class side-channel surface a stray
   // `window.opener` reference would otherwise carry. CORP narrows the
@@ -718,7 +707,7 @@ export function proxy(request: NextRequest) {
 
   // CSP — permissive in dev, strict in production. Third-party hosts in
   // `connect-src` are gated to the surfaces that actually need them so a
-  // DOM-XSS on an unrelated page can't exfiltrate to them (V3 audit:
+  // DOM-XSS on an unrelated page can't exfiltrate to them (audit:
   // blanket chatgpt.com on /auth/login was a DOM-XSS exfil channel).
   //
   // F-5 (mobile security audit, 2026-05-16): `wbsapi.withings.net` used
@@ -841,6 +830,6 @@ export const config = {
     // the matcher and `apiHandler` performs the proxy's duties for it. The
     // alternation must stay equal to that list; `proxy-body-limit.test.ts`
     // compiles this exactly as Next does and checks.
-    "/((?!_next/static|_next/image|favicon.ico|sw\\.js|manifest\\.json|robots\\.txt|sitemap\\.xml|api/(?:import(?:/csv|/labs-csv|/medications-csv|/apple-health-export|/health-connect-export)?|admin/import-apple-health-export|admin/backups/upload|documents/inbound|medications/intake/(?:dose-history-import|bulk)|labs/ocr/extract|medications/[^/]+/ingredients/extract|user/avatar|measurements/batch|workouts/batch|insights/ecg|mood-entries/bulk|cycle/day-logs/bulk)/?$|(?!api/).*\\.(?:svg|png|jpg|jpeg|gif|webp|txt|xml)$).*)",
+    "/((?!_next/static|_next/image|favicon.ico|sw\\.js|manifest\\.json|robots\\.txt|sitemap\\.xml|api/(?:import(?:/csv|/labs-csv|/medications-csv|/apple-health-export|/health-connect-export|/fit|/gadgetbridge|/fhir-bundle)?|admin/import-apple-health-export|admin/backups/upload|documents/inbound|medications/intake/(?:dose-history-import|bulk)|labs/ocr/extract|medications/[^/]+/ingredients/extract|user/avatar|measurements/batch|workouts/batch|insights/ecg|mood-entries/bulk|cycle/day-logs/bulk|health-connect/batch)/?$|(?!api/).*\\.(?:svg|png|jpg|jpeg|gif|webp|txt|xml)$).*)",
   ],
 };

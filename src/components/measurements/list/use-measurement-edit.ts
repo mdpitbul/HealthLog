@@ -1,5 +1,6 @@
 "use client";
 
+import { parseDecimalEntry } from "@/lib/measurements/entry-units";
 import { useId, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 
@@ -8,6 +9,7 @@ import { ApiError, apiPut } from "@/lib/api/api-fetch";
 import { localizedApiError } from "@/lib/api/localized-error";
 import { toCanonicalMgdl } from "@/lib/glucose";
 import { useFormatters, useTranslations } from "@/lib/i18n/context";
+import { transformRescales } from "@/lib/measurements/display-transform";
 import { getUnitForType } from "@/lib/measurements/unit-map";
 import {
   VALUE_RANGES,
@@ -20,6 +22,11 @@ import {
 } from "@/lib/query-keys";
 
 import {
+  toGlucoseContextValue,
+  type GlucoseContextValue,
+} from "../glucose-context-select";
+
+import {
   MAX_COMMENT_LENGTH,
   toDateTimeLocalValue,
   type Measurement,
@@ -28,10 +35,13 @@ import type { MeasurementListData } from "./use-measurement-list-data";
 import type { MeasurementRowDisplay } from "./use-measurement-row-display";
 
 /**
- * The edit input's seed, in the preferred unit, so an imperial reader edits
- * in lb / in / °F (converted back on save), rounded so the input shows "210"
- * rather than a long float. Metric readers and legacy rows see the stored
- * value.
+ * The edit input's seed: the number the row shows, in the unit the label
+ * names. Every converted type seeds through the same display transform the
+ * list renders with, rounded to that transform's decimals, so a metric
+ * distance seeds "8.73" under "km" and an imperial weight seeds "210" under
+ * "lb". A metric reader used to get the stored value (8733 metres under a
+ * km label) because only the imperial branch was converted. A legacy row
+ * whose stored unit is not the type's canonical one keeps its stored value.
  */
 export function editSeedValue(
   {
@@ -44,19 +54,21 @@ export function editSeedValue(
   >,
   measurement: Measurement,
 ): number {
-  const rd = rowDisplay(measurement);
-  return editsConvertedGlucose(measurement)
-    ? rd.value
-    : unitDisplay.preference === "imperial" &&
-        unitDisplay.isTransformed(measurement.type) &&
-        measurement.unit === getUnitForType(measurement.type)
-      ? Math.round(rd.value * 100) / 100
-      : measurement.value;
+  if (editsConvertedGlucose(measurement)) return rowDisplay(measurement).value;
+  if (
+    unitDisplay.isTransformed(measurement.type) &&
+    measurement.unit === getUnitForType(measurement.type)
+  ) {
+    // `toDisplay` rounds a rescaling transform to its decimals and leaves an
+    // identity transform (metric kg, cm, °C) at the stored number.
+    return rowDisplay(measurement).value;
+  }
+  return measurement.value;
 }
 
 /**
  * The input's display-unit value inverted to the stored unit before the
- * request. Metric readers and legacy rows pass unchanged.
+ * request. Legacy rows pass unchanged.
  */
 export function storedValueFor(
   {
@@ -76,7 +88,9 @@ export function storedValueFor(
     editing.unit === getUnitForType(editing.type)
   ) {
     const inverted = unitDisplay.fromDisplay(editing.type, parsedValue);
-    return unitDisplay.preference === "imperial"
+    // A rescaled entry (lb, mi, km, km/h) lands on the canonical dialect's
+    // two decimals; an identity transform passes the typed number through.
+    return transformRescales(unitDisplay.transformFor(editing.type))
       ? Math.round(inverted * 100) / 100
       : inverted;
   }
@@ -102,6 +116,14 @@ export function editValueRange(
 
 type Translate = ReturnType<typeof useTranslations>["t"];
 
+/** The edit sheet's draft; the dismissal guard compares it with its seed. */
+interface EditDraft {
+  value: string;
+  measuredAt: string;
+  notes: string;
+  glucoseContext: GlucoseContextValue | null;
+}
+
 /** The sentence for a value outside its band, in the unit the input shows. */
 export function outOfRangeMessage(
   display: Pick<MeasurementRowDisplay, "rowDisplay">,
@@ -117,6 +139,22 @@ export function outOfRangeMessage(
   return range.unit
     ? t("measurements.valueOutOfRange", { ...bounds, unit: range.unit })
     : t("measurements.valueOutOfRangeNoUnit", bounds);
+}
+
+/** The draft an edit opens with: the reading as it is stored, in the display unit. */
+function editDraftFor(
+  display: Pick<
+    MeasurementRowDisplay,
+    "unitDisplay" | "editsConvertedGlucose" | "rowDisplay"
+  >,
+  measurement: Measurement,
+): EditDraft {
+  return {
+    value: String(editSeedValue(display, measurement)),
+    measuredAt: toDateTimeLocalValue(measurement.measuredAt),
+    notes: (measurement.notes ?? "").slice(0, MAX_COMMENT_LENGTH),
+    glucoseContext: toGlucoseContextValue(measurement.glucoseContext),
+  };
 }
 
 /**
@@ -157,10 +195,14 @@ export function useMeasurementEdit({
   const [editValue, setEditValue] = useState("");
   const [editMeasuredAt, setEditMeasuredAt] = useState("");
   const [editNotes, setEditNotes] = useState("");
-  const [editSeed, setEditSeed] = useState({
+  // #1407 — the meal context of a blood glucose reading; null is "none".
+  const [editGlucoseContext, setEditGlucoseContext] =
+    useState<GlucoseContextValue | null>(null);
+  const [editSeed, setEditSeed] = useState<EditDraft>({
     value: "",
     measuredAt: "",
     notes: "",
+    glucoseContext: null,
   });
   const [editError, setEditError] = useState<string | null>(null);
   // A refused value is said under the value input, not in the banner.
@@ -169,7 +211,6 @@ export function useMeasurementEdit({
   // The error banner is linked to the inputs through `aria-describedby`, so a
   // screen reader announces why a submit was refused.
   const editErrorId = useId();
-  const editValueErrorId = useId();
   // The sheet's footer is a slot the form portals its buttons into.
   const editFormId = useId();
   const [editFooterEl, setEditFooterEl] = useState<HTMLDivElement | null>(null);
@@ -177,22 +218,22 @@ export function useMeasurementEdit({
   const updateMutation = useMutation({
     mutationFn: async ({
       id,
-      value,
-      measuredAt,
-      notes,
+      ...body
     }: {
       id: string;
-      value: number;
+      value?: number;
       measuredAt: string;
       notes: string | null;
+      glucoseContext?: GlucoseContextValue | null;
     }) => {
-      await apiPut(`/api/measurements/${id}`, { value, measuredAt, notes });
+      await apiPut(`/api/measurements/${id}`, body);
     },
     onSuccess: () => {
       setEditSeed({
         value: editValue,
         measuredAt: editMeasuredAt,
         notes: editNotes,
+        glucoseContext: editGlucoseContext,
       });
       dismissEdit();
       void invalidateKeys(queryClient, measurementDependentKeys);
@@ -218,6 +259,7 @@ export function useMeasurementEdit({
       value: editValue,
       measuredAt: editMeasuredAt,
       notes: editNotes,
+      glucoseContext: editGlucoseContext,
     },
     blocked: updateMutation.isPending || deleteMutation.isPending,
   });
@@ -228,16 +270,12 @@ export function useMeasurementEdit({
       return;
     }
 
-    const seedValue = editSeedValue(display, measurement);
-    const seed = {
-      value: String(seedValue),
-      measuredAt: toDateTimeLocalValue(measurement.measuredAt),
-      notes: (measurement.notes ?? "").slice(0, MAX_COMMENT_LENGTH),
-    };
+    const seed = editDraftFor(display, measurement);
     setEditing(measurement);
     setEditValue(seed.value);
     setEditMeasuredAt(seed.measuredAt);
     setEditNotes(seed.notes);
+    setEditGlucoseContext(seed.glucoseContext);
     setEditSeed(seed);
     setEditError(null);
     setEditValueError(null);
@@ -272,8 +310,9 @@ export function useMeasurementEdit({
 
     setEditError(null);
     setEditValueError(null);
-    const parsedValue = Number(editValue);
-    if (!Number.isFinite(parsedValue)) {
+    // The field takes a decimal comma like the add form's.
+    const parsedValue = parseDecimalEntry(editValue);
+    if (parsedValue === null) {
       setEditValueError(t("measurements.invalidValue"));
       return;
     }
@@ -297,9 +336,15 @@ export function useMeasurementEdit({
 
     updateMutation.mutate({
       id: editing.id,
-      value: canonicalValue,
+      // An untouched value is not sent: converted back from mmol/L or pounds
+      // it can land a rounding step off the stored one, which a connected
+      // source's row would refuse as a value edit.
+      ...(editValue !== editSeed.value && { value: canonicalValue }),
       measuredAt: measuredDate.toISOString(),
       notes: editNotes.trim() ? editNotes.trim() : null,
+      ...(editing.type === "BLOOD_GLUCOSE" && {
+        glucoseContext: editGlucoseContext,
+      }),
     });
   }
 
@@ -311,11 +356,12 @@ export function useMeasurementEdit({
     setEditMeasuredAt,
     editNotes,
     setEditNotes,
+    editGlucoseContext,
+    setEditGlucoseContext,
     editError,
     editErrorId,
     editErrorDescriptor: editError ? editErrorId : undefined,
     editValueError,
-    editValueErrorId,
     editFormId,
     editFooterEl,
     setEditFooterEl,

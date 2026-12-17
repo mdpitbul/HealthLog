@@ -23,6 +23,11 @@
  */
 import { prisma } from "@/lib/db";
 import { readRecentReadings } from "@/lib/insights/recent-readings";
+import { countLiveReadingsPerType } from "@/lib/measurements/newest-per-type";
+import {
+  hrvMetricStatusMeta,
+  readPrimaryHrvMeasure,
+} from "@/lib/measurements/hrv-measure-read";
 import {
   getMetricArchetypeSystemPrompt,
   getMetricArchetypeUserPrompt,
@@ -35,7 +40,7 @@ import {
   type MetricStatusMetricId,
 } from "@/lib/insights/metric-status-registry";
 import { computeSteadyRun } from "@/lib/insights/assessment-context";
-import { getAgeFromDateOfBirth } from "@/lib/analytics/pulse-targets";
+import { ageInYears } from "@/lib/tz/date-only";
 import { lookupNormalRange } from "@/lib/insights/derived/norms";
 import { buildMetricSignal } from "@/lib/insights/metric-signal";
 import { PROMPT_VERSION } from "@/lib/ai/prompts/base-system";
@@ -68,7 +73,7 @@ import {
   textStatusCodec,
   type StatusCardContext,
 } from "@/lib/insights/status-pipeline";
-import { readSleepNights } from "@/lib/measurements/list/sleep-nights";
+import { readSleepNightPoints } from "@/lib/measurements/list/sleep-nights";
 import { loadUserSourcePriority } from "@/lib/rollups/measurement-read";
 import { annotate } from "@/lib/logging/context";
 import { binaryReferenceSex } from "@/lib/profile/sex";
@@ -102,14 +107,23 @@ export interface MetricStatusResult {
   insufficient?: boolean;
 }
 
-/** Count this metric's live (non-deleted) readings — the empty-data gate. */
+/**
+ * Whether this metric has a live (non-deleted) reading — the empty-data
+ * gate. One descent of the live index that stops at the first row; a count
+ * here read every reading of a dense stream on each card load to compare
+ * the total with zero.
+ */
 async function countMetricReadings(
   userId: string,
   meta: MetricStatusMeta,
 ): Promise<number> {
-  return prisma.measurement.count({
-    where: { userId, type: meta.measurementType, deletedAt: null },
-  });
+  const present = await countLiveReadingsPerType(
+    userId,
+    [meta.measurementType],
+    1,
+    null,
+  );
+  return present.get(meta.measurementType) ?? 0;
 }
 
 /**
@@ -129,8 +143,8 @@ export async function generateMetricStatus(args: {
   /** Read-only navigation path — never blocks on the provider. */
   readOnly?: boolean;
 }): Promise<MetricStatusResult> {
-  const meta = getMetricStatusMeta(args.metric);
-  if (!meta) {
+  const registered = getMetricStatusMeta(args.metric);
+  if (!registered) {
     // Defensive — the route Zod-validates against the registry, so an
     // unknown id never reaches here. Treat as insufficient rather than
     // throwing so a stale caller degrades gracefully.
@@ -142,8 +156,23 @@ export async function generateMetricStatus(args: {
       insufficient: true,
     };
   }
+  const meta = await metricStatusMetaForUser(args.userId, registered);
   const prepared = await prepareMetricStatus(meta, args);
   return (await runPreparedStatusCard(prepared)) as MetricStatusResult;
+}
+
+/**
+ * The registry entry as this account's card reads it. Every metric but HRV
+ * reads its one type; HRV reads the account's HRV measure, RMSSD whenever
+ * there is any and SDNN only without (`hrv-measure.ts`), never both.
+ */
+export async function metricStatusMetaForUser(
+  userId: string,
+  meta: MetricStatusMeta,
+): Promise<MetricStatusMeta> {
+  if (meta.id !== "HEART_RATE_VARIABILITY") return meta;
+  const measure = await readPrimaryHrvMeasure(userId);
+  return measure ? hrvMetricStatusMeta(meta, measure) : meta;
 }
 
 /**
@@ -400,6 +429,7 @@ async function buildMetricSnapshot(
       newestDaysAgo,
       dateOfBirth: user?.dateOfBirth ?? null,
       gender: user?.gender ?? null,
+      userTz,
     });
 
   const snapshot = {
@@ -489,21 +519,17 @@ async function readMetricPoints(
     // The latest 365 nights, the sleep twin of the 365 latest readings the
     // other types read (`readRecentReadings`). A cut on stage rows instead (2190 of them) reached
     // back a few weeks on a stage-rich watch and began mid-night.
-    const nights = (
-      await readSleepNights(
+    points.push(
+      ...(await readSleepNightPoints(
         userId,
         userTz,
         await loadUserSourcePriority(userId),
-        { maxNights: 365, newest: true },
-      )
-    ).filter((n) => n.asleepMinutes > 0);
-    for (const n of nights) {
-      points.push({ measuredAt: n.measuredAt, value: n.asleepMinutes });
-    }
-    measurements = nights.map((n) => ({ measuredAt: n.measuredAt }));
+      )),
+    );
+    measurements = points.map((p) => ({ measuredAt: p.measuredAt }));
   } else {
     // The latest 365 readings, never less than the last 30 days.
-    const rows = await readRecentReadings(userId, meta.measurementType);
+    const rows = await readRecentReadings(userId, meta.measurementType, userTz);
     for (const m of rows) {
       points.push({
         measuredAt: m.measuredAt,
@@ -526,9 +552,10 @@ function metricRangeAndSignal(args: {
   newestDaysAgo: number | null;
   dateOfBirth: Date | null;
   gender: string | null;
+  userTz: string;
 }) {
   const { meta, reading, graded, newestDaysAgo } = args;
-  const ageYears = getAgeFromDateOfBirth(args.dateOfBirth);
+  const ageYears = ageInYears(args.dateOfBirth, args.userTz);
   const sex = binaryReferenceSex(args.gender);
 
   // v1.10.0 — sharpen the coarse registry `normalRange` with the

@@ -7,6 +7,7 @@
  * records are resolved here, in the order they always were. `null` means the
  * medication is not the record's.
  */
+import { resolveServerLocale } from "@/lib/i18n/server-locale";
 import type { Medication, MedicationSchedule } from "@/generated/prisma/client";
 import { medicationWindow } from "@/lib/medications/course-window";
 import { prisma } from "@/lib/db";
@@ -27,6 +28,7 @@ import {
   estimateUnitsRunwayDays,
 } from "@/lib/medications/supply-runway";
 import { serializeScheduleUnitsPerDose } from "@/lib/medications/schedule-units-dto";
+import { offeredInjectionSites } from "@/lib/medications/injection-sites";
 import {
   dueSchedules,
   isRecordOnly,
@@ -42,6 +44,11 @@ import {
 } from "@/lib/medications/course-authority";
 import { MEDICATION_SCHEDULE_ORDER } from "@/lib/medications/read-order";
 import { withMedicationNote } from "@/lib/medications/medication-note";
+import {
+  buildLeafletSearch,
+  type MedicineRegistryChoice,
+} from "@/lib/medications/leaflet-registries";
+import { resolvedLowStockTriggerDays } from "@/lib/medications/low-stock-trigger";
 
 export type ReadUser = Pick<SessionUser, "id" | "timezone" | "locale">;
 type MedicationWithSchedules = Medication & {
@@ -183,7 +190,22 @@ async function loadStock(
           isRecordOnly(medication) ? [] : schedulesDto,
           Number(medication.unitsPerDose),
         );
-  return { schedulesDto, stockUnitsRemaining, stockDosesRemaining, runwayDays };
+  const prefsRow = await prisma.user.findUnique({
+    where: { id: medication.userId },
+    select: { notificationPrefs: true },
+  });
+  const lowStockTriggerDays = resolvedLowStockTriggerDays({
+    notificationPrefs: prefsRow?.notificationPrefs ?? null,
+    reorderLeadDays: medication.reorderLeadDays,
+    schedules: isRecordOnly(medication) ? [] : schedulesDto,
+  });
+  return {
+    schedulesDto,
+    stockUnitsRemaining,
+    stockDosesRemaining,
+    runwayDays,
+    lowStockTriggerDays,
+  };
 }
 
 /** The detail answer of one medication, or null for the route's 404. */
@@ -191,8 +213,10 @@ export async function readMedication(input: {
   user: ReadUser;
   grantId: string | null;
   id: string;
+  /** The caller's medicine registry (#1430), for `leafletSearch`. */
+  leafletRegistry: MedicineRegistryChoice;
 }): Promise<Record<string, unknown> | null> {
-  const { user, grantId, id } = input;
+  const { user, grantId, id, leafletRegistry } = input;
   const medication = await prisma.medication.findUnique({
     where: { id },
     include: { schedules: { orderBy: MEDICATION_SCHEDULE_ORDER } },
@@ -201,7 +225,13 @@ export async function readMedication(input: {
   if (!medication || medication.userId !== user.id) {
     return null;
   }
-  return medicationDetail({ user, grantId, medication, announce: true });
+  return medicationDetail({
+    user,
+    grantId,
+    medication,
+    announce: true,
+    leafletRegistry,
+  });
 }
 
 /**
@@ -218,6 +248,11 @@ export async function medicationDetail(input: {
    * read model passes false and keeps its own action.
    */
   announce: boolean;
+  /**
+   * #1430 — the CALLER's medicine registry (the person in front of the
+   * screen, not the record), from which `leafletSearch` is built.
+   */
+  leafletRegistry: MedicineRegistryChoice;
 }): Promise<Record<string, unknown>> {
   const { user, grantId, medication } = input;
   const id = medication.id;
@@ -244,8 +279,13 @@ export async function medicationDetail(input: {
     });
   }
 
-  const { schedulesDto, stockUnitsRemaining, stockDosesRemaining, runwayDays } =
-    await loadStock(user, id, medication);
+  const {
+    schedulesDto,
+    stockUnitsRemaining,
+    stockDosesRemaining,
+    runwayDays,
+    lowStockTriggerDays,
+  } = await loadStock(user, id, medication);
 
   // The composition per unit, labelled in the account language.
   const ingredientRows = await prisma.medicationIngredient.findMany({
@@ -268,6 +308,12 @@ export async function medicationDetail(input: {
     )
   ).get(id);
 
+  // #1784 — the account-wide exclusion behind `offeredInjectionSites`.
+  const siteOwner = await prisma.user.findUnique({
+    where: { id: user.id },
+    select: { globalExcludedInjectionSites: true },
+  });
+
   const body = {
     // The row with its sealed note swapped for the decrypted `note` (#1371);
     // the ciphertext column never leaves the server.
@@ -279,6 +325,11 @@ export async function medicationDetail(input: {
     category,
     categoryLabel,
     ...courseFields,
+    // #1784 — the sites a picker offers, resolved (see the list read).
+    offeredInjectionSites: offeredInjectionSites(
+      medication,
+      siteOwner?.globalExcludedInjectionSites ?? [],
+    ),
     nextDueAt: display ? display.at.toISOString() : null,
     // The server's own reminder decision, published resolved.
     remindersActive: sendsMedicationReminders(medication, {
@@ -295,7 +346,15 @@ export async function medicationDetail(input: {
     stockUnitsRemaining,
     stockDosesRemaining,
     runwayDays,
-    ingredients: toIngredientDtos(ingredientRows, user.locale ?? null),
+    lowStockTriggerDays,
+    ingredients: toIngredientDtos(
+      ingredientRows,
+      await resolveServerLocale({ userLocale: user.locale ?? null }),
+    ),
+    // #1430 — the official registry search for this medication, built from
+    // the static template table; null when the caller chose no registry.
+    // Nothing is fetched: a client opens `url` in a new tab.
+    leafletSearch: buildLeafletSearch(input.leafletRegistry, medication),
     // The records this medication relates to (`src/lib/links/`).
     related: await buildRelated(prisma, {
       userId: user.id,

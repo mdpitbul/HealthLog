@@ -9,6 +9,10 @@ overrides:
   "hono@<4.13.16": "^4.13.16"
   "baseline-browser-mapping@<2.11.0": "^2.11.0"
   "sharp@<0.35.4": "^0.35.4"
+  # GHSA-7589-6fvf-x4pw (effect <= 3.22.0, HIGH, ReDoS in a compiled
+  # template-literal regex), reached through prisma -> @prisma/config. Mirrored
+  # for /opt/prisma-cli in docker/prisma-cli/package.json.
+  "effect@<3.22.1": "^3.22.1"
   # GHSA-55q2-fjhq-7xh7: a crafted document gets past the sanitiser and its
   # markup survives into the output. The copy here is jspdf's optional HTML
   # renderer, which the doctor-report PDF path reaches.
@@ -16,7 +20,7 @@ overrides:
   # GHSA-cg2g-xh64-v4q7 (a SAFE_FOR_TEMPLATES bypass) with GHSA-mrv2-3pqr-j5jr
   # (an IN_PLACE hook that removes a parent) to 3.4.17. jspdf 4.2.1, the
   # newest release, still allows the flagged range.
-  "dompurify@<3.4.17": "^3.4.17"
+  "dompurify@<3.4.18": "^3.4.18"
   # CVE-2026-69153. Next declares an exact `postcss@8.4.31`, so nothing except
   # this bound moves it. The build has run on the 8.5 line since the first
   # bump; the fix landed in 8.5.23.
@@ -26,8 +30,8 @@ overrides:
   # serveStatic double decode fixed in 2.1.3 has no fix on the 1.x line, so
   # the bound moves to 2.x, which the MCP SDK accepts (`^1.19.9 || ^2.0.5`).
   # The app never calls serveStatic; the copy sits on the MCP path all the
-  # same. Mirrored for /opt/prisma-cli in the Dockerfile, where an older
-  # @prisma/dev once pulled it in.
+  # same. Mirrored for /opt/prisma-cli in docker/prisma-cli/package.json,
+  # where an older @prisma/dev once pulled it in.
   "@hono/node-server@<2.1.3": "^2.1.3"
   "picomatch@<4.0.4": "^4.0.4"
   # CVE-2026-111181 (HIGH) raised the floor from 2.3.0. The copy arrives
@@ -55,6 +59,12 @@ overrides:
   # CVE-2026-110306 raised it again to 3.1.9.
   "fast-uri@<3.1.9": "^3.1.9"
   "flatted@<3.4.2": "^3.4.2"
+  # GHSA-ghv9-86vm-4v8m: command injection when spawning a batch file on
+  # Windows. The copies arrive under the MCP SDK's stdio client, eslint and
+  # other build tooling, and under prisma's CLI (mirrored for /opt/prisma-cli
+  # in docker/prisma-cli/package.json). The image never runs on Windows, but
+  # the floor keeps the audit at zero.
+  "cross-spawn@<7.1.2": "^7.1.2"
   # GHSA-jqcg-44mw-7w3h: IP spoofing through IPv4-mapped addresses. It
   # arrives under express in the MCP SDK; the app resolves client IPs itself,
   # but the copy sits on a production path.
@@ -67,6 +77,19 @@ overrides:
   # The scanner suggests 10.x (latest), but the ReDoS fix is backported: only
   # <3.1.4 is vulnerable, so the 3.x line stays where its consumers expect it.
   "minimatch@<3.1.4": "^3.1.4"
+  # GHSA-g3hv-75wg-m249 (minimatch 7.0.0 to 11.0.0) and GHSA-3g3m-2fjr-6pw4
+  # (glob 9.0.0 to 14.0.1). Both are development-only: glob 10 and minimatch 9
+  # arrive under testcontainers -> archiver -> archiver-utils, minimatch 10
+  # under Stryker, ts-morph (shadcn) and typescript-eslint. No release of
+  # archiver-utils leaves glob 10, and Stryker still asks for ~10.2.4, so no
+  # parent bump reaches them. archiver-utils calls only `glob.sync(pattern,
+  # options)`, which glob 14 still exports, and every integration run loads
+  # archiver through testcontainers. The 3.x and 5.x minimatch lines sit below
+  # the advisory range and stay put. GHSA-3924-r96c-gp9w (minimatch 11.0.6 to
+  # 11.0.9, a `__proto__` key skews the shared matcher cache) raised the floor
+  # to 11.0.10; still development-only, the image carries no 11.x copy.
+  "glob@>=9.0.0 <14.0.2": "^14.0.2"
+  "minimatch@>=7.0.0 <11.0.10": "^11.0.10"
   # Address4 decoded leading-zero octets as decimal, so `010.0.0.1` parsed as
   # 10.0.0.1 rather than being rejected. That is the exact alt-notation class
   # `isPublicUrl` exists to catch, and this copy arrives under the MCP SDK's
@@ -82,9 +105,9 @@ overrides:
   # path, not under a request, but a red audit blocks the whole release train.
   "deepmerge-ts@<8.0.0": "^8.0.0"
   # CVE-2026-59952. The copy arrives through prisma's local dev server, not
-  # ours to call. Mirrored for /opt/prisma-cli in the Dockerfile,
-  # where the flagged 1.2.0 landed. 1.4.2 is the same major, so no consumer is
-  # dragged onto a new one.
+  # ours to call. Mirrored for /opt/prisma-cli in
+  # docker/prisma-cli/package.json, where the flagged 1.2.0 landed. 1.4.2 is
+  # the same major, so no consumer is dragged onto a new one.
   "valibot@<1.4.2": "^1.4.2"
 
   # GHSA-p498-v437-472g. eslint's filesystem layer; development-only, but the
@@ -116,10 +139,15 @@ overrides:
   # GHSA-8hrf-8g6f-7xwp, GHSA-hqq3-7jhf-c5jx, GHSA-5x38-2vff-x55p: signature,
   # certificate-chain and TLS-record flaws in node-forge <= 1.4.0;
   # GHSA-3cc4-3294-vgjf, GHSA-6889-vf6x-f3g5, GHSA-w4xr-hqv8-ch44,
-  # GHSA-6cv4-p8m7-4r25 and GHSA-j8rw-jp99-435v in <= 1.4.2. It arrives only
-  # through @parse/node-apn, which pins 1.4.2 exactly; the app signs APNs
-  # requests with a token key and never reaches its certificate path.
-  "node-forge@<1.4.3": "^1.4.3"
+  # GHSA-6cv4-p8m7-4r25 and GHSA-j8rw-jp99-435v in <= 1.4.2, GHSA-w73w-hhm4-q25p
+  # (multi-prime RSA keys) in 1.4.3. It arrives only through
+  # @parse/node-apn, which pins 1.4.2 exactly; the app signs APNs requests
+  # with a token key and never reaches its certificate path.
+  "node-forge@<1.4.4": "^1.4.4"
+  # CVE-2026-140009 (ws < 7.5.14, HIGH), reached only through
+  # @next/bundle-analyzer -> webpack-bundle-analyzer, a dev dependency for the
+  # bundle report. The bound stops at the 7.x line so the 8.x copy stays put.
+  "ws@>=7.0.0 <7.5.14": "~7.5.14"
 
 allowBuilds:
   "@prisma/engines": true

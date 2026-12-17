@@ -15,6 +15,7 @@ import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -46,7 +47,44 @@ const OFFHOST_KEY = "e".repeat(64);
 const work = mkdtempSync(join(tmpdir(), "hl-db-backup-"));
 const backups = join(work, "backups");
 const shims = join(work, "bin");
+const tooOldBin = join(work, "too-old-bin");
+const tooOldRan = join(work, "too-old-ran");
 const originalPath = process.env.PATH;
+
+/** The test server's major, from `server_version_num`. */
+async function testServerMajor(): Promise<number> {
+  const client = await connect(process.env.DATABASE_URL ?? "");
+  try {
+    const { rows } = await client.query(
+      "SELECT current_setting('server_version_num')::int AS n",
+    );
+    return Math.floor(Number(rows[0].n) / 10000);
+  } finally {
+    await client.end();
+  }
+}
+
+/**
+ * `pg_dump` / `pg_restore` one major older than the test server (#1431).
+ * They answer `--version` and nothing else: any other call is written to
+ * `tooOldRan` and fails, so a case can prove the tool was never run.
+ */
+function writeTooOldClient(major: number): void {
+  mkdirSync(tooOldBin, { recursive: true });
+  for (const tool of ["pg_dump", "pg_restore"]) {
+    const path = join(tooOldBin, tool);
+    writeFileSync(
+      path,
+      `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "${tool} (PostgreSQL) ${major}.4"; exit 0; fi
+echo "${tool} $*" >> ${JSON.stringify(tooOldRan)}
+echo "${tool}: error: aborting because of server version mismatch" >&2
+exit 1
+`,
+    );
+    chmodSync(path, 0o755);
+  }
+}
 
 /** The id of the container that serves DATABASE_URL. */
 function containerId(): string {
@@ -67,7 +105,16 @@ function containerId(): string {
  * `pg_dump` / `pg_restore` that run inside the database container. The
  * connection comes from the PG* variables the core sets; host and port become
  * the container's own. A file argument that exists on this machine is sent on
- * standard input, which both tools read when no file is named.
+ * standard input, which both tools read when no file is named. A `--file`
+ * names a path on this machine, which the container cannot see, so the
+ * forwarder takes it off the command and writes the tool's output there
+ * itself.
+ *
+ * The docker client's standard output is always a pipe this forwarder owns,
+ * never a descriptor handed down from the caller. Handed down, it is shared
+ * with whatever opened it, and a non-blocking flag set there made the
+ * client's write fail with EAGAIN ("write /dev/stdout: resource temporarily
+ * unavailable"): the dump before migrating failed on a working database.
  */
 function writeShims(container: string): void {
   for (const tool of ["pg_dump", "pg_restore"]) {
@@ -76,8 +123,18 @@ function writeShims(container: string): void {
       path,
       `#!/usr/bin/env node
 const { spawn } = require("node:child_process");
-const { createReadStream, existsSync } = require("node:fs");
+const { createReadStream, createWriteStream, existsSync } = require("node:fs");
 const args = process.argv.slice(2);
+let output = null;
+for (let i = 0; i < args.length; i++) {
+  if (args[i].startsWith("--file=")) {
+    output = args[i].slice("--file=".length);
+    args.splice(i--, 1);
+  } else if (args[i] === "-f" || args[i] === "--file") {
+    output = args[i + 1];
+    args.splice(i--, 2);
+  }
+}
 let input = null;
 if (args.length && !args[args.length - 1].startsWith("-") && existsSync(args[args.length - 1])) {
   input = args.pop();
@@ -91,7 +148,7 @@ env.push("-e", "PGHOST=127.0.0.1", "-e", "PGPORT=5432");
 // input that is already at its end, the docker client can close the stream
 // before all of the tool's output has arrived.
 const child = spawn("docker", ["exec", ...(input ? ["-i"] : []), ...env, ${JSON.stringify(container)}, ${JSON.stringify(tool)}, ...args], {
-  stdio: [input ? "pipe" : "ignore", "inherit", "inherit"],
+  stdio: [input ? "pipe" : "ignore", "pipe", "inherit"],
 });
 // A docker client that exits before it has read all of the input closes the
 // pipe under us; that is the tool's failure to report, not a crash of this
@@ -104,7 +161,25 @@ if (input) {
   child.stdin.on("error", (err) => process.stderr.write("shim stdin: " + err.code + "\\n"));
   createReadStream(input).pipe(child.stdin);
 }
-child.on("exit", (code, signal) => process.exit(code ?? (signal ? 1 : 0)));
+// The file exists (the caller creates it owner-only); "w" truncates and
+// keeps its mode, as the tool's own --file does.
+const sink = output ? createWriteStream(output, { flags: "w" }) : process.stdout;
+child.stdout.pipe(sink);
+const sinkDone = output
+  ? new Promise((resolve, reject) => {
+      sink.once("finish", resolve);
+      sink.once("error", reject);
+    })
+  : new Promise((resolve) => child.stdout.once("end", resolve));
+child.on("close", (code, signal) => {
+  sinkDone.then(
+    () => { process.exitCode = code ?? (signal ? 1 : 0); },
+    (err) => {
+      process.stderr.write("shim output: " + err.message + "\\n");
+      process.exitCode = 1;
+    },
+  );
+});
 `,
     );
     chmodSync(path, 0o755);
@@ -133,6 +208,7 @@ beforeAll(async () => {
   mkdirSync(shims, { recursive: true });
   mkdirSync(backups, { recursive: true });
   writeShims(containerId());
+  writeTooOldClient((await testServerMajor()) - 1);
   process.env.PATH = `${shims}:${originalPath}`;
   for (const name of ["dump-a", "dump-b", "dump-c"]) {
     await prisma.user.create({
@@ -391,7 +467,10 @@ describe("the nightly database dump", { shuffle: false }, () => {
       directoryStatus: layer,
     });
     vi.unstubAllEnvs();
+    // `error` first in the shape: a failed upload then prints its reason in
+    // the diff instead of only "failed".
     expect(uploaded).toMatchObject({
+      error: null,
       status: "succeeded",
       local: "not_persistent",
       offhost: "uploaded",
@@ -595,8 +674,14 @@ describe("the dump before migrating", () => {
 
   it("writes a checked dump with its manifest, and keeps the last two", async () => {
     for (let i = 0; i < 3; i++) {
-      if (i > 0) await new Promise((r) => setTimeout(r, 1100));
-      const { code, errors } = await preMigration({ DB_BACKUP_DIR: preDir });
+      // A second of its own for every dump, the first included: a case that
+      // ran just before may have dumped within this second.
+      await new Promise((r) => setTimeout(r, 1100));
+      // Another image each round: the same image and state reuse the dump.
+      const { code, errors } = await preMigration({
+        DB_BACKUP_DIR: preDir,
+        NEXT_PUBLIC_APP_VERSION: `0.0.${i}`,
+      });
       // One shuffled nightly run saw a 1 here with the reason swallowed by
       // the console spy; the message carries it next time.
       expect(code, errors).toBe(0);
@@ -611,6 +696,21 @@ describe("the dump before migrating", () => {
     );
     expect(manifest.kind).toBe("pre-migration");
     expect(manifest.rowCounts["public.users"]).toBe(await prisma.user.count());
+  });
+
+  it("writes no second dump for the same image and state", async () => {
+    // An image of its own, dumped here first: the case must not lean on the
+    // dumps another case left behind, since a shuffled run may put it first.
+    // A second of its own, so the name cannot meet the last dump's.
+    await new Promise((r) => setTimeout(r, 1100));
+    const env = { DB_BACKUP_DIR: preDir, NEXT_PUBLIC_APP_VERSION: "0.0.same" };
+    const first = await preMigration(env);
+    expect(first.code, first.errors).toBe(0);
+    const before = readdirSync(preDir).sort();
+    expect(before.some((n) => n.endsWith("-pre-migration.dump"))).toBe(true);
+    const { code, errors } = await preMigration(env);
+    expect(code, errors).toBe(0);
+    expect(readdirSync(preDir).sort()).toEqual(before);
   });
 
   it("does nothing when switched off", async () => {
@@ -668,12 +768,34 @@ describe("the dump before migrating", () => {
     await new Promise((r) => setTimeout(r, 1100));
     const before = readdirSync(preDir).sort();
     process.env.PATH = `${failing}:${originalPath}`;
-    const { code, errors } = await preMigration({ DB_BACKUP_DIR: preDir });
+    const { code, errors } = await preMigration({
+      DB_BACKUP_DIR: preDir,
+      NEXT_PUBLIC_APP_VERSION: "0.0.fail",
+    });
     process.env.PATH = `${shims}:${originalPath}`;
     expect(code).toBe(1);
     expect(errors).toMatch(
       /the database dump before migrating failed: .*No space left/,
     );
+    expect(readdirSync(preDir).sort()).toEqual(before);
+  });
+
+  it("stops the boot with its own code and both majors when the server is newer than the client", async () => {
+    await new Promise((r) => setTimeout(r, 1100));
+    const before = readdirSync(preDir).sort();
+    const major = await testServerMajor();
+    process.env.PATH = `${tooOldBin}:${originalPath}`;
+    const { code, errors } = await preMigration({
+      DB_BACKUP_DIR: preDir,
+      NEXT_PUBLIC_APP_VERSION: "0.0.old",
+    });
+    process.env.PATH = `${shims}:${originalPath}`;
+    expect(code, errors).toBe(3);
+    expect(errors).toContain(
+      `This image's PostgreSQL client (pg_dump) is ${major - 1}; your server is ${major}.`,
+    );
+    expect(errors).not.toContain("version mismatch");
+    expect(existsSync(tooOldRan)).toBe(false);
     expect(readdirSync(preDir).sort()).toEqual(before);
   });
 });
@@ -702,5 +824,135 @@ describe("two dumps in the same second", () => {
         .sort()
         .map((n) => [n, readFileSync(join(dir, n)).length]),
     ).toEqual(before);
+  });
+});
+
+// #1431: the image's client major caps the server major. Against a real
+// server, with a client one major older that answers only `--version`.
+describe("a server newer than this image's client", () => {
+  const dir = join(work, "too-old");
+  const target = `too_old_${process.pid}_${Date.now()}`;
+  const tooOldRunAt = new Date("2027-01-01T01:30:00Z");
+  let targetUrl = "";
+
+  beforeAll(async () => {
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(dir, { recursive: true });
+    // A good dump to restore, written with the real client first.
+    const { createDatabaseDump } =
+      await import("@/lib/database-backup/dump-core.mjs");
+    await createDatabaseDump({
+      databaseUrl: process.env.DATABASE_URL ?? "",
+      dir,
+      kind: "daily",
+      now: new Date("2026-12-30T01:30:00Z"),
+    });
+    const admin = await connect(process.env.DATABASE_URL ?? "");
+    await admin.query(`CREATE DATABASE ${target}`);
+    await admin.end();
+    const url = new URL(process.env.DATABASE_URL ?? "");
+    url.pathname = `/${target}`;
+    targetUrl = url.toString();
+    process.env.PATH = `${tooOldBin}:${originalPath}`;
+  });
+
+  afterAll(async () => {
+    process.env.PATH = `${shims}:${originalPath}`;
+    const admin = await connect(process.env.DATABASE_URL ?? "");
+    await admin.query(`DROP DATABASE IF EXISTS ${target} WITH (FORCE)`);
+    await admin.end();
+    // The failed run below is the newest row in the shared run table. Left
+    // behind, it becomes `lastFailure` for the nightly-dump cases when a
+    // shuffled run puts this block first.
+    await prisma.databaseBackupRun.deleteMany({
+      where: { startedAt: tooOldRunAt },
+    });
+  });
+
+  it("fails the nightly dump with both majors, writes nothing, and the readiness signal fails at once", async () => {
+    const major = await testServerMajor();
+    const before = readdirSync(dir).sort();
+    const now = tooOldRunAt;
+    const report = await runDatabaseBackup(prisma, {
+      now,
+      env: { ...process.env, DB_BACKUP_DIR: dir },
+    });
+    expect(report.status).toBe("failed");
+    expect(report.error).toMatch(
+      new RegExp(
+        `^This image's PostgreSQL client \\(pg_dump\\) is ${major - 1}; your server is ${major}\\.`,
+      ),
+    );
+    expect(existsSync(tooOldRan)).toBe(false);
+    expect(readdirSync(dir).sort()).toEqual(before);
+
+    const health = await getDatabaseBackupHealth(
+      new Date("2027-01-01T02:00:00Z"),
+      { ...process.env, DB_BACKUP_DIR: dir },
+    );
+    expect(
+      evaluateDatabaseDump({
+        now: new Date("2027-01-01T02:00:00Z"),
+        dump: health,
+        dumpWatchedSince: null,
+      }),
+    ).toMatchObject({
+      state: "failing",
+      reason: "client_too_old",
+      params: { client: major - 1, server: major },
+    });
+  });
+
+  it("refuses the restore into an empty database before pg_restore runs", async () => {
+    const major = await testServerMajor();
+    const errors: string[] = [];
+    const spyErr = vi
+      .spyOn(console, "error")
+      .mockImplementation((l: string) => void errors.push(String(l)));
+    const spyLog = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const code = await restoreMain(["latest"], {
+        ...process.env,
+        DB_BACKUP_DIR: dir,
+        DATABASE_URL: targetUrl,
+      });
+      expect(code, errors.join("\n")).toBe(1);
+    } finally {
+      spyErr.mockRestore();
+      spyLog.mockRestore();
+    }
+    expect(errors.join("\n")).toContain(
+      `This image's PostgreSQL client (pg_restore) is ${major - 1}; your server is ${major}.`,
+    );
+    expect(existsSync(tooOldRan)).toBe(false);
+    const client = await connect(targetUrl);
+    try {
+      const { rows } = await client.query(
+        "SELECT count(*)::int AS n FROM pg_tables WHERE schemaname = 'public'",
+      );
+      expect(rows[0].n).toBe(0);
+    } finally {
+      await client.end();
+    }
+  });
+
+  it("warns at a boot with nothing to migrate, and lets it go on", async () => {
+    const { preMigrationDump } = await import("../../scripts/db-dump.mjs");
+    const errors: string[] = [];
+    const spyErr = vi
+      .spyOn(console, "error")
+      .mockImplementation((l: string) => void errors.push(String(l)));
+    const spyLog = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      expect(
+        await preMigrationDump({ ...process.env, DB_BACKUP_DIR: dir }),
+      ).toBe(0);
+    } finally {
+      spyErr.mockRestore();
+      spyLog.mockRestore();
+    }
+    expect(errors.join("\n")).toMatch(
+      /WARNING .*client \(pg_dump\) is \d+; your server is \d+\..*nightly database dump fails/,
+    );
   });
 });

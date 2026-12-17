@@ -4,7 +4,6 @@ import { allAnalyteConversions } from "../registry";
 import {
   convertLabRange,
   convertLabValue,
-  conversionsFor,
   type ConvertedValue,
 } from "../convert";
 
@@ -336,45 +335,37 @@ describe("a reference range", () => {
   });
 });
 
-describe("conversionsFor", () => {
-  it("lists what glucose in mg/dL can arrive as, without mg/dL itself", () => {
-    const units = conversionsFor({
-      analyteKey: "fasting-glucose",
-      to: "mg/dL",
-    });
-    expect(units).toContain("mmol/L");
-    expect(units).toContain("g/L");
-    expect(units).toContain("µmol/L"); // the amount family, scaled
-    expect(units).not.toContain("mg/dL");
-    expect(units).not.toContain("mg/dl");
+describe("a blood count printed per cubic millimetre", () => {
+  it("lands on a marker kept per microlitre with the number unchanged", () => {
+    expect(
+      convertLabValue({
+        analyteKey: null,
+        value: 6.4,
+        from: "Tsd./mm³",
+        to: "10^3/uL",
+      }),
+    ).toEqual({ ok: true, value: 6.4, via: "scale" });
   });
 
-  it("lists only the scale family for a marker with no entry", () => {
-    const units = conversionsFor({ analyteKey: null, to: "mg/dL" });
-    expect(units).toContain("g/L");
-    expect(units).not.toContain("mmol/L");
+  it("moves a bare count to thousands", () => {
+    expect(
+      convertLabValue({
+        analyteKey: null,
+        value: 6400,
+        from: "/mm3",
+        to: "10^3/µL",
+      }),
+    ).toEqual({ ok: true, value: 6.4, via: "scale" });
   });
 
-  it("lists nothing for a unit that has no family and no entry", () => {
-    expect(conversionsFor({ analyteKey: null, to: "%" })).toEqual([]);
-  });
-
-  it("lists HbA1c's two units", () => {
-    expect(conversionsFor({ analyteKey: "hba1c", to: "%" })).toEqual([
-      "mmol/mol",
-    ]);
-  });
-
-  it("every listed unit really converts", () => {
-    for (const entry of allAnalyteConversions()) {
-      for (const to of Object.keys(entry.units)) {
-        for (const from of conversionsFor({ analyteKey: entry.key, to })) {
-          expect(
-            convert(entry.key, 1, from, to).ok,
-            `${entry.key}: ${from} -> ${to}`,
-          ).toBe(true);
-        }
-      }
-    }
+  it("still refuses a multiplier it cannot be sure of", () => {
+    expect(
+      convertLabValue({
+        analyteKey: null,
+        value: 6.4,
+        from: "mil/mm^3",
+        to: "10^3/uL",
+      }),
+    ).toEqual({ ok: false, reason: "unknown_unit" });
   });
 });

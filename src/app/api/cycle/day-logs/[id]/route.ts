@@ -49,7 +49,7 @@ export const PATCH = apiHandler(
       select: {
         id: true,
         userId: true,
-        // v1.37.0 — the day the audit row names (C4).
+        // v1.37.0 — the day the audit row names.
         date: true,
         sexualActivity: true,
         protectedSex: true,
@@ -115,11 +115,23 @@ export const PATCH = apiHandler(
         ...(body.basalBodyTempC !== undefined && {
           basalBodyTempC: body.basalBodyTempC,
         }),
+        ...(body.temperatureExcluded !== undefined && {
+          temperatureExcluded: body.temperatureExcluded,
+        }),
         ...(body.ovulationTest !== undefined && {
           ovulationTest: body.ovulationTest,
         }),
         ...(body.cervicalMucus !== undefined && {
           cervicalMucus: body.cervicalMucus,
+        }),
+        ...(body.cervixPosition !== undefined && {
+          cervixPosition: body.cervixPosition,
+        }),
+        ...(body.cervixFirmness !== undefined && {
+          cervixFirmness: body.cervixFirmness,
+        }),
+        ...(body.cervixOpening !== undefined && {
+          cervixOpening: body.cervixOpening,
         }),
         sexualActivity: encryptSensitive ? false : merged.sexualActivity,
         protectedSex: encryptSensitive ? null : merged.protectedSex,

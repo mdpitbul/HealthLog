@@ -123,6 +123,14 @@ export const insightsKeys = {
   insightsDerivedBatch: (tokens: readonly string[]) =>
     ["insights", "derived", "batch", [...tokens].sort().join(",")] as const,
   /**
+   * 1.50 — a score page for one day (`/api/insights/derived?metric=…&day=…`,
+   * read for its `detail`). Under the `["insights", "derived"]` prefix so a
+   * measurement write reaches it like the other derived reads; `null` is the
+   * page's default day (the newest scored one).
+   */
+  insightsScoreDetail: (metric: string, day: string | null) =>
+    ["insights", "derived", "detail", metric, day] as const,
+  /**
    * v1.42 — one score's daily history (`/api/insights/score-history`), per
    * score and window. Under the `["insights"]` prefix so the measurement-write
    * invalidation fan-out reaches it with the derived reads.
@@ -144,6 +152,8 @@ export const insightsKeys = {
    */
   insightsSettings: () => ["insights", "settings"] as const,
   insightsProviderChain: () => ["insights", "provider-chain"] as const,
+  /** #1404 — the named chains and which capability is attached to which. */
+  insightsProviderChains: () => ["insights", "provider-chains"] as const,
   insightsGlp1Timeline: (limit: number | string) =>
     ["insights", "glp1-timeline", limit] as const,
   /**

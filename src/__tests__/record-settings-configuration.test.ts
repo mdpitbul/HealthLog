@@ -28,6 +28,10 @@ describe("managed record settings configuration contract", () => {
       thresholds: ["overrides"],
       coach: ["disableCoach", "preferences"],
       insights: ["layout"],
+      // #1403 — the profile's own automatic-reading switch.
+      documents: ["autoAiRead"],
+      // #1403 — the profile's AI provider source.
+      aiSource: ["source", "chainId"],
     });
   });
 
@@ -50,6 +54,13 @@ describe("managed record settings configuration contract", () => {
     ["thresholds", { glucoseUnit: "imperial" }],
     ["coach", { memories: [] }],
     ["insights", { provider: "external" }],
+    // The owner's preference name is not this family's field.
+    ["documents", { documentsAutoAiRead: true }],
+    ["documents", {}],
+    // The lender is always the caller: a guardian id is never a field.
+    ["aiSource", { source: "GUARDIAN", guardianId: "someone-else" }],
+    ["aiSource", { source: "OPERATOR" }],
+    ["aiSource", { source: "GUARDIAN", chainId: "../x" }],
   ] as const)("rejects a disallowed %s field", (family, patch) => {
     expect(() => parseManagedRecordSettingsPatch(family, patch)).toThrow();
   });

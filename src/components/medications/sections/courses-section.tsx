@@ -11,11 +11,12 @@
  * Every figure is the server's (`courses`, `canStartCourse`); this file
  * renders them and computes nothing.
  */
-import { useState } from "react";
+import { useState, type ComponentProps } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { CalendarPlus, Loader2, Pencil, Trash2 } from "lucide-react";
 import { showErrorToast } from "@/lib/errors/error-toast";
 
+import { FieldGroup } from "@/components/ui/field-group";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -30,7 +31,6 @@ import { Button } from "@/components/ui/button";
 import { DateField } from "@/components/ui/date-field";
 import { FieldError } from "@/components/forms/field-error";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { ResponsiveSheet } from "@/components/ui/responsive-sheet";
 import type { MedicationCourseWire } from "@/components/medications/course-fields";
 import { ApiError, apiDelete, apiPatch, apiPost } from "@/lib/api/api-fetch";
@@ -38,6 +38,8 @@ import { formatDate } from "@/lib/date-format";
 import { useDateFormatPreference, useTranslations } from "@/lib/i18n/context";
 import { invalidateMedicationReads } from "@/lib/query-keys";
 import { EmptyState } from "@/components/ui/empty-state";
+import { ListGroup, ListItem } from "@/components/ui/list-row";
+import { MedicationDetailSection } from "@/components/medications/medication-detail-section";
 
 /** The refusal codes the course routes answer, mapped to their copy. */
 const REFUSAL_KEYS: Record<string, string> = {
@@ -146,21 +148,21 @@ function CourseEditor({
     >
       <div className="space-y-4" data-slot="medication-course-editor">
         <div className="grid gap-4 sm:grid-cols-2">
-          <div className="space-y-2">
-            <Label htmlFor="medication-course-start">
-              {t("medications.course.startsOn")}
-            </Label>
+          <FieldGroup
+            htmlFor="medication-course-start"
+            label={t("medications.course.startsOn")}
+          >
             <DateField
               id="medication-course-start"
               value={startsOn}
               onChange={setStartsOn}
               required
             />
-          </div>
-          <div className="space-y-2">
-            <Label htmlFor="medication-course-end">
-              {t("medications.course.endsOn")}
-            </Label>
+          </FieldGroup>
+          <FieldGroup
+            htmlFor="medication-course-end"
+            label={t("medications.course.endsOn")}
+          >
             <DateField
               id="medication-course-end"
               value={endsOn}
@@ -177,12 +179,12 @@ function CourseEditor({
                   : undefined
               }
             />
-          </div>
+          </FieldGroup>
         </div>
-        <div className="space-y-2">
-          <Label htmlFor="medication-course-note">
-            {t("medications.course.note")}
-          </Label>
+        <FieldGroup
+          htmlFor="medication-course-note"
+          label={t("medications.course.note")}
+        >
           <Input
             id="medication-course-note"
             value={note}
@@ -190,10 +192,27 @@ function CourseEditor({
             placeholder={t("medications.course.notePlaceholder")}
             onChange={(e) => setNote(e.target.value)}
           />
-        </div>
+        </FieldGroup>
         <FieldError id="medication-course-error" message={error ?? undefined} />
       </div>
     </ResponsiveSheet>
+  );
+}
+
+/**
+ * A dose change lives under the supply's packaging, but people look for it
+ * with the courses; this row leads there.
+ */
+function ChangeDoseRow({ onSelect }: { onSelect: () => void }) {
+  const { t } = useTranslations();
+  return (
+    <ListGroup>
+      <ListItem
+        data-slot="medication-course-change-dose"
+        title={t("medications.course.changeDose")}
+        onSelect={onSelect}
+      />
+    </ListGroup>
   );
 }
 
@@ -202,12 +221,21 @@ export function CoursesRow({
   courses,
   canStartCourse,
   canEdit,
+  showTitle = true,
+  onChangeDose,
 }: {
   medicationId: string;
   courses: MedicationCourseWire[];
   canStartCourse: boolean;
-  /** Course writes are the owner's; a shared record shows the list only. */
+  /**
+   * Course writes are the owner's and, since #1408, a managed profile's
+   * guardian's; an adult's delegate is shown the list only.
+   */
   canEdit: boolean;
+  /** False when a surrounding section already carries the heading. */
+  showTitle?: boolean;
+  /** Opens the supply's dose edit; absent without the right to edit it. */
+  onChangeDose?: () => void;
 }) {
   const { t } = useTranslations();
   const queryClient = useQueryClient();
@@ -241,9 +269,11 @@ export function CoursesRow({
     <div className="space-y-3" data-slot="medication-courses-row">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0 flex-1 space-y-1">
-          <p className="text-foreground text-sm font-medium">
-            {t("medications.course.title")}
-          </p>
+          {showTitle && (
+            <p className="text-foreground text-sm font-medium">
+              {t("medications.course.title")}
+            </p>
+          )}
           <p className="text-muted-foreground text-xs">
             {t("medications.course.helper")}
           </p>
@@ -263,11 +293,7 @@ export function CoursesRow({
       </div>
 
       {courses.length === 0 ? (
-        <EmptyState
-          variant="plain"
-          size="compact"
-          title={t("medications.course.none")}
-        />
+        <EmptyState variant="plain" title={t("medications.course.none")} />
       ) : (
         <ul className="space-y-2">
           {courses.map((course, index) => (
@@ -330,6 +356,8 @@ export function CoursesRow({
         </ul>
       )}
 
+      {onChangeDose && <ChangeDoseRow onSelect={onChangeDose} />}
+
       {starting && (
         <CourseEditor
           medicationId={medicationId}
@@ -381,5 +409,25 @@ export function CoursesRow({
         </AlertDialogContent>
       </AlertDialog>
     </div>
+  );
+}
+
+/**
+ * #1408 — the courses for a managed profile's guardian. They live under
+ * Erweitert, which stays the owner's, so the guardian finds them on the
+ * schedule tab they run.
+ */
+export function GuardianCoursesSection(
+  props: Omit<ComponentProps<typeof CoursesRow>, "canEdit" | "showTitle">,
+) {
+  const { t } = useTranslations();
+  return (
+    <MedicationDetailSection
+      titleId="medication-zeitplan-courses-heading"
+      title={t("medications.course.title")}
+      dataSlot="medication-zeitplan-courses"
+    >
+      <CoursesRow {...props} canEdit showTitle={false} />
+    </MedicationDetailSection>
   );
 }

@@ -42,7 +42,7 @@
  * every source the model was legitimately shown — this turn's tool payloads,
  * PRIOR-turn tool figures, coach-memory goals, the medication schedule, the
  * reference-grounding block and guided blocks. Assistant prose is NEVER a
- * registration source (D3), so a figure that slips a rung cannot self-launder
+ * registration source, so a figure that slips a rung cannot self-launder
  * into authoritative on the next turn.
  *
  * G3 completes the FOUR-RUNG action ladder:
@@ -64,7 +64,7 @@
  * "no signals → skip".
  */
 import { extractNumbers } from "@/lib/ai/briefing-grounding";
-import type { Locale } from "@/lib/i18n/config";
+import { DECIMAL_POINT_LOCALES, type Locale } from "@/lib/i18n/config";
 import { POPULATION_NORM_PATTERNS } from "./population-norms";
 
 /** Absolute + relative tolerance — identical basis to the briefing verifier. */
@@ -327,8 +327,8 @@ const MAX_AGGREGATE_POINTS = 12;
 
 /**
  * The provenance a ledger entry was registered from. Named so the disagreement
- * telemetry (D10) can attribute which source grounded a token, and so the
- * structural completeness test (D9) can assert every known source contributes.
+ * telemetry can attribute which source grounded a token, and so the
+ * structural completeness test can assert every known source contributes.
  */
 export type LedgerSource =
   | "tool:this-turn"
@@ -646,12 +646,11 @@ function parseLocaleNumber(raw: string, locale: Locale): number | null {
     // RU: a space (usually a no-break one) groups thousands, "," is the
     // decimal point.
     normalised = raw.replace(/[\s\u00A0]/g, "").replace(/,/g, ".");
-  } else if (locale === "en") {
-    // EN: "," groups thousands, "." is the decimal point.
+  } else if (DECIMAL_POINT_LOCALES.has(locale)) {
+    // "," groups thousands, "." is the decimal point.
     normalised = raw.replace(/,/g, "");
   } else {
-    // DE / fr / es / it / pl / nl / pt-BR: "." groups thousands, "," is the decimal
-    // point.
+    // The others: "." groups thousands, "," is the decimal point.
     normalised = raw.replace(/\./g, "").replace(/,/g, ".");
   }
   const value = Number.parseFloat(normalised);
@@ -676,14 +675,13 @@ function tokenizeMagnitudes(prose: string, locale: Locale): ProseMagnitude[] {
     return true;
   };
 
-  const numFrag =
-    locale === "en"
-      ? String.raw`[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?|[+-]?\d+(?:\.\d+)?`
-      : locale === "ru"
-        ? // ru groups thousands with a space (usually a no-break one) and
-          // writes the decimal point as a comma: "1 200,5".
-          String.raw`[+-]?\d{1,3}(?:[\s\u00A0]\d{3})+(?:,\d+)?|[+-]?\d+(?:,\d+)?`
-        : String.raw`[+-]?\d{1,3}(?:\.\d{3})+(?:,\d+)?|[+-]?\d+(?:,\d+)?`;
+  const numFrag = DECIMAL_POINT_LOCALES.has(locale)
+    ? String.raw`[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?|[+-]?\d+(?:\.\d+)?`
+    : locale === "ru"
+      ? // ru groups thousands with a space (usually a no-break one) and
+        // writes the decimal point as a comma: "1 200,5".
+        String.raw`[+-]?\d{1,3}(?:[\s\u00A0]\d{3})+(?:,\d+)?|[+-]?\d+(?:,\d+)?`
+      : String.raw`[+-]?\d{1,3}(?:\.\d{3})+(?:,\d+)?|[+-]?\d+(?:,\d+)?`;
 
   const runPass = (re: RegExp, handle: (m: RegExpExecArray) => void): void => {
     re.lastIndex = 0;
@@ -810,21 +808,6 @@ function tokenizeMagnitudes(prose: string, locale: Locale): ProseMagnitude[] {
   });
 
   return out;
-}
-
-/**
- * Recursively collect every finite numeric leaf from a tool-result payload as
- * a plain magnitude set. Retained for callers that only need magnitudes (the
- * eval harness); the runtime verifier uses the typed `collectEntries` above.
- */
-export function collectNumericLeaves(value: unknown, out: Set<number>): void {
-  const entries: AuthEntry[] = [];
-  collectEntries(value, entries, {
-    metricKind: null,
-    keyHint: null,
-    inArray: false,
-  });
-  for (const e of entries) out.add(e.value);
 }
 
 /* ──────────────────────────────────────────────────────────────────────────

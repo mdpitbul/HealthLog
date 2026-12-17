@@ -13,7 +13,7 @@
  * have stayed green through the whole outage: the engine could always speak
  * German, it was simply never asked.
  */
-import { describe, expect, it, vi, beforeEach } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const measurementFindMany = vi.fn();
 const measurementFindFirst = vi.fn();
@@ -33,6 +33,24 @@ vi.mock("@/lib/modules/gate", () => ({
   resolveModuleMap: vi.fn(async () => ({})),
 }));
 vi.mock("@/lib/logging/context", () => ({ annotate: vi.fn() }));
+// The per-type measurement read is raw SQL; serve it from the findMany mock.
+vi.mock("@/lib/measurements/newest-per-type", async () =>
+  (
+    await import("@/__tests__/helpers/newest-per-type-mock")
+  ).newestPerTypeMock(),
+);
+
+// The latest reading is the canonical one (raw SQL); serve it from the
+// mocked `findFirst`.
+vi.mock("@/lib/measurements/latest-canonical", async () => ({
+  readLatestCanonical: (
+    await import("@/lib/measurements/__tests__/fake-latest-canonical")
+  ).fakeReadLatestCanonical,
+}));
+vi.mock("@/lib/rollups/measurement-read", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/rollups/measurement-read")>()),
+  loadUserSourcePriority: async () => null,
+}));
 vi.mock("@/lib/db", () => ({
   prisma: {
     // v1.44 — the extended channel families (intake, training, room climate).
@@ -138,7 +156,17 @@ function seedSymptomDrivesSleep() {
 }
 
 describe("buildCoachReadStrip — the pattern line speaks the reader's language", () => {
+  // The driver scan reads a rolling window back from the wall clock, so the
+  // fixture's dates only stay inside it while the clock stands where the
+  // fixture was written for. Pin it a few days after the last seeded day:
+  // otherwise the test ages out of its own window as the calendar moves on.
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(BASE + (DAYS + 5) * 86_400_000);
     measurementFindMany.mockReset().mockResolvedValue([]);
     measurementFindFirst.mockReset().mockResolvedValue({ value: 7 });
     moodFindMany.mockReset().mockResolvedValue([]);

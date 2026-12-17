@@ -32,9 +32,9 @@
  *   - A section of a switched-off module is absent, not empty. A section the
  *     caller's grant does not cover is named in `sections` with
  *     `not_shared`, so the view can say so once.
- *   - Life events are part of the `profile` sharing domain and never reach a
- *     model: the model-facing projection of a day drops
- *     {@link MODEL_EXCLUDED_DAY_SECTIONS}.
+ *   - Life events (part of the `profile` sharing domain) and the
+ *     mental-health questionnaires never reach a model: the model-facing
+ *     projection of a day drops {@link MODEL_EXCLUDED_DAY_SECTIONS}.
  */
 import type { z } from "zod/v4";
 
@@ -81,6 +81,7 @@ export const DAY_INDEX_MAX_SPAN_DAYS = 366;
  *   medications  intakes, dose changes, pauses, course starts and ends
  *   illness      episodes running or starting, their day logs
  *   symptoms     occurrences of person-defined symptoms
+ *   seizures     seizures recorded in the seizure diary that day
  *   allergies    an allergy whose onset is this day
  *   labs         results drawn that day
  *   visits       visits and procedures
@@ -101,6 +102,7 @@ export const DAY_SECTION_KEYS = [
   "medications",
   "illness",
   "symptoms",
+  "seizures",
   "allergies",
   "labs",
   "visits",
@@ -119,8 +121,13 @@ export type DaySectionKey = (typeof DAY_SECTION_KEYS)[number];
  * Sections a model never sees, whatever it asks for. The Coach and the MCP
  * endpoint read a day through `get_day`, and that projection drops these
  * before anything leaves the instance (v1.42: life events go to no model).
+ * The questionnaire administrations (`assessments`) go to none either: the
+ * mental-wellbeing page promises that answers and scores stay out of every
+ * AI feature. The full list of data kinds kept from a model lives in
+ * `src/lib/ai/model-bound-data.ts`.
  */
 export const MODEL_EXCLUDED_DAY_SECTIONS = [
+  "assessments",
   "lifeEvents",
 ] as const satisfies readonly DaySectionKey[];
 
@@ -151,8 +158,10 @@ export type DayScoreKey = (typeof DAY_SCORE_KEYS)[number];
 
 /** The page each score opens on. */
 export const DAY_SCORE_HREF: Readonly<Record<DayScoreKey, string>> = {
-  healthScore: "/insights/health-score",
+  healthScore: "/insights/scores/health",
   readiness: "/insights/scores/readiness",
+  // The retired recovery slug sends a device's recovery to "Device scores"
+  // and HealthLog's stored readiness to readiness, per account.
   recovery: "/insights/scores/recovery",
   sleepScore: "/insights/scores/sleep",
   strain: "/insights/scores/strain",
@@ -208,6 +217,7 @@ export const DAY_EVENT_KINDS = [
   "illnessResolved",
   "illnessDayLog",
   "symptom",
+  "seizure",
   "allergyOnset",
   "labResult",
   "visit",
@@ -220,6 +230,9 @@ export const DAY_EVENT_KINDS = [
   "workout",
   "cycleDayLog",
   "lifeEvent",
+  // A meal a food tracker logged (#1116); `meta` is
+  // `<mealType> <kcal> <protein g>`.
+  "meal",
 ] as const;
 
 export type DayEventKind = (typeof DAY_EVENT_KINDS)[number];
@@ -280,6 +293,7 @@ export type TimelineBucket = (typeof TIMELINE_BUCKETS)[number];
  *
  *   life         life events, and travel periods from the environment module
  *   illness      episodes, chronic conditions as open lines
+ *   seizures     days with seizures, only with the diary on
  *   allergies    allergies with an onset; the rest are `standing`
  *   medications  medications and courses, dose marks, pauses as gaps; every
  *                item of one medication carries its id as `group`, and a
@@ -288,11 +302,13 @@ export type TimelineBucket = (typeof TIMELINE_BUCKETS)[number];
  *   visits       visits and procedures
  *   labs         days with results
  *   documents    dated documents
- *   cycle        cycles, only with the module on
+ *   cycle        cycles, only with the module on; since v1.49 also the
+ *                pregnancy and postpartum stretches the owner set
  */
 export const TIMELINE_LANE_KEYS = [
   "life",
   "illness",
+  "seizures",
   "allergies",
   "medications",
   "vaccinations",
@@ -318,9 +334,14 @@ export const TIMELINE_ITEM_KINDS = [
   "vaccination",
   "visit",
   "procedure",
+  // A treatment series: its stretch, drawn under its sessions.
+  "treatmentSeries",
   "labDay",
+  "seizureDay",
   "document",
   "cycle",
+  "pregnancy",
+  "postpartum",
 ] as const;
 
 export type TimelineItemKind = (typeof TIMELINE_ITEM_KINDS)[number];

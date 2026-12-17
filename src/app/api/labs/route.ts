@@ -1,3 +1,5 @@
+import { textContains } from "@/lib/db-like";
+import { resolveStoredTimezone } from "@/lib/tz/resolver";
 import { NextRequest } from "next/server";
 import { fireAndForget } from "@/lib/logging/fire-and-forget";
 
@@ -18,7 +20,10 @@ import { enqueueReminderSatisfy } from "@/lib/jobs/reminder-satisfy";
 import { emitDataArrival } from "@/lib/arrivals/emit-shared";
 import { resolveOrMintBiomarker } from "@/lib/labs/biomarker-store";
 import { isDimensionlessUnit } from "@/lib/labs/dimensionless";
-import { readingInMarkerUnit } from "@/lib/labs/reading-conversion";
+import {
+  readingInMarkerUnit,
+  type ReadingRefusal,
+} from "@/lib/labs/reading-conversion";
 import {
   type ResolvedBiomarker,
   serialiseLabResult,
@@ -95,10 +100,7 @@ export const GET = apiHandler(async (request: NextRequest) => {
     ...(analyte && { analyte }),
     ...(panel && { panel }),
     ...(q && {
-      OR: [
-        { analyte: { contains: q, mode: "insensitive" as const } },
-        { panel: { contains: q, mode: "insensitive" as const } },
-      ],
+      OR: [{ analyte: textContains(q) }, { panel: textContains(q) }],
     }),
     ...(from || to
       ? {
@@ -158,28 +160,32 @@ async function postLabResult(request: NextRequest) {
   // that leaves the owner with a usable catalogue afterwards.
   const { user } = await requireRecordAuth("write", "labs");
 
-  const parsed = await parseJsonBody(request, createLabResultSchema, {
-    maxBytes: 16 * 1024,
-    action: "labs.create.validation-failed",
-    countIssues: true,
-    errorCode: "labs.create.invalid",
-    onInvalid: (error) => {
-      // Free-text `analyte` / `unit` / `note` could land verbatim in a Zod
-      // issue message — strip values from the audit-ledger breadcrumb.
-      const auditIssues = sanitiseZodIssues(error.issues, {
-        stripValuesFromMessage: true,
-      });
-      // v1.36.x — through `auditLog()`, the only writer that stamps
-      // `actorUserId`. A bare `prisma.auditLog.create` files a delegate's
-      // malformed payload as if the owner had typed it.
-      void auditLog("labs.create.validation-failed", {
-        userId: user.id,
-        details: { issues: auditIssues },
-      }).catch(() => {
-        /* swallow — the 422 response is the contract */
-      });
+  const parsed = await parseJsonBody(
+    request,
+    createLabResultSchema(await resolveStoredTimezone(user.timezone)),
+    {
+      maxBytes: 16 * 1024,
+      action: "labs.create.validation-failed",
+      countIssues: true,
+      errorCode: "labs.create.invalid",
+      onInvalid: (error) => {
+        // Free-text `analyte` / `unit` / `note` could land verbatim in a Zod
+        // issue message — strip values from the audit-ledger breadcrumb.
+        const auditIssues = sanitiseZodIssues(error.issues, {
+          stripValuesFromMessage: true,
+        });
+        // v1.36.x — through `auditLog()`, the only writer that stamps
+        // `actorUserId`. A bare `prisma.auditLog.create` files a delegate's
+        // malformed payload as if the owner had typed it.
+        void auditLog("labs.create.validation-failed", {
+          userId: user.id,
+          details: { issues: auditIssues },
+        }).catch(() => {
+          /* swallow — the 422 response is the contract */
+        });
+      },
     },
-  });
+  );
   if (!parsed.ok) return parsed.error;
 
   const {
@@ -269,16 +275,7 @@ async function postLabResult(request: NextRequest) {
         action: { name: "labs.create.unit-mismatch" },
         meta: { biomarkerId: biomarker.id, reason: reading.reason },
       });
-      return apiError(
-        unitMismatchMessage(unit, biomarker.name, biomarker.unit),
-        422,
-        {
-          errorCode: "labs.unit.mismatch",
-          markerUnit: biomarker.unit,
-          readingUnit: unit,
-          reason: reading.reason,
-        },
-      );
+      return unitRefusal(reading.reason, unit, biomarker);
     }
     storedValue = reading.value;
     storedSourceLow = reading.sourceReferenceLow;
@@ -394,6 +391,31 @@ async function postLabResult(request: NextRequest) {
 }
 
 /** The refusal for a reading whose unit differs from its marker's. */
+/**
+ * The 422 for a reading its marker cannot take. A marker without a unit that
+ * holds numbers stored without one gets its own code: no unit can be chosen
+ * for those numbers from this reading, so the person sets it first.
+ */
+function unitRefusal(
+  reason: ReadingRefusal,
+  readingUnit: string | undefined,
+  marker: { name: string; unit: string },
+) {
+  const meta = { markerUnit: marker.unit, readingUnit, reason };
+  if (reason === "marker_unit_unset") {
+    return apiError(
+      `${marker.name} has values saved without a unit. Set the marker's unit first, then add this reading.`,
+      422,
+      { errorCode: "labs.unit.unset", ...meta },
+    );
+  }
+  return apiError(
+    unitMismatchMessage(readingUnit, marker.name, marker.unit),
+    422,
+    { errorCode: "labs.unit.mismatch", ...meta },
+  );
+}
+
 function unitMismatchMessage(
   readingUnit: string | undefined,
   markerName: string,

@@ -18,7 +18,7 @@ import { useSearchParams } from "next/navigation";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Sparkles } from "lucide-react";
 
-import { Badge } from "@/components/ui/badge";
+import { StatusChip } from "@/components/ui/status-chip";
 import { Skeleton } from "@/components/ui/skeleton";
 import { MedicalDisclaimer } from "@/components/common/medical-disclaimer";
 import { Label } from "@/components/ui/label";
@@ -39,9 +39,11 @@ import { CentralCodexSwitch } from "./central-codex-switch";
 import { CodexProviderForm } from "./codex-provider-form";
 import { CompatProviderForm } from "./compat-provider-form";
 import { FallbackChainCard } from "./fallback-chain-card";
+import { NamedChainsCard, useNamedChainsQuery } from "./named-chains-card";
 import { LocalProviderForm } from "./local-provider-form";
 import { OpenAIProviderForm } from "./openai-provider-form";
 import { ResponseTimeoutCard } from "./response-timeout-card";
+import { CoachBudgetCard } from "./coach-budget-card";
 import { RuntimeActionsRow } from "./runtime-actions-row";
 import {
   PROVIDER_TYPES,
@@ -102,6 +104,8 @@ export function AiInsightsCard({
     enabled: isAuthenticated,
   });
 
+  const namedChains = useNamedChainsQuery(isAuthenticated);
+
   const hasReadError = settingsError || providerError || chainError;
   // The cards below the provider card size themselves from these reads (the
   // chain rows, the provider form). Painting them before the reads land
@@ -154,15 +158,14 @@ export function AiInsightsCard({
   // its own Settings card now, each with one action row at its foot
   // (design standards §12/§13).
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       <SettingsCard data-slot="ai-provider-card">
         <SettingsCardHeader
           anchor="ai-provider"
           icon={Sparkles}
           title={t("settings.ai.activeProviderHeading")}
-          description={t("settings.ai.providerCardDescription")}
           status={
-            <ProviderStatusBadges
+            <ProviderStatusChip
               settings={insightsSettings}
               activeProvider={chainData?.activeProvider ?? null}
             />
@@ -197,6 +200,7 @@ export function AiInsightsCard({
             selected={selectedProvider}
             onSelect={pickProvider}
           />
+          <NamedChainsCard query={namedChains} />
 
           {/* v1.43 (#1217) — how much background AI work the account
               asks for: one setting, three levels. */}
@@ -205,6 +209,7 @@ export function AiInsightsCard({
           {/* v1.22 (#89) — per-user response timeout (mainly for slow
               local/self-hosted backends). */}
           <ResponseTimeoutCard userProvider={userProvider} />
+          <CoachBudgetCard userProvider={userProvider} />
 
           {/* Read uploaded vault documents automatically with AI (opt-in). */}
           <AutoReadCard />
@@ -248,35 +253,23 @@ export function AiInsightsCard({
   );
 }
 
-function ProviderStatusBadges({
+function ProviderStatusChip({
   settings,
   activeProvider,
 }: {
   settings: InsightsSettings | null | undefined;
   activeProvider: ProviderType | null;
 }) {
-  const { t } = useTranslations();
-  return (
-    <div className="flex flex-wrap items-center gap-2">
-      {settings?.codexStatus === "connected" && activeProvider === "codex" && (
-        <Badge className="border-success/30 bg-success/15 text-success">
-          {t("settings.ai.chatgptConnectedBadge")}
-        </Badge>
-      )}
-      {settings?.codexStatus !== "connected" &&
-        settings?.hasAdminKey &&
-        activeProvider !== "codex" && (
-          <Badge className="border-primary/30 bg-primary/15 text-primary">
-            {t("settings.ai.adminAiActiveBadge")}
-          </Badge>
-        )}
-      {settings?.codexStatus === "expired" && (
-        <Badge className="border-warning/30 bg-warning/15 text-warning">
-          {t("settings.ai.connectionExpiredBadge")}
-        </Badge>
-      )}
-    </div>
-  );
+  if (!settings) return null;
+  // An expired ChatGPT sign-in on the provider in use is the one error this
+  // card can see; any other provider in use, or the operator's, is active.
+  const tone =
+    activeProvider === "codex" && settings.codexStatus === "expired"
+      ? "error"
+      : activeProvider !== null || settings.hasAdminKey
+        ? "active"
+        : "off";
+  return <StatusChip tone={tone} data-slot="ai-provider-status" />;
 }
 
 /**

@@ -8,21 +8,25 @@
  * live in `docs/api/cycle-healthkit-mapping.md` so a self-hoster reading
  * the importer and a developer reading the docs see one mapping.
  *
- * Routing rules (per `.planning/v1.15-cycle/ios-contract.md` §5):
+ * Routing rules (shared contract with the iOS client):
  *   - MenstrualFlow / IntermenstrualBleeding / CervicalMucusQuality /
  *     OvulationTestResult / SexualActivity / Pregnancy/Progesterone test
  *     results → fields on a `CycleDayLog` (the day-log write helper), NOT
  *     `Measurement`.
- *   - Pregnancy / Lactation / Contraceptive STATUS → `CycleProfile` flags
- *     (post-partum / contraception mode), NOT day-logs.
+ *   - Pregnancy / Lactation STATUS → the `CycleProfile` pregnancy state
+ *     (`pregnancy-import.ts`); Contraceptive STATUS → the goal
+ *     nudge. NOT day-logs.
  *   - Symptom category types → seeded `CycleSymptom` keys via the
  *     `CycleSymptomLink` join.
  *   - BBT (`basalBodyTemperature`) stays a `Measurement(BODY_TEMPERATURE)`
  *     AND mirrors `CycleDayLog.basalBodyTempC`; it is NOT routed here (it
  *     is a quantity sample handled by the measurement mapping + the cycle
  *     day-log mirror).
- *   - BleedingDuringPregnancy / BleedingAfterPregnancy stay DEFERRED
- *     (pregnancy-mode is a later release).
+ *   - BleedingDuringPregnancy / BleedingAfterPregnancy stay unmapped. The
+ *     pregnancy state is set by the owner, or from the pregnancy and
+ *     lactation status samples (`pregnancy-import.ts`); bleeding in or after
+ *     a pregnancy is not a period and must not start a cycle, and the day
+ *     log has no field of its own for it.
  *
  * Apple's `export.xml` writes a category sample's `value` as the symbolic
  * `HKCategoryValue…` name; the live HealthKit API uses the integer
@@ -36,6 +40,7 @@ import type {
   HomeTestResult,
   ContraceptiveKind,
 } from "@/generated/prisma/client";
+import { ownValue } from "@/lib/own-key";
 
 /* ── HK identifier constants ─────────────────────────────────────── */
 
@@ -285,7 +290,7 @@ export function mapHkCycleSample(
   protectionUsed?: boolean,
 ): HkCycleRoute {
   // Symptom category types → catalogue key (skip an explicit not-present).
-  const symptomKey = HK_SYMPTOM_KEY_BY_IDENTIFIER[hkIdentifier];
+  const symptomKey = ownValue(HK_SYMPTOM_KEY_BY_IDENTIFIER, hkIdentifier);
   if (symptomKey) {
     if (!hkSymptomIsPresent(rawValue)) return { kind: "skip" };
     return { kind: "day-log", fields: { symptomKey } };
@@ -293,7 +298,9 @@ export function mapHkCycleSample(
 
   switch (hkIdentifier) {
     case HK_MENSTRUAL_FLOW: {
-      const flow = rawValue ? HK_MENSTRUAL_FLOW_VALUES[rawValue] : undefined;
+      const flow = rawValue
+        ? ownValue(HK_MENSTRUAL_FLOW_VALUES, rawValue)
+        : undefined;
       if (!flow) return { kind: "skip" };
       return { kind: "day-log", fields: { flow } };
     }
@@ -302,14 +309,14 @@ export function mapHkCycleSample(
       return { kind: "day-log", fields: { intermenstrualBleeding: true } };
     case HK_CERVICAL_MUCUS: {
       const cervicalMucus = rawValue
-        ? HK_CERVICAL_MUCUS_VALUES[rawValue]
+        ? ownValue(HK_CERVICAL_MUCUS_VALUES, rawValue)
         : undefined;
       if (!cervicalMucus) return { kind: "skip" };
       return { kind: "day-log", fields: { cervicalMucus } };
     }
     case HK_OVULATION_TEST: {
       const ovulationTest = rawValue
-        ? HK_OVULATION_TEST_VALUES[rawValue]
+        ? ownValue(HK_OVULATION_TEST_VALUES, rawValue)
         : undefined;
       if (!ovulationTest) return { kind: "skip" };
       return { kind: "day-log", fields: { ovulationTest } };
@@ -324,21 +331,21 @@ export function mapHkCycleSample(
       };
     case HK_PREGNANCY_TEST: {
       const pregnancyTest = rawValue
-        ? HK_HOME_TEST_VALUES[rawValue]
+        ? ownValue(HK_HOME_TEST_VALUES, rawValue)
         : undefined;
       if (!pregnancyTest) return { kind: "skip" };
       return { kind: "day-log", fields: { pregnancyTest } };
     }
     case HK_PROGESTERONE_TEST: {
       const progesteroneTest = rawValue
-        ? HK_HOME_TEST_VALUES[rawValue]
+        ? ownValue(HK_HOME_TEST_VALUES, rawValue)
         : undefined;
       if (!progesteroneTest) return { kind: "skip" };
       return { kind: "day-log", fields: { progesteroneTest } };
     }
     case HK_CONTRACEPTIVE: {
       const contraceptive = rawValue
-        ? HK_CONTRACEPTIVE_VALUES[rawValue]
+        ? ownValue(HK_CONTRACEPTIVE_VALUES, rawValue)
         : undefined;
       if (!contraceptive) return { kind: "skip" };
       // Record the method on the day-log timeline AND nudge the profile
@@ -350,10 +357,9 @@ export function mapHkCycleSample(
         profile: { contraceptive },
       };
     }
-    // HK_PREGNANCY / HK_LACTATION carry no v1.15.0 schema destination
-    // (pregnancy-mode is deferred); they fall through to skip and the
-    // importer leaves them in its `deferred` tally rather than inventing a
-    // status column.
+    // HK_PREGNANCY / HK_LACTATION are status, not day logs: the importer
+    // hands them to `CycleImportAccumulator.consumeStatus` before this
+    // mapping runs (v1.49), so here they fall through to skip.
     default:
       return { kind: "skip" };
   }

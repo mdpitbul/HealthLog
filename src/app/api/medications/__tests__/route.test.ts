@@ -30,6 +30,13 @@ vi.mock("@/lib/db", () => ({
     medicationSchedule: {
       deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
     },
+    // The low-stock preferences behind `lowStockTriggerDays` and the account
+    // exclusion behind `offeredInjectionSites` (#1784).
+    user: {
+      findUnique: vi
+        .fn()
+        .mockResolvedValue({ globalExcludedInjectionSites: [] }),
+    },
     $transaction: vi.fn(),
   },
 }));
@@ -200,7 +207,14 @@ describe("POST /api/medications — 422 multi-issue (v1.4.43 W6)", () => {
     expect(body.error).toBe("Validation failed");
     expect(body.details.issues.length).toBeGreaterThanOrEqual(2);
     for (const issue of body.details.issues) {
-      expect(Object.keys(issue).sort()).toEqual(["code", "message", "path"]);
+      expect(
+        // The declared bounds of a size issue come from the schema.
+        Object.keys(issue)
+          .filter(
+            (k) => !["minimum", "maximum", "inclusive", "origin"].includes(k),
+          )
+          .sort(),
+      ).toEqual(["code", "message", "path"]);
     }
   });
 

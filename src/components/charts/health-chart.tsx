@@ -4,7 +4,6 @@ import { useMemo, useState } from "react";
 import {
   CartesianGrid,
   ComposedChart,
-  Legend,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -14,9 +13,8 @@ import {
 import { chartPointDayKey } from "@/components/day/chart-day";
 import {
   ChartDayFooter,
-  useChartDayLinks,
+  useChartPointDoors,
 } from "@/components/day/chart-day-links";
-import { Skeleton } from "@/components/ui/skeleton";
 import { useAuth } from "@/hooks/use-auth";
 import { useChartOverlayPrefs } from "@/hooks/use-chart-overlay-prefs";
 import { useViewportWidth } from "@/hooks/use-viewport-width";
@@ -31,27 +29,29 @@ import {
 import { DEFAULT_TIMEZONE } from "@/lib/tz/format";
 
 import { ChartDataTable } from "./chart-data-table";
-import { ChartEmptyState } from "./chart-empty-state";
-import { ChartErrorState } from "./chart-error-state";
 import { DEFAULT_CHART_RANGE } from "./chart-range-tabs";
-import { ChartFooterReserve } from "./chart-skeleton";
 import { ChartBandOverlay } from "./health-chart/band-overlay";
+import { HealthChartFallback } from "./health-chart/chart-fallback";
 import { HealthChartHeader } from "./health-chart/chart-header";
 import {
   annotationLayers,
   baselineLayers,
+  contextLayers,
   openDayLayers,
   seriesLayers,
   targetZoneLayers,
   verticalMarkerLayers,
 } from "./health-chart/chart-layers";
 import { makeTooltipContent } from "./health-chart/chart-tooltip-content";
+import { ChartLegend, legendSeriesFor } from "./health-chart/chart-legend";
+import { useChartContextMarks } from "./health-chart/context-scope";
 import {
   axisValueFormatters,
   dayFocusFor,
   getTypeLabel,
   makeDayKeyFormatter,
   pointIndexXAxis,
+  valueYAxis,
   resolveAnnotationPositions,
   resolveVerticalMarkerPositions,
 } from "./health-chart/series-math";
@@ -60,10 +60,23 @@ import {
   useHealthChartLabels,
   useHealthChartOverlays,
 } from "./health-chart/use-health-chart-overlays";
+import { seriesColorsFor } from "@/components/measurements/measurement-type-colors";
 import { useBmiDivisor } from "./health-chart/use-bmi-divisor";
 import { useHealthChartSeries } from "./health-chart/use-health-chart-series";
 import { useHealthChartView } from "./health-chart/use-health-chart-view";
 import { resolveMiniRangePoints } from "./mini-window";
+
+/**
+ * The chart's own box. Mini mode fits the rationale card: tighter padding, no
+ * tabs or toggles. An `embedded` mini chart has no box at all; the card it
+ * sits in is the frame.
+ */
+function chartContainerClass(mini: boolean, embedded: boolean): string {
+  if (mini && embedded) return "";
+  return mini
+    ? "bg-card border-border rounded-md border p-2"
+    : "bg-card border-border rounded-xl border p-4 md:p-6";
+}
 
 /**
  * A metric over time: the line, the overlays a person can switch on (the
@@ -72,11 +85,13 @@ import { resolveMiniRangePoints } from "./mini-window";
  * tooltip, and the days as doors. The parts live in `./health-chart/`: the
  * series read, the derived view, the overlays and labels, the header, the
  * plot layers and the tooltip; this component wires them together.
+ *
+ * A series takes its measurement family's colour (`seriesColorsFor`), the
+ * same on every surface; no caller picks one.
  */
 export function HealthChart({
   types,
   title,
-  colors = ["var(--chart-1)", "var(--chart-3)", "var(--chart-4)"],
   unit,
   yAxisUnit,
   valueMode = "raw",
@@ -85,6 +100,7 @@ export function HealthChart({
   valueBands,
   targetZones,
   mini = false,
+  embedded = false,
   windowOverride,
   compareBaseline = "none",
   chartKey,
@@ -102,7 +118,9 @@ export function HealthChart({
   showDataTable = false,
   dayLinks = false,
   partOfDay,
+  sourceEq,
 }: HealthChartProps) {
+  const colors = seriesColorsFor(types);
   const { isAuthenticated, user } = useAuth();
   // Never a fixed Berlin: a mount without the prop cuts the profile's days.
   const userTimezone = userTimezoneProp || user?.timezone || DEFAULT_TIMEZONE;
@@ -131,7 +149,6 @@ export function HealthChart({
   // Overlays and comparison persist per chart; an unbound chart (mini mode,
   // ad-hoc use) gets the clean-line default and skips the layout read.
   const overlayPrefs = useChartOverlayPrefs(chartKey);
-  const showMA = overlayPrefs.prefs.showTrendIndicator;
   const showTrend = overlayPrefs.prefs.showTrendArrow;
   const showBands = overlayPrefs.prefs.showTargetRange;
   const effectiveCompareBaseline = chartKey
@@ -176,6 +193,7 @@ export function HealthChart({
       enabled: isAuthenticated,
       onDataReady,
       partOfDay,
+      sourceEq,
     });
 
   const {
@@ -186,6 +204,7 @@ export function HealthChart({
     hasComparisonData,
     activeBucket,
     bucketCaption,
+    drawMA,
     yDomain,
     yTicks,
   } = useHealthChartView({
@@ -194,8 +213,9 @@ export function HealthChart({
     types,
     userTimezone,
     tzFmt,
-    showMA,
+    showMA: overlayPrefs.prefs.showTrendIndicator,
     showTrend,
+    showBands,
     effectiveCompareBaseline,
     mini,
     isLoading,
@@ -250,17 +270,30 @@ export function HealthChart({
     chartData,
   );
 
-  // The days as doors: daily points only (a week or month point averages
-  // many days and has no one day to open).
+  // The plot's x range: the margin (8) + the y axis + the axis padding (10)
+  // on the left, margin + padding on the right.
+  const plotInsetLeft = 8 + yAxisWidth + 10;
+  const plotInsetRight = 8 + overlays.rightRoom + 10;
+  // The page's context marks (`SubPageShell chartContext`); null draws none.
+  const context = useChartContextMarks({
+    enabled: !mini,
+    points: chartData,
+    bucket: activeBucket,
+    plotWidth:
+      (containerWidth ?? viewportWidth) - plotInsetLeft - plotInsetRight,
+  });
+
+  // Each point opens a day (a week or month point its newest logged one).
   const dayLinksActive = dayLinks && !mini && activeBucket === "day";
   const dayLinkSource = chartDataWithCompare ?? chartData;
-  const chartDays = useChartDayLinks({
-    enabled: dayLinksActive,
-    days: dayLinksActive
-      ? (dayLinkSource ?? []).map((point) => chartPointDayKey(point.timestamp))
-      : [],
-    focusFor: (index) =>
-      dayFocusFor(dayLinkSource?.[index], {
+  const chartDays = useChartPointDoors({
+    enabled: dayLinks && !mini,
+    points: dayLinkSource ?? [],
+    daily: (visibleSlice?.sliced ?? [])
+      .filter((point) => types.some((type) => point[type] !== undefined))
+      .map((point) => [chartPointDayKey(point.timestamp), point] as const),
+    focusFor: (point) =>
+      dayFocusFor(point, {
         types,
         title,
         unit,
@@ -273,14 +306,28 @@ export function HealthChart({
   const openDayPoint =
     openDayIndex !== undefined ? chartData?.[openDayIndex] : undefined;
 
-  const showContextDetails = showMA || showTrend || showBands;
-  const animationsEnabled = !prefersReducedMotion();
   const label = (type: string) => getTypeLabel(type, valueMode, t);
+  const legendSeries = legendSeriesFor({
+    types,
+    colors,
+    label,
+    showMA: drawMA,
+    showTrend,
+    baselineLabel: overlays.baselineLabel,
+    t,
+  });
+  const legend = (
+    <ChartLegend
+      series={legendSeries}
+      marks={context.marks ?? null}
+      formatDate={tzFmt.date}
+      showCycle={context.showCycle}
+      onShowCycleChange={context.setShowCycle}
+    />
+  );
+  const animationsEnabled = !prefersReducedMotion();
 
-  // Mini mode fits the rationale card: tighter padding, no tabs or toggles.
-  const containerClass = mini
-    ? "bg-card border-border rounded-md border p-2"
-    : "bg-card border-border rounded-xl border p-4 md:p-6";
+  const containerClass = chartContainerClass(mini, embedded);
   // The height reads from `--chart-height` so a mount can override it: 140 px
   // in mini mode, else 240 px, and 280 px from `md` up.
   const chartHeightClass = mini
@@ -294,6 +341,7 @@ export function HealthChart({
           title={title}
           titleIcon={titleIcon}
           bucketCaption={bucketCaption}
+          trendInfo={showTrend ? trendInfo : []}
           compareBaseline={effectiveCompareBaseline}
           hasComparisonData={hasComparisonData}
           rangePoints={rangePoints}
@@ -314,48 +362,23 @@ export function HealthChart({
         />
       )}
 
-      {mini && (
-        <div className="text-muted-foreground text-2xs mb-1 font-medium tracking-wider uppercase">
+      {mini && !embedded && (
+        <div className="text-muted-foreground text-2xs mb-1 font-medium">
           {title}
         </div>
       )}
 
-      {!mini && showTrend && trendInfo.length > 0 ? (
-        <div className="text-muted-foreground mb-3 flex flex-wrap gap-3 text-xs">
-          {trendInfo.map((info) => (
-            <span key={info}>{info}</span>
-          ))}
-        </div>
-      ) : null}
-
-      {isLoading ? (
-        // A skeleton in the exact box the painted chart takes, so the card
-        // height never jumps when the data lands.
-        <>
-          <Skeleton className={`w-full ${chartHeightClass}`} />
-          {mini ? null : (
-            <ChartFooterReserve
-              dayLinks={dayLinksActive}
-              dataTable={showDataTable}
-            />
-          )}
-        </>
-      ) : isError ? (
-        // A failed read is an error with retry, never "no data in this
-        // range": an outage must not read as "you have no measurements".
-        <ChartErrorState
+      {isLoading || isError || !chartData?.length ? (
+        <HealthChartFallback
+          state={isLoading ? "loading" : isError ? "error" : "empty"}
+          mini={mini}
+          heightClass={chartHeightClass}
+          dayLinks={dayLinksActive}
+          dataTable={showDataTable}
           error={error}
-          title={t("charts.errorTitle")}
-          actionLabel={t("common.retry")}
-          actionContext={title}
-          onAction={() => void refetch()}
-        />
-      ) : !chartData?.length ? (
-        // Only a window with no daily point at all withholds the plot; any
-        // real data, even one day, is drawn (with the sparse caption below).
-        <ChartEmptyState
-          title={t("charts.noDataInRangeTitle")}
-          description={t("charts.noDataInRangeDescription")}
+          title={title}
+          legend={legend}
+          onRetry={() => void refetch()}
         />
       ) : (
         <>
@@ -376,6 +399,7 @@ export function HealthChart({
               // A stable hook for the browser suite, rendered by the data
               // branch only, so a check does not depend on Recharts' markup.
               data-slot="chart-plot"
+              data-bucket={activeBucket}
               {...chartDays.plotProps}
               className={`relative z-10 h-full touch-pan-y ${chartDays.plotClassName}`}
               role="img"
@@ -413,38 +437,27 @@ export function HealthChart({
                     })}
                   />
                   <YAxis
-                    tick={{ fontSize: 11, fill: "var(--muted-foreground)" }}
-                    tickLine={false}
-                    axisLine={false}
-                    width={yAxisWidth}
-                    tickMargin={10}
-                    domain={yDomain}
-                    ticks={yTicks}
-                    tickFormatter={(value) =>
-                      typeof value === "number"
-                        ? formatAxisValue(
-                            useDecimalAxis ? value : Math.round(value),
-                          )
-                        : String(value)
-                    }
+                    {...valueYAxis({
+                      yAxisWidth,
+                      yDomain,
+                      yTicks,
+                      format: (value) =>
+                        formatAxisValue(
+                          useDecimalAxis ? value : Math.round(value),
+                        ),
+                    })}
                     unit={
                       showYAxisUnit
                         ? axisTickUnitSuffix(yAxisUnit ?? unit)
                         : undefined
                     }
                   />
+                  {contextLayers(context.marks, yDomain)}
                   {targetZoneLayers(visibleTargetZones, maxPointIndex)}
                   {annotationLayers(annotationPositions, viewportWidth)}
                   {verticalMarkerLayers(verticalMarkerPositions, yDomain)}
                   {openDayLayers(openDayIndex, openDayPoint, types, colors)}
-                  {baselineLayers(
-                    showTrend,
-                    types,
-                    colors,
-                    personalBaselines,
-                    t,
-                    overlays.besidePlot,
-                  )}
+                  {baselineLayers(showTrend, types, colors, personalBaselines)}
                   <Tooltip
                     filterNull={false}
                     // On a touch screen the tooltip is the way to the day: it
@@ -469,15 +482,6 @@ export function HealthChart({
                       tooltipAction: chartDays.tooltipAction,
                     })}
                   />
-                  {showContextDetails && (
-                    <Legend
-                      wrapperStyle={{
-                        fontSize: "0.875rem",
-                        fontFamily: "inherit",
-                        fontWeight: "normal",
-                      }}
-                    />
-                  )}
                   {seriesLayers({
                     types,
                     colors,
@@ -485,7 +489,7 @@ export function HealthChart({
                     t,
                     mini,
                     showBands,
-                    showMA,
+                    showMA: drawMA,
                     showTrend,
                     compareBaseline: effectiveCompareBaseline,
                     hasComparisonData,
@@ -494,9 +498,8 @@ export function HealthChart({
                 </ComposedChart>
               </ResponsiveContainer>
             </div>
-            {/* With fewer than three daily points the chart still paints
-                every reading; this note says more days fill out the trend. */}
-            {!mini && (chartData?.length ?? 0) < 3 ? (
+            {/* Under three days in the window: more days fill the trend. */}
+            {!mini && (visibleSlice?.sliced.length ?? 0) < 3 ? (
               <p
                 className="text-muted-foreground mt-2 text-center text-xs"
                 data-slot="chart-sparse-caption"
@@ -507,14 +510,13 @@ export function HealthChart({
           </div>
           {chartData ? (
             <ChartDayFooter
-              links={chartDays}
+              links={{ ...chartDays, active: dayLinksActive }}
               points={chartData}
-              // The plot's margin (8) + the y axis + the x axis padding (10)
-              // on the left, margin + padding on the right.
-              insetLeft={8 + yAxisWidth + 10}
-              insetRight={8 + overlays.rightRoom + 10}
+              insetLeft={plotInsetLeft}
+              insetRight={plotInsetRight}
             />
           ) : null}
+          {!mini ? legend : null}
           {/* The points the chart just drew, as a table, read from the same
               expression `<ComposedChart data>` is handed. Inside this branch
               on purpose: an empty window shows the empty state and no table. */}

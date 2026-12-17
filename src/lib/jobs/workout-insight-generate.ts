@@ -44,6 +44,7 @@ import {
   WORKOUT_INSIGHT_PROMPT_VERSION,
 } from "@/lib/ai/prompts/workout-insight";
 import { prisma } from "@/lib/db";
+import { resolveUnitPreference } from "@/lib/measurements/display-transform";
 import {
   canonicalWorkoutsInRange,
   readWorkoutsAroundRange,
@@ -55,6 +56,7 @@ import { runStatusCompletion } from "@/lib/insights/status-provider";
 import { jobDone, type JobOutcome } from "@/lib/jobs/job-outcome";
 import { annotate } from "@/lib/logging/context";
 import { withBackgroundEvent } from "@/lib/logging/background";
+import { trackAiJob } from "@/lib/ai/job-failure/report";
 import { aiCapabilityForJob } from "@/lib/ai/capabilities/gate";
 import { userDayKey } from "@/lib/tz/format";
 import { resolveUserTimezone } from "@/lib/tz/resolver";
@@ -69,12 +71,9 @@ import {
   meetsDurationFloor,
   workoutInsightInputHash,
 } from "@/lib/workouts/insight-gates";
-import { getAgeFromDateOfBirth } from "@/lib/analytics/pulse-targets";
-import {
-  computeZones,
-  hrMaxFromAge,
-  parseWhoopZoneDurations,
-} from "@/lib/workouts/zones";
+import { ageInYears } from "@/lib/tz/date-only";
+import { computeZones, parseWhoopZoneDurations } from "@/lib/workouts/zones";
+import { userHrMax } from "@/lib/workouts/measured-hr-max";
 
 import {
   WORKOUT_INSIGHT_GENERATE_CONCURRENCY,
@@ -224,6 +223,30 @@ export async function claimWorkoutInsightGeneration({
 }
 
 /**
+ * The profile fields the evidence reads. `unitPreference` is there so lengths
+ * reach the model in the reader's units, the same miles or kilometres the page
+ * shows; the unit rides the evidence and therefore the input hash.
+ */
+const PROFILE_SELECT = {
+  dateOfBirth: true,
+  locale: true,
+  sourcePriorityJson: true,
+  unitPreference: true,
+} as const;
+
+/** The fields of an earlier same-sport session the own-history median reads. */
+const HISTORY_SELECT = {
+  id: true,
+  source: true,
+  startedAt: true,
+  sportType: true,
+  durationSec: true,
+  avgHeartRate: true,
+  totalDistanceM: true,
+  totalEnergyKcal: true,
+} as const;
+
+/**
  * What one run did. `skipped` is a SUCCESS — the distinction is observability.
  */
 export type WorkoutInsightOutcome =
@@ -341,7 +364,7 @@ export async function runWorkoutInsightGenerate(
     // ── Evidence: deterministic, numbers-only, no free text ────────────────
     const profile = await prisma.user.findUnique({
       where: { id: userId },
-      select: { dateOfBirth: true, locale: true, sourcePriorityJson: true },
+      select: PROFILE_SELECT,
     });
 
     const hrSeries = await buildWorkoutHrSeries({
@@ -354,7 +377,7 @@ export async function runWorkoutInsightGenerate(
     });
 
     const zones = computeZones({
-      hrMax: hrMaxFromAge(getAgeFromDateOfBirth(profile?.dateOfBirth ?? null)),
+      hrMax: await userHrMax(userId, ageInYears(profile?.dateOfBirth, tz)),
       series: hrSeries?.points ?? [],
       bucketSec: hrSeries?.bucketSec ?? 0,
       whoopZoneDurations: parseWhoopZoneDurations(row.metadata),
@@ -375,16 +398,7 @@ export async function runWorkoutInsightGenerate(
           where: { userId, sportType: row.sportType, startedAt: bounds },
           orderBy: [{ startedAt: "desc" }, { id: "asc" }],
           take: OWN_HISTORY_MAX_ROWS,
-          select: {
-            id: true,
-            source: true,
-            startedAt: true,
-            sportType: true,
-            durationSec: true,
-            avgHeartRate: true,
-            totalDistanceM: true,
-            totalEnergyKcal: true,
-          },
+          select: HISTORY_SELECT,
         }),
     );
     const history = canonicalWorkoutsInRange(
@@ -399,6 +413,7 @@ export async function runWorkoutInsightGenerate(
       hrSeries,
       zones,
       history,
+      unitPreference: resolveUnitPreference(profile?.unitPreference),
     });
     const inputHash = workoutInsightInputHash(
       evidence,
@@ -568,7 +583,11 @@ export async function handleWorkoutInsightGenerate(
     let generated = 0;
     let skipped = 0;
     for (const job of jobs) {
-      const outcome = await runWorkoutInsightGenerate(job.data);
+      // #1404 — why the note did not come is named under Settings, AI.
+      const outcome = await trackAiJob(
+        { userId: job.data.userId, job: "workoutInsight" },
+        () => runWorkoutInsightGenerate(job.data),
+      );
       if (outcome.status === "skipped") skipped++;
       else generated++;
       evt.addMeta(

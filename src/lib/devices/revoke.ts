@@ -21,6 +21,9 @@
  * isn't yours" would let an attacker enumerate device ids).
  */
 import { prisma } from "@/lib/db";
+import { drainQueuedUnbinds } from "@/lib/devices/signed-out-push";
+import { deviceDeleteWrites } from "@/lib/devices/delete-devices";
+import { endDeviceLiveActivities } from "@/lib/notifications/live-activity-end";
 
 export interface RevokeDeviceCascadeResult {
   id: string;
@@ -38,15 +41,28 @@ export async function revokeDeviceCascade(
   // the transactional window tight.
   const device = await prisma.device.findUnique({
     where: { id: deviceId },
-    select: { id: true, userId: true, model: true, bundleId: true },
+    select: {
+      id: true,
+      userId: true,
+      token: true,
+      model: true,
+      bundleId: true,
+      apnsToken: true,
+      relayState: true,
+      relayConsentAt: true,
+      apiTokenId: true,
+    },
   });
 
   if (!device || device.userId !== userId) {
     return null;
   }
 
+  // `RefreshToken.deviceId` holds the `Device.token` the app sent as
+  // `X-Device-Id` at sign-in, never the row id. Matching the row id revoked
+  // nothing: the device row went and its sign-ins stayed live.
   const liveRefreshTokens = await prisma.refreshToken.findMany({
-    where: { userId, deviceId: device.id, revokedAt: null },
+    where: { userId, deviceId: device.token, revokedAt: null },
     select: { accessTokenHash: true },
   });
   const accessHashes = liveRefreshTokens
@@ -56,13 +72,13 @@ export async function revokeDeviceCascade(
 
   // Build the write set as a `$transaction` array so all writes
   // commit together or none of them do. Avoids the "tokens revoked
-  // but device row alive" half-state the W6 review flagged.
+  // but device row alive" half-state.
   // The array uses `unknown` because Prisma's overloaded
   // $transaction type narrows on the literal array shape; the
   // operations are still strongly typed at construction.
   const writes: unknown[] = [
     prisma.refreshToken.updateMany({
-      where: { userId, deviceId: device.id, revokedAt: null },
+      where: { userId, deviceId: device.token, revokedAt: null },
       data: { revokedAt },
     }),
   ];
@@ -74,9 +90,32 @@ export async function revokeDeviceCascade(
       }),
     );
   }
-  writes.push(prisma.device.delete({ where: { id: device.id } }));
+  // An Android device paired for the Health Connect sync holds one token of
+  // its own (`Device.apiTokenId`); it goes with the device. The batch route
+  // refuses a token whose device is gone as well, so a delete elsewhere that
+  // skips this still locks the phone out.
+  if (device.apiTokenId) {
+    writes.push(
+      prisma.apiToken.updateMany({
+        where: { id: device.apiTokenId, revoked: false },
+        data: { revoked: true },
+      }),
+    );
+  }
+  // A revoked device leaves the push relay too, so its token is not bound to
+  // this instance until the relay's own idle expiry. Queued with the delete
+  // (`delete-devices.ts`), so an unreachable relay is retried by the minute
+  // pass; the relay answers 204 whether or not the token was bound.
+  const removal = deviceDeleteWrites(device);
+  writes.push(...removal.writes);
+
+  // Its running Activities end while their tokens and the relay binding
+  // still exist; once the row goes nothing can reach them.
+  await endDeviceLiveActivities([device.id]);
 
   await prisma.$transaction(writes as never);
+
+  await drainQueuedUnbinds(removal.unbinds);
 
   return {
     id: device.id,

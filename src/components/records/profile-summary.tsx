@@ -2,6 +2,8 @@
 
 import { useQuery } from "@tanstack/react-query";
 
+import { useContextLinks } from "@/components/layout/context-links";
+import { PageFoot } from "@/components/layout/page-foot";
 import { PageHeader } from "@/components/ui/page-header";
 import { QueryErrorCard } from "@/components/ui/query-error-card";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -64,7 +66,6 @@ export function ProfileSummary({
           ) : (
             <EmptyState
               variant="plain"
-              size="compact"
               title={t("records.allergies.emptyTitle")}
             />
           )}
@@ -93,7 +94,6 @@ export function ProfileSummary({
           ) : (
             <EmptyState
               variant="plain"
-              size="compact"
               title={t("records.family.emptyTitle")}
             />
           )}
@@ -119,7 +119,6 @@ export function ProfileSummary({
           ) : (
             <EmptyState
               variant="plain"
-              size="compact"
               title={t("records.profileFacts.notRecorded")}
             />
           )}
@@ -135,6 +134,13 @@ export function ProfileSummaryPage() {
     queryKey: queryKeys.profileSummary(),
     queryFn: () => apiGet<ProfileSummaryPayload>("/api/profile/summary"),
   });
+  // The emergency card, for the guardian who holds the profile's: a
+  // secondary destination, so it sits at the foot of the page.
+  const footLinks = useContextLinks("/profile").map((link) => ({
+    href: link.href,
+    label: t(link.labelKey),
+    slot: "profile-foot-link",
+  }));
 
   return (
     // The shell owns the page frame (gutter, width, top space) and the
@@ -153,6 +159,7 @@ export function ProfileSummaryPage() {
         />
       ) : null}
       {summary.data ? <ProfileSummary summary={summary.data} /> : null}
+      <PageFoot links={footLinks} />
     </div>
   );
 }

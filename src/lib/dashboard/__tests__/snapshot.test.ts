@@ -13,6 +13,8 @@
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
+import { __resetAllCachesForTests } from "@/lib/cache/server-cache";
+
 const readSummariesSlice = vi.fn();
 const probeRollupCoverage = vi.fn();
 const isFullyCovered = vi.fn();
@@ -75,6 +77,9 @@ vi.mock("@/lib/analytics/score/reader", () => ({
           value: {
             score: legacy.score,
             band: legacy.band,
+            // A yellow BP pillar under a green number: the wire band is
+            // the worse of the two, the number's own band rides beside it.
+            numberBand: "green" as const,
             bandSetter: "BLOOD_PRESSURE" as const,
             composition: ["BLOOD_PRESSURE", "ACTIVITY", "SLEEP"] as const,
             noiseFloor: 2,
@@ -145,6 +150,8 @@ function moduleMap(
     nutrients: true,
     vaccinations: true,
     timeline: true,
+    seizures: true,
+    imaging: true,
   };
   return { ...base, ...overrides };
 }
@@ -211,6 +218,8 @@ function baseUser(
 
 beforeEach(() => {
   vi.clearAllMocks();
+  // Each computed score is kept per account and day; no test reads another's.
+  __resetAllCachesForTests();
   readSummariesSlice.mockResolvedValue({
     summaries: { WEIGHT: { ...emptySummary, count: 3, latest: 80 } },
     lastSeenByType: {
@@ -319,7 +328,11 @@ describe("buildDashboardSnapshot — the shared summaries cell", () => {
     };
     readSummariesSlice.mockResolvedValue(cached);
     fakePrisma.nutrientIntakeDay.findMany.mockResolvedValue([
-      { day: new Date().toISOString().slice(0, 10), amount: 1500 },
+      {
+        nutrient: "water",
+        day: new Date().toISOString().slice(0, 10),
+        amount: 1500,
+      },
     ]);
 
     const snap = await buildDashboardSnapshot(fakePrisma, baseUser());
@@ -393,9 +406,10 @@ describe("buildDashboardSnapshot — two-phase null extras", () => {
     expect(snap.extras).toBeNull();
     // The fast phase still resolved fully.
     expect(snap.tiles.summaries.WEIGHT.latest).toBe(80);
-    // The thick BP read must NOT have fired — paint-together vs
-    // slowest-wins mitigation.
-    expect(computeBpInTargetFastPath).not.toHaveBeenCalled();
+    // Only the health score's clinical window is read, by the fast path with
+    // its live fallback, as analytics reads it; the tile's own windows wait
+    // for the fold. The week-over-week move reads the stored days.
+    expect(computeBpInTargetFastPath).toHaveBeenCalledTimes(1);
     // The glucose findMany (part of the thick read) must NOT have fired.
     expect(fakePrisma.measurement.findMany).not.toHaveBeenCalled();
   });
@@ -446,6 +460,7 @@ describe("buildDashboardSnapshot — per-type thick-phase gate", () => {
     expect(snap.healthScore).toEqual({
       score: 71,
       band: "yellow",
+      numberBand: "green",
       delta: 3,
       restMode: null,
       confidence: { score: 100, band: "high" },
@@ -453,28 +468,39 @@ describe("buildDashboardSnapshot — per-type thick-phase gate", () => {
       deltaReason: null,
       scoreVersion: SCORE_VERSION,
       bandSetter: "BLOOD_PRESSURE",
+      // No pillar row to word it from, so no band and no line.
+      bandSetterBand: null,
+      bandSetterLine: null,
+      // 1.50 — the slim pillar rows (the mocked report carries none).
+      pillars: [],
       // v1.21.2 — additive narrative fields, null absent a
       // disagreeing readiness set / a returned metric (the fake derived
       // engines resolve nothing here).
       tension: null,
       returnToBand: null,
     });
-    // Current, prior-week, and prior-two-week windows support both the weekly
-    // movement and the first-eligibility guard.
-    expect(computeBpInTargetFastPath).toHaveBeenCalledTimes(3);
+    // The current window only: the weekly movement and the first-eligibility
+    // guard read the stored days since 1.50.
+    expect(computeBpInTargetFastPath).toHaveBeenCalledTimes(1);
     expect(computeUserHealthScoreMock).toHaveBeenCalledTimes(1);
   });
 
-  it("a fresh account with zero coverage entries stays null", async () => {
+  it("an account with no measurements holds the phase back but still reads its score", async () => {
+    // Labs and questionnaires can carry a score without a single measurement;
+    // `/api/analytics` reads it, so the start page does too, by the same reader.
     probeRollupCoverage.mockResolvedValue(new Map());
     isFullyCovered.mockReturnValue(false);
+    computeUserHealthScoreMock.mockResolvedValue({
+      score: 71,
+      band: "yellow",
+      delta: 3,
+    });
 
     const snap = await buildDashboardSnapshot(fakePrisma, baseUser());
 
     expect(snap.extras).toBeNull();
-    expect(snap.healthScore).toBeNull();
-    expect(computeBpInTargetFastPath).not.toHaveBeenCalled();
-    expect(computeUserHealthScoreMock).not.toHaveBeenCalled();
+    expect(computeUserHealthScoreMock).toHaveBeenCalledTimes(1);
+    expect(snap.healthScore?.score).toBe(71);
   });
 
   it("a gated type ABSENT from the map (never logged) keeps the phase warm", async () => {
@@ -512,13 +538,13 @@ describe("buildDashboardSnapshot — per-type thick-phase gate", () => {
 
       const snap = await buildDashboardSnapshot(fakePrisma, baseUser());
 
-      // Rows without buckets on a gated type would route the helper
-      // onto its multi-second live fallback — the snapshot must not
-      // wait on it. Null is acceptable here; the all-types poison was
-      // the bug.
+      // The tiles wait for the fold; the health score does not. It is read
+      // the way analytics reads it (the score's clinical window, live where
+      // uncovered), so the start page never says "not enough data" beside a
+      // number on Insights.
       expect(snap.extras).toBeNull();
-      expect(snap.healthScore).toBeNull();
-      expect(computeBpInTargetFastPath).not.toHaveBeenCalled();
+      expect(computeBpInTargetFastPath).toHaveBeenCalledTimes(1);
+      expect(computeUserHealthScoreMock).toHaveBeenCalledTimes(1);
     },
   );
 });
@@ -549,15 +575,43 @@ describe("buildDashboardSnapshot — medsToday (fast phase)", () => {
   });
 });
 
-describe("buildDashboardSnapshot — healthScore (warm phase only)", () => {
-  it("is null on a rollup-coverage miss and the fast path never runs", async () => {
+describe("buildDashboardSnapshot — healthScore", () => {
+  it("is read live on a rollup-coverage miss, as analytics reads it", async () => {
     probeRollupCoverage.mockResolvedValue(new Map([["WEIGHT", false]]));
     isFullyCovered.mockReturnValue(false);
+    computeUserHealthScoreMock.mockResolvedValue({
+      score: 71,
+      band: "yellow",
+      delta: 3,
+    });
 
     const snap = await buildDashboardSnapshot(fakePrisma, baseUser());
 
-    expect(snap.healthScore).toBeNull();
-    expect(computeUserHealthScoreMock).not.toHaveBeenCalled();
+    expect(snap.extras).toBeNull();
+    expect(computeUserHealthScoreMock).toHaveBeenCalledTimes(1);
+    expect(snap.healthScore?.score).toBe(71);
+  });
+
+  it("reads the held-back score inside the one Promise.all, timed", async () => {
+    probeRollupCoverage.mockResolvedValue(new Map([["WEIGHT", false]]));
+    isFullyCovered.mockReturnValue(false);
+    const events: string[] = [];
+    const time = async <T>(label: string, fn: () => Promise<T>) => {
+      events.push(`start:${label}`);
+      try {
+        return await fn();
+      } finally {
+        events.push(`end:${label}`);
+      }
+    };
+
+    await buildDashboardSnapshot(fakePrisma, baseUser(), { time });
+
+    const started = events.indexOf("start:heldBackScore");
+    expect(started).toBeGreaterThan(-1);
+    // It starts beside the fast phase's reads, not after they all settled.
+    expect(started).toBeLessThan(events.indexOf("end:summaries"));
+    expect(computeUserHealthScoreMock).toHaveBeenCalledTimes(1);
   });
 
   it("serialises the additive score identity when warm", async () => {
@@ -586,12 +640,14 @@ describe("buildDashboardSnapshot — healthScore (warm phase only)", () => {
 
     const snap = await buildDashboardSnapshot(fakePrisma, baseUser());
 
-    // Score + band + delta (+ the v1.18.1 value-free restMode annotation)
-    // only — components never reach the wire. `restMode` is null with no
+    // Score + band + delta (+ the v1.18.1 value-free restMode annotation and
+    // the 1.50 slim pillar rows) — observed values and references never
+    // reach this wire. `restMode` is null with no
     // active illness episode.
     expect(snap.healthScore).toEqual({
       score: 72,
       band: "yellow",
+      numberBand: "green",
       delta: -12,
       restMode: null,
       confidence: { score: 100, band: "high" },
@@ -599,6 +655,11 @@ describe("buildDashboardSnapshot — healthScore (warm phase only)", () => {
       deltaReason: null,
       scoreVersion: SCORE_VERSION,
       bandSetter: "BLOOD_PRESSURE",
+      // No pillar row to word it from, so no band and no line.
+      bandSetterBand: null,
+      bandSetterLine: null,
+      // 1.50 — the slim pillar rows (the mocked report carries none).
+      pillars: [],
       // v1.21.2 — additive narrative fields, null here.
       tension: null,
       returnToBand: null,
@@ -998,11 +1059,11 @@ describe("buildDashboardSnapshot — layoutCatalogue (35-id round-trip)", () => 
     isFullyCovered.mockReturnValue(false);
   });
 
-  it("emits all 42 catalogue ids with visibility + order", async () => {
+  it("emits all 43 catalogue ids with visibility + order", async () => {
     const snap = await buildDashboardSnapshot(fakePrisma, baseUser());
-    expect(snap.layoutCatalogue).toHaveLength(42);
+    expect(snap.layoutCatalogue).toHaveLength(43);
     const ids = new Set(snap.layoutCatalogue.map((w) => w.id));
-    expect(ids.size).toBe(42);
+    expect(ids.size).toBe(43);
     // iOS-only ids appended default-invisible.
     const walkingSpeed = snap.layoutCatalogue.find(
       (w) => w.id === "walkingSpeed",
@@ -1075,7 +1136,7 @@ describe("buildDashboardSnapshot — additive proof", () => {
     expect(snap.layout).toHaveProperty("version");
     expect(Array.isArray(snap.layout.widgets)).toBe(true);
     // Resolved layout still carries only server-known widget ids.
-    expect(snap.layout.widgets.length).toBeLessThanOrEqual(29);
+    expect(snap.layout.widgets.length).toBeLessThanOrEqual(30);
 
     // tiles shape unchanged.
     expect(snap.tiles).toHaveProperty("summaries");
@@ -1212,7 +1273,11 @@ describe("buildDashboardSnapshot — module gating (v1.18.0)", () => {
     // v1.29 — water rows so the fluid-intake tile would otherwise carry a
     // summary (proving the nutrients module actually strips it below).
     fakePrisma.nutrientIntakeDay.findMany.mockResolvedValue([
-      { day: new Date().toISOString().slice(0, 10), amount: 1500 },
+      {
+        nutrient: "water",
+        day: new Date().toISOString().slice(0, 10),
+        amount: 1500,
+      },
     ]);
   });
 
@@ -1342,6 +1407,22 @@ describe("buildDashboardSnapshot — module gating (v1.18.0)", () => {
     expect(snap.tiles.summaries.NUTRIENT_WATER!.latest).toBe(1500);
   });
 
+  it("nutrients on: the energy tile's NUTRIENT_ENERGY summary rides the same read, apart from water", async () => {
+    const today = new Date().toISOString().slice(0, 10);
+    fakePrisma.nutrientIntakeDay.findMany.mockResolvedValueOnce([
+      { nutrient: "water", day: today, amount: 1500, source: "MANUAL" },
+      { nutrient: "energy", day: today, amount: 2150, source: "EXTERNAL" },
+    ]);
+    const snap = await buildDashboardSnapshot(fakePrisma, baseUser(), {
+      modules: () => Promise.resolve(moduleMap()),
+    });
+    expect(snap.tiles.summaries.NUTRIENT_ENERGY!.latest).toBe(2150);
+    expect(snap.tiles.summaries.NUTRIENT_WATER!.latest).toBe(1500);
+    // Opt-in: present in the catalogue, off on a default layout.
+    expect(cat(snap, "energyIntake")).toBeDefined();
+    expect(widget(snap, "energyIntake")?.tileVisible ?? false).toBe(false);
+  });
+
   it("nutrients disabled: waterIntake tile hidden + NUTRIENT_WATER stripped from summaries (v1.29)", async () => {
     const snap = await buildDashboardSnapshot(fakePrisma, baseUser(), {
       modules: () => Promise.resolve(moduleMap({ nutrients: false })),
@@ -1351,6 +1432,7 @@ describe("buildDashboardSnapshot — module gating (v1.18.0)", () => {
     expect(cat(snap, "waterIntake")!.visible).toBe(false);
     expect(snap.tiles.summaries.NUTRIENT_WATER).toBeUndefined();
     expect(snap.tiles.lastSeenByType.NUTRIENT_WATER).toBeUndefined();
+    expect(snap.tiles.summaries.NUTRIENT_ENERGY).toBeUndefined();
   });
 
   it("insights disabled: the builder no longer decides the briefing (the read applies the capability)", async () => {
@@ -1445,9 +1527,15 @@ describe("buildDashboardSnapshot — ambient narrative (A4/A5/A6)", () => {
     expect(snap.healthScore!.returnToBand).toBeNull();
   });
 
-  it("does NOT run the score narrative when no health score rendered", async () => {
-    // No warm coverage → healthScore null → the narrative branch is skipped.
+  it("does NOT run the score narrative while the phase is held back", async () => {
+    // No warm coverage: the score is read live, the narrative (which reads
+    // the windows the gate holds back) is skipped.
     probeRollupCoverage.mockResolvedValue(new Map());
+    computeUserHealthScoreMock.mockResolvedValue({
+      score: 71,
+      band: "yellow",
+      delta: 3,
+    });
     const scoreNarrative = vi.fn(async () => ({
       tension: null,
       returnToBand: null,
@@ -1455,7 +1543,8 @@ describe("buildDashboardSnapshot — ambient narrative (A4/A5/A6)", () => {
     const snap = await buildDashboardSnapshot(fakePrisma, baseUser(), {
       scoreNarrative,
     });
-    expect(snap.healthScore).toBeNull();
+    expect(snap.healthScore).not.toBeNull();
+    expect(snap.healthScore?.tension).toBeUndefined();
     expect(scoreNarrative).not.toHaveBeenCalled();
   });
 

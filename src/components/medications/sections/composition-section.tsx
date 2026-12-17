@@ -20,6 +20,7 @@ import { Camera, Loader2, Pencil, Plus, Trash2 } from "lucide-react";
 import { nutrientUnitLabel } from "@/components/insights/nutrients/unit-label";
 import { FieldError } from "@/components/forms/field-error";
 import { MedicationDetailSection } from "@/components/medications/medication-detail-section";
+import { FieldGroup } from "@/components/ui/field-group";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -41,15 +42,13 @@ import {
   type SupplementLabelProposal,
 } from "./use-composition";
 import { EmptyState } from "@/components/ui/empty-state";
+import { FileInput } from "@/components/ui/file-picker";
 
 /** The categories the composition is offered for without being asked. */
 export const COMPOSITION_CATEGORIES: ReadonlySet<string> = new Set([
   "VITAMIN",
   "SUPPLEMENT",
 ]);
-
-/** Water is a day total, never a supplement ingredient. */
-const NOT_AN_INGREDIENT = "water";
 
 interface EditorRow {
   key: number;
@@ -127,9 +126,7 @@ function CompositionEditor({
   const queryClient = useQueryClient();
   const formId = useId();
   const catalog = useNutrientCatalog(open);
-  const entries = (catalog.data?.entries ?? []).filter(
-    (entry) => entry.code !== NOT_AN_INGREDIENT,
-  );
+  const entries = (catalog.data?.entries ?? []).filter((e) => e.ingredient);
   const byCode = new Map(entries.map((entry) => [entry.code, entry]));
 
   const [rows, setRows] = useState<EditorRow[]>(() =>
@@ -269,9 +266,8 @@ function CompositionEditor({
       <div className="space-y-4" data-slot="medication-composition-editor">
         {labelReadable && (
           <div className="space-y-2">
-            <input
+            <FileInput
               ref={fileInput}
-              type="file"
               // No HEIC: a phone browser then hands over a JPEG.
               accept="image/jpeg,image/png,image/webp,application/pdf"
               className="sr-only"
@@ -382,10 +378,10 @@ function CompositionEditor({
                     ))}
                   </NativeSelect>
                 </div>
-                <div className="space-y-2">
-                  <Label htmlFor={`${formId}-amount-${row.key}`}>
-                    {t("medications.composition.amountLabel")}
-                  </Label>
+                <FieldGroup
+                  htmlFor={`${formId}-amount-${row.key}`}
+                  label={t("medications.composition.amountLabel")}
+                >
                   <Input
                     id={`${formId}-amount-${row.key}`}
                     inputMode="decimal"
@@ -399,11 +395,11 @@ function CompositionEditor({
                     aria-invalid={row.check || undefined}
                     disabled={busy}
                   />
-                </div>
-                <div className="space-y-2">
-                  <Label htmlFor={`${formId}-unit-${row.key}`}>
-                    {t("medications.composition.unitLabel")}
-                  </Label>
+                </FieldGroup>
+                <FieldGroup
+                  htmlFor={`${formId}-unit-${row.key}`}
+                  label={t("medications.composition.unitLabel")}
+                >
                   <NativeSelect
                     id={`${formId}-unit-${row.key}`}
                     value={row.unit}
@@ -418,7 +414,7 @@ function CompositionEditor({
                       </option>
                     ))}
                   </NativeSelect>
-                </div>
+                </FieldGroup>
                 <Button
                   type="button"
                   variant="ghost"
@@ -523,7 +519,6 @@ export function CompositionSection({
       {ingredients.length === 0 ? (
         <EmptyState
           variant="plain"
-          size="compact"
           title={t("medications.composition.empty")}
         />
       ) : (

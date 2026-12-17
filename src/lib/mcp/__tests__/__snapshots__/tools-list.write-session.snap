@@ -2,7 +2,7 @@
   {
     "name": "list_metrics",
     "title": "List available metrics",
-    "description": "Enumerate which of the user's health data exists and how to fetch it: one row per domain with whether data is present, an approximate sample count, and the tool that retrieves it. Call this first to discover what is available before fetching figures.",
+    "description": "Enumerate which of the user's health data exists and how to fetch it: one row per domain with whether data is present in the last 30 days, how many readings it holds there (every source counted; a compare_metric row counts its whole history), and the tool that retrieves it. Call this first to discover what is available before fetching figures.",
     "inputSchema": {
       "type": "object",
       "properties": {}
@@ -593,7 +593,8 @@
                 "enum": [
                   "PAPERLESS",
                   "PAPRA",
-                  "OTHER"
+                  "OTHER",
+                  "REPORT_SCHEDULE"
                 ]
               },
               "sourceId": {
@@ -2361,7 +2362,7 @@
   {
     "name": "get_day",
     "title": "Get one day",
-    "description": "Fetch one local calendar day of the user's record (YYYY-MM-DD, in the user's own time zone): what ran through it (medications and courses with dose and day n, pauses, an illness with its day n, a cycle phase with its cycle day, a trip; day n counts from the record's own start date and is null, with `since` null, when the record holds none), the readings in that day's window with the user's usual range over the 30 days before (null with too little history), what happened on it (intakes, dose changes, symptoms, lab results, visits, vaccinations, check-ups, documents by kind, mood and screener scores, workouts), the day's scores (healthScore, readiness, recovery from a device, sleepScore, strain; each a number on its own 0 to `max` scale with the usual range beside it, absent when not recorded that day), and deterministic notable observations (highest or lowest for at least three months, first reading of a kind). Notes, document names, visit reasons, practitioner names and life events are never included. `unavailable` names sections whose module is off (module_disabled). Each result carries `url`, the day in the app. Returns { present: false } with no_data, outside_window (a future date) or invalid_arguments.",
+    "description": "Fetch one local calendar day of the user's record (YYYY-MM-DD, in the user's own time zone): what ran through it (medications and courses with dose and day n, pauses, an illness with its day n, a cycle phase with its cycle day, a trip; day n counts from the record's own start date and is null, with `since` null, when the record holds none), the readings in that day's window with the user's usual range over the 30 days before (null with too little history), what happened on it (intakes, dose changes, symptoms, lab results, visits, vaccinations, check-ups, documents by kind, mood scores, workouts), the day's scores (healthScore, readiness, recovery from a device, sleepScore, strain; each a number on its own 0 to `max` scale with the usual range beside it, absent when not recorded that day), and deterministic notable observations (highest or lowest for at least three months, first reading of a kind). Notes, document names, visit reasons, practitioner names, life events and mental-health questionnaires (answers and scores) are never included. `unavailable` names sections whose module is off (module_disabled). Each result carries `url`, the day in the app. Returns { present: false } with no_data, outside_window (a future date) or invalid_arguments.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2433,10 +2434,10 @@
                       "sleep",
                       "scores",
                       "mood",
-                      "assessments",
                       "medications",
                       "illness",
                       "symptoms",
+                      "seizures",
                       "allergies",
                       "labs",
                       "visits",
@@ -2576,6 +2577,7 @@
                       "illnessResolved",
                       "illnessDayLog",
                       "symptom",
+                      "seizure",
                       "allergyOnset",
                       "labResult",
                       "visit",
@@ -2587,7 +2589,8 @@
                       "assessment",
                       "workout",
                       "cycleDayLog",
-                      "lifeEvent"
+                      "lifeEvent",
+                      "meal"
                     ]
                   },
                   "section": {
@@ -2597,10 +2600,10 @@
                       "sleep",
                       "scores",
                       "mood",
-                      "assessments",
                       "medications",
                       "illness",
                       "symptoms",
+                      "seizures",
                       "allergies",
                       "labs",
                       "visits",
@@ -2830,10 +2833,10 @@
                       "sleep",
                       "scores",
                       "mood",
-                      "assessments",
                       "medications",
                       "illness",
                       "symptoms",
+                      "seizures",
                       "allergies",
                       "labs",
                       "visits",
@@ -2984,7 +2987,7 @@
   {
     "name": "get_medication_schedule",
     "title": "Get the medication schedule",
-    "description": "Fetch when the user's active medications are next due, and which are overdue right now. Reuses the same server-authoritative recurrence engine the medication cards render (open overdue slots win over future ones). Returns one row per active medication: its id (med:<id>, which fetch accepts), name, dose, the person's own note on it (directions such as when to take it relative to food; null when none), next-due instant, an overdue flag, an as-needed (PRN) flag, an intakeTracked flag, and its directly linked records (links: conditions, documents and visits, each with an id fetch accepts, a label, a date, and for a document imported from Paperless-ngx or Papra its sourceSystem and sourceId; [] when none; at most 25 with linksTruncated; documents only while the Documents module is on). As-needed medications and medications whose intake tracking is off (intakeTracked: false, kept as a record only) have no due time (nextDueAt: null). Returns { present: false } when no medications are tracked, and { present: false, reason: \"module_disabled\" } when the medications module is switched off.",
+    "description": "Fetch when the user's active medications are next due, and which are overdue right now. Reuses the same server-authoritative recurrence engine the medication cards render (an open dose, due or overdue, wins over a future one). Returns one row per active medication: its id (med:<id>, which fetch accepts), name, dose, the person's own note on it (directions such as when to take it relative to food; null when none), next-due instant, an overdue flag (the resolver's overdue: past the on-time window), the next dose's resolved state (doseState: upcoming, due, overdue, taken, skipped or missed, with takenLate for a late take; a missed dose taken now still counts, late), an as-needed (PRN) flag, an intakeTracked flag, and its directly linked records (links: conditions, documents and visits, each with an id fetch accepts, a label, a date, and for a document imported from Paperless-ngx or Papra its sourceSystem and sourceId; [] when none; at most 25 with linksTruncated; documents only while the Documents module is on). As-needed medications and medications whose intake tracking is off (intakeTracked: false, kept as a record only) have no due time (nextDueAt: null). Returns { present: false } when no medications are tracked, and { present: false, reason: \"module_disabled\" } when the medications module is switched off.",
     "inputSchema": {
       "type": "object",
       "properties": {}
@@ -3030,6 +3033,27 @@
               "overdue": {
                 "type": "boolean"
               },
+              "doseState": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "upcoming",
+                      "due",
+                      "overdue",
+                      "taken",
+                      "skipped",
+                      "missed"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "takenLate": {
+                "type": "boolean"
+              },
               "asNeeded": {
                 "type": "boolean"
               },
@@ -3072,7 +3096,8 @@
                       "enum": [
                         "PAPERLESS",
                         "PAPRA",
-                        "OTHER"
+                        "OTHER",
+                        "REPORT_SCHEDULE"
                       ]
                     },
                     "sourceId": {
@@ -3099,6 +3124,8 @@
               "note",
               "nextDueAt",
               "overdue",
+              "doseState",
+              "takenLate",
               "asNeeded",
               "intakeTracked",
               "links",
@@ -3126,7 +3153,7 @@
   {
     "name": "get_integration_status",
     "title": "Get device & service sync status",
-    "description": "Fetch the sync health of the user's connected devices and services (Withings, WHOOP, Fitbit, Nightscout, Polar, Oura, Strava, Google Health) — which are connected, when each last synced, and whether one needs reconnecting or is failing. Answers 'why is my data stale?'. Reuses the integration-status ledger; carries no secrets or tokens. `connected` means only 'not explicitly disconnected'; `verdict` is the liveness truth (fresh / stale / stalled / failing / reauth_required / parked / pending_first_sync / disconnected), where `stalled` means the sync has stopped even attempting. Returns { present: false } when no integration has ever attempted a sync.",
+    "description": "Fetch the sync health of the user's connected devices and services (Withings, WHOOP, Nightscout, Polar, Oura, Strava, Google Health, Garmin, Dawarich, and the Health Connect export fetched from a WebDAV folder as `health-connect-remote`) — which are connected, when each last synced, and whether one needs reconnecting or is failing. Answers 'why is my data stale?'. Reuses the integration-status ledger; carries no secrets or tokens. `connected` means only 'not explicitly disconnected'; `verdict` is the liveness truth (fresh / stale / stalled / failing / reauth_required / parked / pending_first_sync / disconnected), where `stalled` means the sync has stopped even attempting. Returns { present: false } when no integration has ever attempted a sync.",
     "inputSchema": {
       "type": "object",
       "properties": {}
@@ -3353,7 +3380,7 @@
   {
     "name": "get_nutrients",
     "title": "Get nutrient intake",
-    "description": "Fetch the user's synced micronutrient intake — water, caffeine, and the 24 tracked vitamins/minerals — as day totals summed across sources (e.g. an Apple Health sync AND a manual water entry on the same day). Omit `nutrient` for a presence overview across every logged code (latest logged day, latest day's total, days with data). Pass a catalog code, or the nutrient's display name in any language HealthLog ships (e.g. 'water', 'magnesium', 'vitamin_d', 'Magnésium', 'Żelazo'), for that nutrient's per-day series over a trailing window, plus its EFSA dietary reference resolved against the user's own profile sex — omitted, never guessed, when sex is not on file. Gated on the opt-in `nutrients` module. Returns { present: false, reason: \"module_disabled\" } when the module is off, or { present: false } when nothing matches.",
+    "description": "Fetch the user's nutrient intake — water, caffeine, the tracked vitamins and minerals (sodium and potassium included), dietary energy in kcal, the macronutrients (protein, carbohydrates, fat and its saturated, monounsaturated and polyunsaturated parts, sugar, fiber) in g, cholesterol in mg, and alcohol in g of ethanol — as day totals across sources. Apple Health, Health Connect and a food-tracker bridge each report the whole day, so only the largest of them counts; a manual water entry and taken supplements add on top. Omit `nutrient` for a presence overview across every logged code (latest logged day, latest day's total, days with data). Pass a catalog code, or the nutrient's display name in any language HealthLog ships (e.g. 'water', 'magnesium', 'vitamin_d', 'Magnésium', 'Żelazo'), for that nutrient's per-day series over a trailing window (`windowDays`), plus its dietary reference (with the authority that set it: EFSA, or IOM for protein and carbohydrates) resolved against the user's own profile sex — omitted, never guessed, when sex is not on file or the nutrient has none — and the target the user set for it, if any. The per-day series lists only days with logged data: a day missing from `days` was not logged, not zero intake, so leave it out of any average or total rather than counting it as 0. A day that is present with amount 0 was logged as zero. Gated on the opt-in `nutrients` module. Returns { present: false, reason: \"module_disabled\" } when the module is off, or { present: false } when nothing matches.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3451,6 +3478,14 @@
             {
               "type": "object",
               "properties": {
+                "authority": {
+                  "type": "string",
+                  "enum": [
+                    "EFSA",
+                    "IOM",
+                    "NIH ODS"
+                  ]
+                },
                 "kind": {
                   "type": "string",
                   "enum": [
@@ -3478,6 +3513,33 @@
                 "direction",
                 "value",
                 "source"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "personalTarget": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "value": {
+                  "type": "number"
+                },
+                "direction": {
+                  "type": "string",
+                  "enum": [
+                    "target",
+                    "limit"
+                  ]
+                }
+              },
+              "required": [
+                "value",
+                "direction"
               ],
               "additionalProperties": false
             },
@@ -3758,7 +3820,7 @@
   {
     "name": "get_visits",
     "title": "Get past doctor visits",
-    "description": "Fetch the user's own past doctor visits over a bounded window (default: the last 12 months) so a question like 'when did I last see a cardiologist' is answerable from the record. Each visit carries its id (visit:<id>, which fetch accepts and answers with the visit's linked records), its date, lifecycle status (DONE / CANCELLED / NO_SHOW — a no-show is not a visit that happened), kind, practitioner name + specialty, the visit's own free-text reason and outcome, the body site and side (set on procedures), and the labels of any conditions it was filed against. Optionally narrow to one practitioner by a name substring, or to one kind. kind PROCEDURE is the procedure and surgery history: without a months argument it reads the whole record, because a surgery years ago is still the answer to 'what surgeries have I had'. Newest first, bounded. Returns { present: false } when the user has never recorded a visit — distinct from a filtered read that simply matched none. With the illness module switched off the condition labels are withheld and conditionsReason is \"module_disabled\".",
+    "description": "Fetch the user's own past doctor visits over a bounded window (default: the last 12 months) so a question like 'when did I last see a cardiologist' is answerable from the record. Each visit carries its id (visit:<id>, which fetch accepts and answers with the visit's linked records), its date, lifecycle status (DONE / CANCELLED / NO_SHOW — a no-show is not a visit that happened), kind, practitioner name + specialty, the visit's own free-text reason and outcome, the body site and side (set on procedures), and the labels of any conditions it was filed against, and the treatment series it is a session of (title, session number, planned count) when it belongs to one, such as a course of physiotherapy or radiation. Optionally narrow to one practitioner by a name substring, or to one kind. kind PROCEDURE is the procedure and surgery history: without a months argument it reads the whole record, because a surgery years ago is still the answer to 'what surgeries have I had'. Newest first, bounded. Returns { present: false } when the user has never recorded a visit — distinct from a filtered read that simply matched none. With the illness module switched off the condition labels are withheld and conditionsReason is \"module_disabled\".",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3870,6 +3932,42 @@
                 "items": {
                   "type": "string"
                 }
+              },
+              "series": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "title": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "sessionNumber": {
+                        "type": [
+                          "number",
+                          "null"
+                        ]
+                      },
+                      "plannedSessions": {
+                        "type": [
+                          "number",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "title",
+                      "sessionNumber",
+                      "plannedSessions"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -3883,7 +3981,8 @@
               "outcome",
               "bodySite",
               "laterality",
-              "conditions"
+              "conditions",
+              "series"
             ],
             "additionalProperties": false
           }
@@ -3900,6 +3999,95 @@
           "type": "integer",
           "minimum": -9007199254740991,
           "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "present"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "get_seizures",
+    "title": "Get seizure diary",
+    "description": "Fetch the user's seizure diary over a bounded window (default: the last 90 days, at most three years): the person's own seizure types (their name for each, the ILAE 2025 type code, usual duration, the rescue plan text and medication), each recorded seizure (onset, duration and whether it was timed, how many seizures a tally stands for, confirmed or suspected, sleep state, rescue doses and their effect, injuries, suspected triggers, emergency care) and the server-derived summary (recorded seizures, seizure days, days since the last recorded seizure, cluster episodes under the record's own rule and under NICE's 3 in 24 hours, the type x month table). These are recorded seizures from a patient or carer diary and likely an undercount. Present them as the record, never as a diagnosis, a risk estimate, or advice to wait. Returns { present: false } when nothing is recorded or the seizure diary is switched off.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "days": {
+          "description": "Trailing window in days. Defaults to 90, capped at about three years.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1095
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "present": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "windowDays": {
+          "type": "number"
+        },
+        "clusterRule": {
+          "type": "object",
+          "properties": {
+            "count": {
+              "type": "number"
+            },
+            "windowHours": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "count",
+            "windowHours"
+          ],
+          "additionalProperties": false
+        },
+        "summary": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {}
+        },
+        "types": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {}
+          }
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {}
+          }
+        },
+        "truncated": {
+          "type": "boolean"
         }
       },
       "required": [

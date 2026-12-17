@@ -316,7 +316,6 @@ const UNPUBLISHED: Readonly<Record<string, Exemption>> = {
   // the web's re-proof dialog that ends at the provider's sign-in page; the
   // native client never re-proves this way (Bearer has its own step-up).
   "/api/auth/oidc/reproof": { kind: "browserHandoff", methods: ["GET"] },
-  "/api/fitbit/connect": { kind: "browserHandoff", methods: ["GET"] },
   "/api/google-health/connect": { kind: "browserHandoff", methods: ["GET"] },
   // `/api/nightscout/connect` sat here as a `browserHandoff` and is published
   // now. Nightscout has no OAuth step and no authorise page: the route is an
@@ -349,7 +348,6 @@ const UNPUBLISHED: Readonly<Record<string, Exemption>> = {
   "/api/mcp/oauth/token": { kind: "mcpTransport", methods: ["POST"] },
   "/mcp": { kind: "mcpTransport", methods: ["DELETE", "GET", "POST"] },
   "/api/auth/oidc/callback": { kind: "oauthCallback", methods: ["GET"] },
-  "/api/fitbit/callback": { kind: "oauthCallback", methods: ["GET"] },
   "/api/google-health/callback": { kind: "oauthCallback", methods: ["GET"] },
   "/api/oura/callback": { kind: "oauthCallback", methods: ["GET"] },
   "/api/polar/callback": { kind: "oauthCallback", methods: ["GET"] },
@@ -377,6 +375,13 @@ const UNPUBLISHED: Readonly<Record<string, Exemption>> = {
   // route away in the same tree, which is what makes the exemption read as an
   // oversight rather than a decision. The `shareLink` reason stays: the next
   // recipient-facing route is likelier to want it than not.
+  // The emergency card behind a wallet card's QR code: a human-readable
+  // document for whoever scans it, answered by a route since 1.49.0 so a miss
+  // is a real 404. No client reads it.
+  "/e/{token}": { kind: "shareLink", methods: ["GET"] },
+  // The clinician share link's entry: a 404 document for a dead link, a 307
+  // to the human-readable view for a live one. No client reads it.
+  "/c/{token}": { kind: "shareLink", methods: ["GET"] },
   "/.well-known/apple-app-site-association": {
     kind: "wellKnown",
     methods: ["GET"],

@@ -1,5 +1,5 @@
 /**
- * APNs sender unit tests (v1.4.23 Wave 3 / F4).
+ * APNs sender unit tests (v1.4.23).
  *
  * Drives the real `apns.ts` against a stubbed `@parse/node-apn` Provider
  * so we can exercise:
@@ -12,6 +12,7 @@
  *   4. `sendViaApns()` dispatcher entry point — fan-out per device,
  *      dead-row cleanup, hard-vs-soft channel-reject classification.
  */
+import type { Prisma } from "@/generated/prisma/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const sendMock = vi.fn();
@@ -50,8 +51,29 @@ vi.mock("@parse/node-apn", () => {
   return { default: { Provider, Notification }, Provider, Notification };
 });
 
+// The one device-delete path queues relay unbinds; here it is the plain
+// delete the assertions below read.
+vi.mock("@/lib/devices/delete-devices", async () => {
+  const { prisma } = await import("@/lib/db");
+  return {
+    deleteDeviceRows: async (where: Prisma.DeviceWhereInput) =>
+      (await prisma.device.deleteMany({ where }))?.count ?? 0,
+    deleteDeviceRowsIn: async (
+      tx: Prisma.TransactionClient,
+      where: Prisma.DeviceWhereInput,
+    ) => ({
+      count: (await tx.device.deleteMany({ where }))?.count ?? 0,
+      unbinds: [],
+    }),
+  };
+});
+
 vi.mock("@/lib/db", () => ({
   prisma: {
+    // The gone-verdict breaker (`gone-registrations.ts`) reads an empty,
+    // closed window: no hold, one verdict counted.
+    $queryRaw: async (s: TemplateStringsArray) =>
+      s.join("").includes("RETURNING count") ? [{ count: 1 }] : [],
     device: {
       findMany: vi.fn(),
       deleteMany: vi.fn(),
@@ -337,25 +359,30 @@ describe("sendApnsPush — failure classification", () => {
   });
 
   it.each([
-    ["Unregistered", true],
-    ["BadDeviceToken", true],
-    ["DeviceTokenNotForTopic", true],
-    ["TooManyRequests", false],
-    ["InternalServerError", false],
-  ])("reason %s → shouldDisable=%s", async (reason, shouldDisable) => {
-    sendMock.mockResolvedValueOnce({
-      sent: [],
-      failed: [{ device: "abc", status: 410, response: { reason } }],
-    });
-    const r = await sendApnsPush({
-      deviceToken: "abc",
-      environment: "sandbox",
-      payload: { alert: { title: "t", body: "b" } },
-    });
-    expect(r.ok).toBe(false);
-    expect(r.shouldDisable).toBe(shouldDisable);
-    expect(r.reason).toBe(reason);
-  });
+    ["Unregistered", 410, true],
+    ["BadDeviceToken", 400, true],
+    ["DeviceTokenNotForTopic", 400, true],
+    ["InvalidProviderToken", 403, false],
+    ["BadTopic", 400, false],
+    ["TooManyRequests", 429, false],
+    ["InternalServerError", 500, false],
+  ])(
+    "reason %s (%s) → shouldDisable=%s",
+    async (reason, status, shouldDisable) => {
+      sendMock.mockResolvedValueOnce({
+        sent: [],
+        failed: [{ device: "abc", status, response: { reason } }],
+      });
+      const r = await sendApnsPush({
+        deviceToken: "abc",
+        environment: "sandbox",
+        payload: { alert: { title: "t", body: "b" } },
+      });
+      expect(r.ok).toBe(false);
+      expect(r.shouldDisable).toBe(shouldDisable);
+      expect(r.reason).toBe(reason);
+    },
+  );
 
   it("network throw returns soft failure", async () => {
     sendMock.mockRejectedValueOnce(new Error("ECONNRESET"));

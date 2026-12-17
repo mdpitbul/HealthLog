@@ -5,13 +5,21 @@ import { StatTile } from "@/components/admin/_stat-tile";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { showErrorToast } from "@/lib/errors/error-toast";
-import { Cpu, Fingerprint, Globe, KeyRound } from "lucide-react";
-import { Switch } from "@/components/ui/switch";
-import { Badge } from "@/components/ui/badge";
+import {
+  Cpu,
+  Fingerprint,
+  Globe,
+  KeyRound,
+  type LucideIcon,
+} from "lucide-react";
+import { SwitchRow } from "@/components/ui/switch-row";
 import { useTranslations } from "@/lib/i18n/context";
+import { cn } from "@/lib/utils";
 import { queryKeys } from "@/lib/query-keys";
 import { PasswordInput as SharedPasswordInput } from "@/components/ui/password-input";
+import type { UpdateChannel } from "@/lib/admin/update-channel";
 import { apiGet, apiPut } from "@/lib/api/api-fetch";
+import { isFailedAuthAction } from "@/lib/auth/audit-families";
 import { localizedApiError } from "@/lib/api/localized-error";
 
 /**
@@ -114,8 +122,13 @@ export interface SystemStatus {
 
 export interface AdminSettings {
   registrationEnabled: boolean;
+  /** The assistant master switch (Admin › Coach, the server setup's AI step). */
+  assistantEnabled: boolean;
   // v1.23 — instance-wide "require a second factor" policy.
   mfaRequired: boolean;
+  // The same for admin accounts, and the grace period in days.
+  mfaRequiredForAdmins: boolean;
+  mfaGraceDays: number;
   defaultLocale: string;
   telegramGlobal: boolean;
   ntfyGlobal: boolean;
@@ -164,7 +177,52 @@ export interface AdminAuditEntry {
   carrier: string | null;
   details: string | null;
   createdAt: string;
+  /** The record the row is filed under. */
   user: { id: string; username: string } | null;
+  /**
+   * Who acted, when that is not the record's own account (a guardian inside
+   * a managed profile, a delegate on a shared record). `username` is null
+   * when the acting account has since been deleted.
+   */
+  actor: AuditActor | null;
+}
+
+export interface AuditActor {
+  id: string;
+  username: string | null;
+}
+
+/** The acting account as one display string, or null for a self-action. */
+export function auditActorName(
+  actor: AuditActor | null | undefined,
+  deletedLabel: string,
+): string | null {
+  if (!actor) return null;
+  return actor.username ?? deletedLabel;
+}
+
+/**
+ * "by <account>" under the record name, for a row somebody else wrote
+ * inside that record. Renders nothing for a self-action.
+ */
+export function AuditActedBy({
+  actor,
+  className,
+}: {
+  actor: AuditActor | null | undefined;
+  className?: string;
+}) {
+  const { t } = useTranslations();
+  const name = auditActorName(actor, t("admin.auditActorDeleted"));
+  if (name === null) return null;
+  return (
+    <span
+      data-slot="audit-acted-by"
+      className={cn("text-muted-foreground", className)}
+    >
+      {t("admin.auditActedBy", { name })}
+    </span>
+  );
 }
 
 export interface ApiTokenInfo {
@@ -176,18 +234,6 @@ export interface ApiTokenInfo {
   createdAt: string;
   revoked: boolean;
   user: { id: string; username: string };
-}
-
-/** Shared green "configured" pill — the GlitchTip, Umami, and Web-Push
- * VAPID cards all surface the same state; one component keeps the tint
- * and copy in lockstep. */
-export function ConfiguredBadge() {
-  const { t } = useTranslations();
-  return (
-    <Badge className="border-success/30 bg-success/15 text-success">
-      {t("admin.configured")}
-    </Badge>
-  );
 }
 
 /** The meaning a status tile's value carries. */
@@ -258,48 +304,29 @@ export function StatusItem({
 export function SettingsToggle({
   label,
   description,
-  icon: Icon,
+  icon,
   checked,
   onCheckedChange,
   disabled,
 }: {
   label: string;
   description?: string;
-  icon?: React.ComponentType<{ className?: string }>;
+  icon?: LucideIcon;
   checked: boolean;
   onCheckedChange: (checked: boolean) => void;
   disabled: boolean;
 }) {
-  // v1.4.27 — stack the toggle row vertically on `<sm` so
-  // the label + description don't have to compete with the switch for
-  // horizontal space on Pixel 5 (the German "Registration enabled — …"
-  // description used to wrap to 4 lines while the switch ate ~52 px on
-  // the right). At `sm:` the original side-by-side layout returns.
-  // The switch self-aligns to the right via `self-end` on the stacked
-  // branch so it stays a familiar tap target.
+  // The admin toggles are `SwitchRow`, like every other switch with a name:
+  // a 56 px row that takes the card's inset inside `SettingRows`.
   return (
-    <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-      <div className="flex min-w-0 items-center gap-2">
-        {Icon && <Icon className="text-muted-foreground h-4 w-4 shrink-0" />}
-        <div className="min-w-0">
-          <p className="text-sm font-medium">{label}</p>
-          {description && (
-            <p className="text-muted-foreground text-xs">{description}</p>
-          )}
-        </div>
-      </div>
-      <Switch
-        // The visible label is a sibling `<p>` with no association to the
-        // Radix switch button, so a screen reader would announce a bare
-        // "switch, on/off". Name it explicitly — one fix covers every admin
-        // toggle that mounts this shared component.
-        aria-label={label}
-        checked={checked}
-        onCheckedChange={onCheckedChange}
-        disabled={disabled}
-        className="self-end sm:self-auto"
-      />
-    </div>
+    <SwitchRow
+      label={label}
+      description={description}
+      icon={icon}
+      checked={checked}
+      onCheckedChange={onCheckedChange}
+      disabled={disabled}
+    />
   );
 }
 
@@ -361,6 +388,8 @@ export function useAuthActionLabels(): Record<string, string> {
   );
 }
 
+export { isFailedAuthAction };
+
 /**
  * v1.4.25 — Provider column for the Login-Übersicht.
  *
@@ -404,6 +433,8 @@ export function providerForAction(action: string): AuthProvider {
     action === "auth.token.refresh" ||
     action === "auth.token.refresh.failed" ||
     action === "auth.token.refresh.revoke" ||
+    action === "auth.refresh.grace" ||
+    action === "auth.refresh.reuse" ||
     action === "auth.token.revoke"
   ) {
     return "api_token";
@@ -485,6 +516,11 @@ export function carrierShortLabel(rawAsnOrg: string): string {
  * v1.4.27: the `carrier` column lands between `location` and
  * `provider` so the geo-derived fields stay grouped.
  *
+ * `actedBy` follows `user` (#1403): a row written inside another account's
+ * record (a guardian in a managed profile) is filed under that record, and
+ * without the acting account beside it the export read as the record's own
+ * action. Empty for a self-action.
+ *
  * `formatTimestamp` is injected (not imported) so the production
  * callsite passes the user-tz formatter (`formatInUserTz`) while the
  * unit test passes a deterministic stub.
@@ -500,11 +536,14 @@ export interface AuditCsvEntry {
   asn?: number | null;
   details: string | null;
   user: { id: string; username: string } | null;
+  actor?: AuditActor | null;
 }
 
 export interface AuditCsvLabels {
   timestamp: string;
   user: string;
+  actedBy: string;
+  deletedAccount: string;
   ip: string;
   location: string;
   carrier: string;
@@ -521,6 +560,7 @@ export interface AuditCsvLabels {
 export interface AuditCsvRecord {
   timestamp: string;
   user: string;
+  actedBy: string;
   ip: string;
   location: string;
   carrier: string;
@@ -541,13 +581,11 @@ export function buildAuditLogCsvRecords(
 ): AuditCsvRecord[] {
   return entries.map((entry) => {
     const provider = providerForAction(entry.action);
-    const isFailed =
-      entry.action === "auth.login.failed" ||
-      entry.action === "auth.bearer.failure" ||
-      entry.action === "auth.token.refresh.failed";
+    const isFailed = isFailedAuthAction(entry.action);
     return {
       timestamp: formatTimestamp(entry.createdAt),
       user: entry.user?.username ?? labels.unknownUser,
+      actedBy: auditActorName(entry.actor, labels.deletedAccount) ?? "",
       ip: entry.ipAddress ?? "",
       location: entry.location ?? "",
       carrier: entry.carrier ? carrierShortLabel(entry.carrier) : "",
@@ -565,6 +603,7 @@ export function auditLogCsvHeaderLabels(
   return {
     timestamp: labels.timestamp,
     user: labels.user,
+    actedBy: labels.actedBy,
     ip: labels.ip,
     location: labels.location,
     carrier: labels.carrier,
@@ -599,6 +638,8 @@ export interface PublicVersion {
   version: string;
   buildSha: string | null;
   builtAt: string | null;
+  /** The image line, resolved by the server (`update-channel.ts`). */
+  channel: UpdateChannel;
   offlineGeoEnabled?: boolean;
   // Host of the online geo provider the runtime falls back to when the
   // offline tier is absent (host of IP_GEO_LOOKUP_URL, default ipwho.is).

@@ -24,33 +24,93 @@
  * `/api/share-links` routes, and the public `/c/[token]` view are unchanged.
  */
 
-import { Share2 } from "lucide-react";
+import { CalendarSync, Share2 } from "lucide-react";
 
+import { useRecordSurfacePart } from "@/hooks/use-record-surface";
 import { useTranslations } from "@/lib/i18n/context";
 import { HealthRecordExportPanel } from "@/components/settings/report-selection/selection-panel";
 import { SectionHeading } from "@/components/ui/section-heading";
 import { SharingSection } from "@/components/settings/sharing-section";
+import { CareCalendarFeedCard } from "@/components/settings/care-calendar-feed-card";
+import { ReportScheduleCard } from "@/components/settings/report-schedule-card";
+import { PageFoot } from "@/components/layout/page-foot";
 
 export function GesundheitsakteSection() {
   const { t } = useTranslations();
+  // Each part follows its own routes' rule (`RECORD_PAGE_SURFACES`): in one's
+  // own record all four render; the guardian of a managed profile holds the
+  // report, its schedule and the care calendar; an adult's delegate at MANAGE
+  // holds the report. The clinician links stay the owner's.
+  const doctorReport = useRecordSurfacePart(
+    "/settings/health-record",
+    "doctorReport",
+  );
+  const reportSchedule = useRecordSurfacePart(
+    "/settings/health-record",
+    "reportSchedule",
+  );
+  const shareLinks = useRecordSurfacePart(
+    "/settings/health-record",
+    "shareLinks",
+  );
+  const careCalendar = useRecordSurfacePart(
+    "/settings/health-record",
+    "careCalendar",
+  );
+  const emergencyCard = useRecordSurfacePart("/emergency-card", "card");
 
   // v1.18.6 — the visible page heading + subtitle come from the shared
   // `<SettingsSectionFrame>` in the route; the export panel is the primary
   // surface, with the share-links group sequenced below it.
   return (
     <div className="space-y-10">
-      <HealthRecordExportPanel />
+      {doctorReport || reportSchedule ? (
+        <div className="space-y-4">
+          {doctorReport ? <HealthRecordExportPanel /> : null}
 
-      <section id="sharing" className="scroll-mt-28 space-y-4">
-        <SectionHeading
-          // The module tour's "export" stop (the doctor report) anchors here.
-          tourId="export-hero"
-          icon={Share2}
-          title={t("settings.sections.sharing.title")}
-          subtitle={t("settings.sections.sharing.subtitle")}
+          {/* The same report, filed into the documents on its own once a
+              month, quarter or year has closed. Uses the selection chosen
+              above. */}
+          {reportSchedule ? <ReportScheduleCard /> : null}
+        </div>
+      ) : null}
+
+      {shareLinks ? (
+        <section id="sharing" className="scroll-mt-28 space-y-3">
+          <SectionHeading
+            icon={Share2}
+            title={t("settings.sections.sharing.title")}
+          />
+          <SharingSection />
+        </section>
+      ) : null}
+
+      {/* Booked visits and care dates coming due, as a calendar the person
+          subscribes to: another way the record leaves the app. */}
+      {careCalendar ? (
+        <section id="calendar" className="scroll-mt-28 space-y-3">
+          <SectionHeading
+            icon={CalendarSync}
+            title={t("careFeed.sectionTitle")}
+          />
+          <CareCalendarFeedCard />
+        </section>
+      ) : null}
+
+      {/* The emergency card and its QR link, one more way out of the record:
+          a page of its own (also in the account menu), so a line at the foot
+          rather than a card that holds nothing but the link. */}
+      {emergencyCard ? (
+        <PageFoot
+          links={[
+            {
+              href: "/emergency-card",
+              label: t("nav.emergencyCard"),
+              slot: "emergency-card-entry",
+            },
+          ]}
         />
-        <SharingSection />
-      </section>
+      ) : null}
     </div>
   );
 }

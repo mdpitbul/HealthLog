@@ -14,17 +14,16 @@ import {
   Loader2,
   Map,
   MemoryStick,
-  Server,
   Users,
 } from "lucide-react";
 import { QueryErrorRow } from "@/components/ui/query-error-row";
 import { Skeleton } from "@/components/ui/skeleton";
-import { formatDateTime } from "@/lib/format";
 import { SettingsCard } from "@/components/settings/settings-card";
 import { SettingsCardHeader } from "@/components/settings/_card-header";
 import { useFormatters, useTranslations } from "@/lib/i18n/context";
 import {
   geoLookupState,
+  type AdminGeoStatus,
   StatusItem,
   useSystemStatus,
   type FailingQueue,
@@ -66,6 +65,7 @@ export function FailingJobsCard({
   failingJobs: { windowHours: number; queues: FailingQueue[] } | null;
 }) {
   const { t, tCount } = useTranslations();
+  const fmt = useFormatters();
 
   if (failingJobs === null) {
     return (
@@ -73,7 +73,6 @@ export function FailingJobsCard({
         <SettingsCardHeader
           icon={AlertTriangle}
           title={t("admin.failingJobs.title")}
-          description={t("admin.failingJobs.description")}
         />
         <p className="text-muted-foreground text-sm">
           {t("admin.failingJobs.unavailable")}
@@ -87,12 +86,10 @@ export function FailingJobsCard({
       <SettingsCardHeader
         icon={AlertTriangle}
         title={t("admin.failingJobs.title")}
-        description={t("admin.failingJobs.description")}
       />
       {failingJobs.queues.length === 0 ? (
         <EmptyState
           variant="plain"
-          size="compact"
           title={t("admin.failingJobs.none", {
             hours: failingJobs.windowHours,
           })}
@@ -112,7 +109,7 @@ export function FailingJobsCard({
               </p>
               <p className="text-muted-foreground text-xs">
                 {t("admin.failingJobs.lastFailed", {
-                  when: formatDateTime(queue.lastFailedAt),
+                  when: fmt.dateTime(queue.lastFailedAt),
                 })}
               </p>
               {queue.lastError.length > 0 && (
@@ -134,14 +131,11 @@ export function SystemStatusSection() {
   const { data: status, isError, error, refetch } = useSystemStatus();
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       <HostMetricsChart />
+      {/* The page title names this card; a header of its own said
+          "System status" a second time under it. */}
       <SettingsCard>
-        <SettingsCardHeader
-          icon={Server}
-          title={t("admin.systemStatus")}
-          description={t("admin.systemStatusDescription")}
-        />
         {status ? (
           <div
             // `system-status-grid` names the answered snapshot. The two
@@ -184,7 +178,7 @@ export function SystemStatusSection() {
             <StatusItem
               icon={Clock}
               label={t("admin.startedAt")}
-              value={formatDateTime(status.startTime)}
+              value={fmt.dateTime(status.startTime)}
             />
             <StatusItem
               icon={Users}
@@ -220,7 +214,7 @@ export function SystemStatusSection() {
               <StatusItem
                 icon={Bell}
                 label={t("admin.lastReminderCheck")}
-                value={formatDateTime(status.worker.lastReminderCheck)}
+                value={fmt.dateTime(status.worker.lastReminderCheck)}
               />
             )}
             {status.integrations.umami && (
@@ -263,31 +257,13 @@ export function SystemStatusSection() {
             )}
             {/* v1.4.27 — offline GeoLite2 availability, read from the
                 admin status rather than the public /api/version. */}
-            <StatusItem
-              icon={Map}
-              label={t("admin.offlineGeoLabel")}
-              value={
-                {
-                  offline: t("admin.offlineGeoEnabled"),
-                  off: t("admin.offlineGeoOff"),
-                  chosen: t("admin.offlineGeoChosen", {
-                    host: status.geo.providerHost,
-                  }),
-                  default: t("admin.offlineGeoFallback", {
-                    host: status.geo.providerHost,
-                  }),
-                }[geoLookupState(status.geo)]
-              }
-              tone={
-                geoLookupState(status.geo) === "default" ? "warning" : "success"
-              }
-            />
+            <GeoLookupStatusItem geo={status.geo} />
           </div>
         ) : isError ? (
           // P19: surface load failures inline instead of leaving the
           // section spinning forever. The hook throws on non-OK
           // responses, so isError is true on 500s, network errors, etc.
-          // v1.4.16 Wave-C MED — pair the alert with a Retry button so a
+          // v1.4.16 — pair the alert with a Retry button so a
           // transient 500 (rolling deploy, DB blip) doesn't require a
           // full page reload to recover.
           <QueryErrorRow
@@ -309,5 +285,30 @@ export function SystemStatusSection() {
       </SettingsCard>
       {status && <FailingJobsCard failingJobs={status.failingJobs} />}
     </div>
+  );
+}
+
+/**
+ * How login IPs are placed on this host, as one status tile. Shared by System
+ * status and the server setup's privacy step (1.49), so both say it the same
+ * way.
+ */
+export function GeoLookupStatusItem({ geo }: { geo: AdminGeoStatus }) {
+  const { t } = useTranslations();
+  const state = geoLookupState(geo);
+  return (
+    <StatusItem
+      icon={Map}
+      label={t("admin.offlineGeoLabel")}
+      value={
+        {
+          offline: t("admin.offlineGeoEnabled"),
+          off: t("admin.offlineGeoOff"),
+          chosen: t("admin.offlineGeoChosen", { host: geo.providerHost }),
+          default: t("admin.offlineGeoFallback", { host: geo.providerHost }),
+        }[state]
+      }
+      tone={state === "default" ? "warning" : "success"}
+    />
   );
 }

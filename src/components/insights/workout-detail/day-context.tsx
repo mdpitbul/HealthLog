@@ -105,6 +105,7 @@ export function WorkoutDetailDayContext({
       <IntradayPulseChart
         userTimezone={user?.timezone}
         initialDateKey={workout.dayKey}
+        emptyMessage={t("insights.intradayPulse.emptyOutsideWorkouts")}
       />
 
       <Card density="compact" data-slot="workout-detail-day-card">
@@ -133,7 +134,7 @@ export function WorkoutDetailDayContext({
                     <p className="text-sm">
                       {formatDurationMinutes(night.asleepMinutes, t)}
                       {night.awakenings > 0
-                        ? ` · ${
+                        ? `, ${
                             night.awakenings === 1
                               ? t(
                                   "insights.workouts.detail.daySleepAwakeningsOne",

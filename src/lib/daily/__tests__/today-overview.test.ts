@@ -53,6 +53,7 @@ function input(over: Partial<TodayOverviewInput> = {}): TodayOverviewInput {
     reactionLine: null,
     briefing: null,
     scoreValue: 94,
+    scoreFlag: null,
     medsToday: meds(),
     visits: [],
     rail: [],
@@ -60,6 +61,9 @@ function input(over: Partial<TodayOverviewInput> = {}): TodayOverviewInput {
     sleep: null,
     vitals: [],
     cycle: null,
+    now: new Date("2026-11-17T06:00:00.000Z"),
+    firstName: null,
+    nextDoseTimeLabel: null,
     ...over,
   };
 }
@@ -253,7 +257,7 @@ describe("lead precedence", () => {
       t,
     );
     expect(o.lead).toEqual({
-      text: "All 2 of your latest vitals sit inside their usual range.",
+      text: "All 2 of today's values sit inside their usual range.",
       source: "signal",
     });
   });
@@ -286,7 +290,7 @@ describe("deterministic lead — strongest signal", () => {
     );
     // HRV is a full band width below; resting HR a quarter above.
     expect(o.lead?.text).toBe(
-      "Heart-rate variability is at 20 ms, below your usual range of 40 to 60 ms, and 1 more vital is outside its range too.",
+      "Heart-rate variability averages 20 ms today, below your usual range (40 to 60 ms), plus 1 more value outside.",
     );
     expect(o.lead?.source).toBe("signal");
   });
@@ -301,7 +305,7 @@ describe("deterministic lead — strongest signal", () => {
       t,
     );
     expect(o.lead?.text).toBe(
-      "Resting heart rate is at 61 bpm, above your usual range of 50 to 58 bpm.",
+      "Resting heart rate averages 61 bpm today, above your usual range (50 to 58 bpm).",
     );
   });
 
@@ -661,7 +665,7 @@ describe("locales", () => {
       tl,
     );
     expect(o.lead?.text).toBe(
-      "Wszystkie 3 ostatnie parametry życiowe mieszczą się w zwykłym zakresie.",
+      "Wszystkie 3 dzisiejsze wartości są w zwykłym zakresie.",
     );
   });
 });
@@ -928,5 +932,278 @@ describe("lead length — the ellipsis counts toward the budget", () => {
     expect(lead.length).toBeLessThanOrEqual(160);
     // The space at the edge still ends a whole word.
     expect(lead).toBe(`${"b".repeat(159)}…`);
+  });
+});
+
+describe("the lead never opens with the first name (#173)", () => {
+  it("drops a leading name and capitalises what follows", () => {
+    const o = buildTodayOverview(
+      input({
+        firstName: "Alex",
+        briefing: briefing("Alex, your resting heart rate held at 54 bpm."),
+      }),
+      t,
+    );
+    expect(o.lead).toEqual({
+      text: "Your resting heart rate held at 54 bpm.",
+      source: "briefing",
+    });
+    expect(o.briefingLead).toBe("Your resting heart rate held at 54 bpm.");
+  });
+
+  it("does so in German too, whatever the case of the name", () => {
+    const de = getServerTranslator("de").t;
+    const o = buildTodayOverview(
+      input({
+        locale: "de",
+        firstName: "Jörg",
+        briefing: briefing("jörg, dein Ruhepuls lag über Nacht bei 54."),
+      }),
+      de,
+    );
+    expect(o.lead?.text).toBe("Dein Ruhepuls lag über Nacht bei 54.");
+  });
+
+  it("then skips a greeting the name was standing in front of", () => {
+    const o = buildTodayOverview(
+      input({
+        firstName: "Alex",
+        briefing: briefing(
+          "Alex, good morning. Your resting heart rate held at 54 bpm.",
+        ),
+      }),
+      t,
+    );
+    expect(o.lead?.text).toBe("Your resting heart rate held at 54 bpm.");
+  });
+
+  it("keeps a sentence that only starts like the name, or names it later", () => {
+    for (const paragraph of [
+      "Alexander, your resting heart rate held at 54 bpm.",
+      "Your resting heart rate held at 54 bpm, Alex.",
+    ]) {
+      const o = buildTodayOverview(
+        input({ firstName: "Alex", briefing: briefing(paragraph) }),
+        t,
+      );
+      expect(o.lead?.text).toBe(paragraph);
+    }
+  });
+
+  it("drops it from the signal headline the lead may fall back to", () => {
+    const o = buildTodayOverview(
+      input({
+        firstName: "Alex",
+        briefing: briefing("", "Alex, your pulse is back in range"),
+      }),
+      t,
+    );
+    expect(o.lead?.text).toBe("Your pulse is back in range");
+  });
+
+  it("leaves everything alone without a first name", () => {
+    const o = buildTodayOverview(
+      input({
+        briefing: briefing("Alex, your resting heart rate held at 54 bpm."),
+      }),
+      t,
+    );
+    expect(o.lead?.text).toBe("Alex, your resting heart rate held at 54 bpm.");
+  });
+});
+
+describe("the medications fact counts the whole day, names the next dose before the first (#173, #1412)", () => {
+  const at = (h: number, m = 0) =>
+    new Date(Date.UTC(2026, 10, 17, h, m)).toISOString();
+  const slots = [at(8), at(13), at(20)];
+
+  function medsFact(over: Partial<TodayOverviewInput>) {
+    return buildTodayOverview(input(over), t).today.find(
+      (f) => f.kind === "medications",
+    );
+  }
+
+  it("names the next dose before the first one is due", () => {
+    const fact = medsFact({
+      now: new Date(at(7)),
+      medsToday: meds({
+        scheduledToday: 3,
+        scheduledTodayAt: slots,
+        nextDueAt: at(8),
+      }),
+      nextDoseTimeLabel: "08:00",
+    });
+    expect(fact?.value).toBe("Next dose at 08:00");
+  });
+
+  it("names it in German as well", () => {
+    const de = getServerTranslator("de").t;
+    const o = buildTodayOverview(
+      input({
+        locale: "de",
+        now: new Date(at(7)),
+        medsToday: meds({
+          scheduledToday: 3,
+          scheduledTodayAt: slots,
+          nextDueAt: at(8),
+        }),
+        nextDoseTimeLabel: "08:00",
+      }),
+      de,
+    );
+    expect(o.today.find((f) => f.kind === "medications")?.value).toBe(
+      "Nächste Einnahme 08:00",
+    );
+  });
+
+  it("counts against every dose of the day once one was due", () => {
+    expect(
+      medsFact({
+        now: new Date(at(9)),
+        medsToday: meds({
+          scheduledToday: 3,
+          takenToday: 1,
+          scheduledTodayAt: slots,
+          nextDueAt: at(13),
+        }),
+        nextDoseTimeLabel: "13:00",
+      })?.value,
+    ).toBe("1 of 3 taken");
+  });
+
+  it("counts an open overdue dose against the whole day", () => {
+    expect(
+      medsFact({
+        now: new Date(at(8, 30)),
+        medsToday: meds({
+          scheduledToday: 3,
+          scheduledTodayAt: slots,
+          nextDueAt: at(8),
+          nextDueOverdue: true,
+        }),
+        nextDoseTimeLabel: "08:00",
+      })?.value,
+    ).toBe("0 of 3 taken");
+  });
+
+  it("counts a dose taken before its time against the whole day", () => {
+    expect(
+      medsFact({
+        now: new Date(at(7, 30)),
+        medsToday: meds({
+          scheduledToday: 3,
+          takenToday: 1,
+          scheduledTodayAt: slots,
+          nextDueAt: at(13),
+        }),
+        nextDoseTimeLabel: "13:00",
+      })?.value,
+    ).toBe("1 of 3 taken");
+  });
+
+  it("counts the whole day once every dose was due", () => {
+    expect(
+      medsFact({
+        now: new Date(at(21)),
+        medsToday: meds({
+          scheduledToday: 3,
+          takenToday: 2,
+          scheduledTodayAt: slots,
+        }),
+      })?.value,
+    ).toBe("2 of 3 taken");
+  });
+
+  it("keeps the day's count for a snapshot cached before slot times were kept", () => {
+    expect(
+      medsFact({
+        now: new Date(at(7)),
+        medsToday: meds({ scheduledToday: 3, takenToday: 0, nextDueAt: at(8) }),
+        nextDoseTimeLabel: "08:00",
+      })?.value,
+    ).toBe("0 of 3 taken");
+  });
+
+  // #1412 — Berlin (CET, UTC+1) on a weekday at 13:30 local: two doses at
+  // 08:00 taken, two window doses anchored inside a 12:00 to 22:00 window
+  // and open to take, one dose at 20:00. The window anchors and the evening
+  // dose lie after `now`, and the day's total must still count them.
+  it("counts the doses still ahead today, window doses included", () => {
+    const local = (h: number, m = 0) =>
+      new Date(Date.UTC(2026, 10, 18, h - 1, m)).toISOString();
+    expect(
+      medsFact({
+        now: new Date(local(13, 30)),
+        medsToday: meds({
+          scheduledToday: 5,
+          takenToday: 2,
+          scheduledTodayAt: [
+            local(8),
+            local(8),
+            local(17),
+            local(17),
+            local(20),
+          ],
+          nextDueAt: local(17),
+        }),
+        nextDoseTimeLabel: "17:00",
+      })?.value,
+    ).toBe("2 of 5 taken");
+  });
+
+  // A 12:00 to 22:00 window anchored at 17:00 is the day's only dose. Once
+  // the window has opened the dose is due now, though its anchor lies ahead.
+  it("counts a window dose as due once its window has opened", () => {
+    const candidate = {
+      medicationId: "med-1",
+      medicationName: "Window",
+      dueAt: at(17),
+      overdue: false,
+      availableFrom: at(11),
+      opensAt: at(12),
+    };
+    const block = meds({
+      scheduledToday: 1,
+      scheduledTodayAt: [at(17)],
+      nextDueAt: at(17),
+      dueCandidates: [candidate],
+    });
+    expect(
+      medsFact({
+        now: new Date(at(13)),
+        medsToday: block,
+        nextDoseTimeLabel: "12:00",
+      })?.value,
+    ).toBe("0 of 1 taken");
+    expect(
+      medsFact({
+        now: new Date(at(10)),
+        medsToday: block,
+        nextDoseTimeLabel: "12:00",
+      })?.value,
+    ).toBe("Next dose at 12:00");
+    // A candidate for another day opens early (a weekly dose) and is not
+    // today's business.
+    expect(
+      medsFact({
+        now: new Date(at(10)),
+        medsToday: meds({
+          scheduledToday: 1,
+          scheduledTodayAt: [at(17)],
+          nextDueAt: at(17),
+          dueCandidates: [
+            candidate,
+            {
+              ...candidate,
+              medicationId: "med-weekly",
+              dueAt: new Date(Date.UTC(2026, 10, 18, 9)).toISOString(),
+              availableFrom: at(8),
+              opensAt: at(8),
+            },
+          ],
+        }),
+        nextDoseTimeLabel: "12:00",
+      })?.value,
+    ).toBe("Next dose at 12:00");
   });
 });

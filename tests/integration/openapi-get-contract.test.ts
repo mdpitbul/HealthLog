@@ -33,12 +33,16 @@
 import { NextRequest } from "next/server";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { z } from "zod";
 
 import { assertRecordContext, cookieJar, headerJar } from "./mock-next-headers";
 import { getPrismaClient, truncateAllTables } from "./setup";
-import { seedContractAccount, type ContractFixture } from "./contract-seed";
+import {
+  CONTRACT_DEVICE_TOKEN,
+  seedContractAccount,
+  type ContractFixture,
+} from "./contract-seed";
 
 vi.mock("next/headers", async () => {
   const { cookieJar, headerJar } = await import("./mock-next-headers");
@@ -107,6 +111,8 @@ const NOT_CALLED: Record<string, string> = {
     "Reads tags from the operator's document archive; with none configured it answers the published 404.",
   "/api/documents/sources/{system}/search":
     "Searches the operator's document archive; with none configured it answers the published 404.",
+  "/api/health-connect/state":
+    "Answers only the token of a paired Android device, never the session this sweep calls with; `health-connect-sync.test.ts` calls it on a paired device and parses the answer against this schema.",
 };
 
 /** The least number of operations that must actually be called and parsed. */
@@ -120,6 +126,8 @@ const CHECKED_FLOOR = 235;
  * about the operation: a list a fixture could fill is a row to seed.
  */
 const EMPTY_ALLOWED: Record<string, string> = {
+  "/api/admin/migrations":
+    "The lists are the pending and the failed migrations, empty on a migrated database by definition; `admin-operator-insights.test.ts` writes a half-done row and reads it back.",
   "/api/auth/me/mfa":
     "The list is the account's security keys, and an enrolled second factor turns the export and backup reads this run also calls into a re-proof a seeded session cannot give.",
   "/api/auth/passkeys":
@@ -142,6 +150,8 @@ const EMPTY_ALLOWED: Record<string, string> = {
     "Suggestions come from the account's location history in an external Dawarich instance the run does not reach.",
   "/api/mcp/connections":
     "A connection is minted only by the OAuth authorization flow of a registered agent client.",
+  "/api/medications/{id}/intake/backfill":
+    "The list is the open doses of past days, and the seeded medication was created at seed time, so no past dose is expected yet; `medication-intake-backfill.test.ts` ages one and reads its open week.",
 };
 
 /** The least number of operations that answer with a list that has a row. */
@@ -177,6 +187,8 @@ function queriesFor(
       ];
     case "/api/medications/intake":
       return [{ scope: "today" }, { scope: "compliance" }];
+    case "/api/medications/{id}/intake/backfill":
+      return [{ from: day(6), to: day(0) }];
     case "/api/insights/coach-read":
       return [{ metric: "WEIGHT" }];
     case "/api/insights/narrative":
@@ -347,6 +359,11 @@ interface Finding {
 let fixture: ContractFixture;
 
 beforeAll(async () => {
+  // One instant for the whole file. The seed writes its rows relative to
+  // now and the calls ask for "today" and "the last n days" relative to now;
+  // a run that seeds before midnight UTC and calls after it would ask for a
+  // day the seed never reached and read empty lists.
+  vi.useFakeTimers({ now: Date.now(), toFake: ["Date"] });
   // Web Push configured, so the VAPID key route answers with a key.
   const { generateVAPIDKeys } = await import("web-push");
   const keys = generateVAPIDKeys();
@@ -363,6 +380,10 @@ beforeAll(async () => {
   headerJar.clear();
   fixture = await seedContractAccount(prisma);
 }, 300_000);
+
+afterAll(() => {
+  vi.useRealTimers();
+});
 
 /** Put the cookie (and the record assertion) in place for one call. */
 function enter(path: string): void {
@@ -395,6 +416,14 @@ function onlyEmptyArrays(value: unknown): boolean {
 const emptyBodies: string[] = [];
 /** Operations that answered at least once with a row in a list (or no list). */
 const filled = new Set<string>();
+
+/**
+ * Request headers an operation requires to name what it reads: the calling
+ * device's own reads take it from `X-Device-Id`, as the app sends it.
+ */
+const HEADERS_FOR: Record<string, Record<string, string>> = {
+  "/api/devices/me/push-diagnostics": { "x-device-id": CONTRACT_DEVICE_TOKEN },
+};
 
 /** Call one operation once and report what disagrees with its schema. */
 async function check(
@@ -429,9 +458,12 @@ async function check(
   enter(op.path);
   let res: Response;
   try {
-    res = await mod.GET(new NextRequest(url), {
-      params: Promise.resolve(params),
-    });
+    res = await mod.GET(
+      new NextRequest(url, { headers: HEADERS_FOR[op.path] }),
+      {
+        params: Promise.resolve(params),
+      },
+    );
   } catch (error) {
     return { called: false, findings: [`threw: ${(error as Error).message}`] };
   }

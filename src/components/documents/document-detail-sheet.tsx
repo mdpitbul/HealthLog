@@ -4,47 +4,66 @@
  * Document detail on `ResponsiveSheet` (bottom sheet on phones, dialog on
  * desktop). Inline-class documents (PDF / browser-native images) preview
  * inline against the owner-scoped decrypt-and-serve route — skeleton first,
- * content on load, internal scroll only (`overscroll-contain`). Attachment-
- * class documents get NO fake preview: type glyph, filename, size, and a
- * prominent Download button.
+ * content on load, internal scroll only (`overscroll-contain`). Under it, or
+ * alone for a type with no preview, the file as one row: glyph, name, when it
+ * came in and its size.
+ *
+ * The footer is one pair, Share and Download; the AI reads, the Coach,
+ * opening the original in a tab and Delete share the "⋯" in the header.
  *
  * Metadata edits save on commit (title on Enter/blur, kind and filing date
- * on change, condition links on toggle — replace-set PATCH). Mutation
- * errors surface inline (`role="alert"`), never as a QueryErrorCard.
+ * on change, condition links on toggle — replace-set PATCH). A quiet status
+ * line says "Saving…" and then "Saved", since there is no Save button to
+ * confirm the write. Mutation errors surface inline (`role="alert"`), never
+ * as a QueryErrorCard.
  * Delete soft-deletes with an Undo toast (restore endpoint); a restore
  * refusal maps `meta.reason` (`purged`, `duplicateExists`) to translated
- * copy. A Share action in the footer opens the clinician share-link create
- * flow (shared `ShareLinkCreateForm`) with this document pre-attached.
+ * copy. Share opens the clinician share-link create flow (shared
+ * `ShareLinkCreateForm`) with this document pre-attached.
  */
-import { X } from "lucide-react";
+import { useState } from "react";
+import dynamic from "next/dynamic";
 
 import { DocumentReadingConsentPrompt } from "@/components/ai/document-reading-consent-prompt";
-import { RelatedRecordsBlock } from "@/components/links/related-records";
-import { Button } from "@/components/ui/button";
+import { ActionMenu } from "@/components/ui/action-menu";
 import { ConfirmDialog } from "@/components/ui/confirm-button";
 import { QueryErrorRow } from "@/components/ui/query-error-row";
 import { ResponsiveSheet } from "@/components/ui/responsive-sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { VaccinationDocumentSuggestion } from "@/components/vaccinations/vaccination-document-suggestion";
 import { DOCUMENT_PURGE_GRACE_DAYS } from "@/lib/documents/inbound-constants";
-import { formatBytes } from "@/lib/format/bytes";
 import { useFormatters, useTranslations } from "@/lib/i18n/context";
-import type { RelatedLink } from "@/lib/links/related";
 
 import {
   DocumentDetailFields,
-  DocumentDetailFooter,
   DocumentDetailMeta,
+  DocumentSaveStatus,
+  useDocumentDetailFooter,
+  useDocumentDetailMenuItems,
 } from "./detail/detail-sections";
-import { DocumentDownloadButton, InlinePreview } from "./detail/original-file";
-import { useDocumentDetail } from "./detail/use-document-detail";
+import { DocumentFileRow, InlinePreview } from "./detail/original-file";
+import {
+  useDocumentDetail,
+  type DocumentDetail,
+} from "./detail/use-document-detail";
 import { useDocumentDetailAi } from "./detail/use-document-detail-ai";
-import { DocumentAiSection } from "./document-ai-section";
+import {
+  DocumentAiSection,
+  useDocumentAiMenuItems,
+} from "./document-ai-section";
 import { DocumentEncounterSuggestion } from "./document-encounter-suggestion";
 import { DocumentFactsSection } from "./document-facts-review";
 import { DocumentRecordLinks } from "./document-record-links";
 import { DocumentShareSheet } from "./document-share-sheet";
+import { DocumentAiFailureNotes } from "./document-ai-failure-notes";
 import { DocumentSummaryBlock } from "./document-summary-block";
+
+// Loaded on demand: only a managed profile's guardian ever opens it, and it
+// carries the Coach's bubble renderer.
+const DocumentChatSheet = dynamic(
+  () => import("./chat/document-chat-sheet").then((m) => m.DocumentChatSheet),
+  { ssr: false, loading: () => null },
+);
 
 /** The grace window the delete confirmation names. */
 const GRACE = { days: DOCUMENT_PURGE_GRACE_DAYS };
@@ -59,16 +78,13 @@ export function DocumentDetailSheet({
   documentId: string | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  /**
-   * Whether the AI "Suggest details" / summary actions can run (from
-   * `usage.assistAvailable`). When false the AI area shows a calm pointer to
-   * the AI settings instead of an error — the manual form stays fully usable.
-   */
+  /** Whether the AI suggest and summary actions can run (`usage.assistAvailable`);
+   *  when false the AI area points to the AI settings and the form stays usable. */
   assistAvailable?: boolean;
   /** Whether content indexing is available (from `usage.contentIndex.enabled`). */
   contentIndexEnabled?: boolean;
 }) {
-  const { t, locale } = useTranslations();
+  const { t } = useTranslations();
   const format = useFormatters();
   const detail = useDocumentDetail({ documentId, open, onOpenChange });
   const {
@@ -78,6 +94,7 @@ export function DocumentDetailSheet({
     canManageDocuments,
     labsModuleEnabled,
     mutationError,
+    saved,
     linkResets,
     shareOpen,
     setShareOpen,
@@ -89,12 +106,19 @@ export function DocumentDetailSheet({
     setSuggestedEncounter,
     title,
     Icon,
+    previewInline,
     inlineSrc,
     inlineFailed,
   } = detail;
+  const ai = useDocumentDetailAi({
+    documentId,
+    open,
+    assistAvailable,
+    contentIndexEnabled,
+    detail,
+  });
   const {
     documentAi,
-    coach,
     capability,
     suggest,
     summary,
@@ -109,21 +133,18 @@ export function DocumentDetailSheet({
     aiEnabled,
     indexEnabled,
     autoReadEnabled,
-    runSuggest,
-    runSummary,
-    generateStoredSummary,
-    runIndex,
     applyTitle,
     applyKind,
     applyDate,
     suggestionKindLabel,
     suggestionDateLabel,
-  } = useDocumentDetailAi({
-    documentId,
-    open,
-    assistAvailable,
-    contentIndexEnabled,
+  } = ai;
+  const [chatOpen, setChatOpen] = useState(false);
+  const footer = useSheetFooter({
     detail,
+    ai,
+    onOpenChange,
+    onOpenChat: () => setChatOpen(true),
   });
 
   return (
@@ -131,39 +152,9 @@ export function DocumentDetailSheet({
       <ResponsiveSheet
         open={open}
         onOpenChange={onOpenChange}
-        title={title}
-        description={t("documents.detail.title")}
+        title={<OneLineTitle text={title} />}
         contentWidth="3xl"
-        showCloseButton={false}
-        headerAction={
-          // Enlarged close control rendered in the header's trailing slot —
-          // the sheet's own X glyph is `size-4` via the primitive; we hide it
-          // (`showCloseButton={false}`) and render this larger `size-5` X with
-          // a comfortable min tap target instead. Scoped to this sheet only,
-          // so the global primitive default is unchanged for other callers.
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            data-slot="document-detail-close"
-            aria-label={t("common.close")}
-            onClick={() => onOpenChange(false)}
-            className="text-muted-foreground hover:text-foreground min-h-11 min-w-11 sm:size-9"
-          >
-            <X className="size-5" aria-hidden="true" />
-          </Button>
-        }
-        footer={
-          doc ? (
-            <DocumentDetailFooter
-              doc={doc}
-              detail={detail}
-              aiEnabled={aiEnabled}
-              coachAvailable={coach.available}
-              onOpenChange={onOpenChange}
-            />
-          ) : undefined
-        }
+        footer={footer}
       >
         {detailQuery.isPending && open ? (
           <div className="space-y-3" data-slot="document-detail-loading">
@@ -185,57 +176,37 @@ export function DocumentDetailSheet({
 
         {doc ? (
           <div className="space-y-6">
-            {doc.servingClass === "inline" ? (
-              <InlinePreview
-                src={inlineSrc}
-                failed={inlineFailed}
-                mimeType={doc.mimeType}
-                title={title}
-              />
-            ) : (
-              <div className="border-border flex flex-col items-center gap-2 rounded-lg border px-4 py-8 text-center">
-                {Icon ? (
-                  <Icon className="text-muted-foreground size-8" aria-hidden />
-                ) : null}
-                <p className="max-w-full truncate text-sm font-medium">
-                  {doc.filename ?? title}
-                </p>
-                <p className="text-muted-foreground text-xs">
-                  {t("documents.detail.previewUnavailable")},{" "}
-                  {formatBytes(doc.byteSize, locale)}
-                </p>
-                <DocumentDownloadButton
-                  documentId={doc.id}
-                  filename={doc.filename}
-                  readyUrl={null}
-                  unavailable={false}
-                  size="sm"
-                  className="mt-1"
-                  slot="document-download-inline"
+            <div className="space-y-3">
+              {previewInline ? (
+                <InlinePreview
+                  src={inlineSrc}
+                  failed={inlineFailed}
+                  mimeType={doc.mimeType}
+                  title={title}
                 />
-              </div>
-            )}
+              ) : null}
+              <DocumentFileRow doc={doc} title={title} Icon={Icon} />
+            </div>
 
             <DocumentSummaryBlock
               summary={doc.summary}
-              // The stored summary is read; generating one writes to the
-              // owner's record, so a delegate reads what is there and has no
-              // generate control.
-              canGenerate={canManageDocuments}
               summaryState={doc.summaryState}
               generatedAtLabel={
                 doc.summaryGeneratedAt
                   ? format.date(doc.summaryGeneratedAt)
                   : null
               }
-              aiEnabled={aiEnabled}
-              isGenerating={storedSummary.isPending}
               runPhase={storedSummary.runPhase}
-              actionsDisabled={capability.isPending}
-              onGenerate={generateStoredSummary}
+              failures={doc.aiFailures}
+            />
+            <DocumentAiFailureNotes
+              failures={doc.aiFailures}
+              canRetry={canManageDocuments && documentAi.available}
+              retryPending={indexDoc.isPending}
+              onRetry={ai.runIndex}
             />
 
-            {canManageDocuments && documentAi.reason === "consent_required" ? (
+            {detail.ownsVault && documentAi.reason === "consent_required" ? (
               <DocumentReadingConsentPrompt />
             ) : null}
 
@@ -245,13 +216,9 @@ export function DocumentDetailSheet({
                 autoReadEnabled={autoReadEnabled}
                 indexEnabled={indexEnabled}
                 unavailableReason={capability.data?.reason ?? null}
-                actionsDisabled={capability.isPending}
-                onSuggest={runSuggest}
-                suggestPending={suggest.isPending}
                 suggestErrorKey={
                   suggest.isError ? aiErrorText(suggest.error) : null
                 }
-                onSummarise={runSummary}
                 summaryPending={summary.isPending}
                 suggestion={suggestion}
                 suggestionKindLabel={suggestionKindLabel}
@@ -271,22 +238,19 @@ export function DocumentDetailSheet({
                   summary.reset();
                 }}
                 hasContentIndex={doc.hasContentIndex}
-                contentIndexSource={doc.contentIndexSource}
                 lastIndexOutcome={doc.lastIndexOutcome}
-                indexPending={indexDoc.isPending}
                 indexRunPhase={indexDoc.runPhase}
                 assistRunPhase={
                   suggest.isPending ? suggest.runPhase : summary.runPhase
                 }
-                onIndex={runIndex}
               />
             )}
 
-            {mutationError ? (
-              <p role="alert" className="text-destructive text-sm">
-                {mutationError}
-              </p>
-            ) : null}
+            <DocumentSaveStatus
+              error={mutationError}
+              pending={patch.isPending}
+              saved={saved}
+            />
 
             <div className="space-y-4">
               <DocumentDetailFields doc={doc} detail={detail} />
@@ -311,10 +275,11 @@ export function DocumentDetailSheet({
                 />
               ) : null}
 
-              {/* Which visits and doses this page is filed against, and — for
-                  someone who may manage the vault — the links themselves.
-                  Keyed on the write-failure count so a refused write drops
-                  the local selection back to what the server confirmed. */}
+              {/* What this page is filed against, as one row of chips,
+                  and for someone who may manage the vault the one button
+                  that links more. Keyed on the write-failure count so a
+                  refused write drops the local selection back to what the
+                  server confirmed. */}
               <DocumentRecordLinks
                 key={`${doc.id}:${linkResets}`}
                 doc={doc}
@@ -323,15 +288,8 @@ export function DocumentDetailSheet({
                 seedFresh={linkSeedFresh}
                 seedError={!linkSeedFresh && detailQuery.isRefetchError}
                 onRetrySeed={() => void detailQuery.refetch()}
+                episodes={detail.episodes}
                 onChange={(part) => patch.mutate(part)}
-              />
-
-              {/* The lab results read from this page and the
-                  medications it belongs to. Conditions, visits and doses
-                  have their own blocks above. */}
-              <RelatedRecordsBlock
-                related={(doc as { related?: RelatedLink[] }).related}
-                omitKinds={["conditionEpisode", "encounter", "vaccination"]}
               />
 
               {/* Staged-facts review + the stored-text extract recovery. The
@@ -352,6 +310,14 @@ export function DocumentDetailSheet({
         ) : null}
       </ResponsiveSheet>
 
+      {doc && chatOpen ? (
+        <DocumentChatSheet
+          documentId={doc.id}
+          title={title}
+          open={chatOpen}
+          onOpenChange={setChatOpen}
+        />
+      ) : null}
       {doc ? (
         <DocumentShareSheet
           open={shareOpen}
@@ -373,5 +339,70 @@ export function DocumentDetailSheet({
         />
       ) : null}
     </>
+  );
+}
+
+/**
+ * The sheet's footer: its one "⋯" (the AI reads, the owner's or a guardian's
+ * with a provider, then the Coach, the original in a new tab and Delete,
+ * left out when it would hold nothing), then Share and Download.
+ */
+function useSheetFooter({
+  detail,
+  ai,
+  onOpenChange,
+  onOpenChat,
+}: {
+  detail: DocumentDetail;
+  ai: ReturnType<typeof useDocumentDetailAi>;
+  onOpenChange: (open: boolean) => void;
+  onOpenChat: () => void;
+}): React.ReactNode {
+  const { doc, canManageDocuments } = detail;
+  const aiItems = useDocumentAiMenuItems({
+    aiEnabled:
+      Boolean(doc) &&
+      canManageDocuments &&
+      ai.documentAi.available &&
+      ai.aiEnabled,
+    autoReadEnabled: ai.autoReadEnabled,
+    indexEnabled: ai.indexEnabled,
+    hasContentIndex: doc?.hasContentIndex ?? false,
+    contentIndexSource: doc?.contentIndexSource ?? null,
+    canSummarise: doc?.summaryState !== "PENDING",
+    actionsDisabled: ai.capability.isPending,
+    indexPending: ai.indexDoc.isPending,
+    suggestPending: ai.suggest.isPending,
+    summaryPending: ai.summary.isPending || ai.storedSummary.isPending,
+    onIndex: ai.runIndex,
+    onSuggest: ai.runSuggest,
+    onShowText: () => ai.runSummary("text"),
+    onSummarise: ai.generateStoredSummary,
+  });
+  const otherItems = useDocumentDetailMenuItems({
+    doc,
+    detail,
+    aiEnabled: ai.aiEnabled,
+    coachAvailable: ai.coach.available,
+    onOpenChange,
+    onOpenChat,
+  });
+  const items = [...aiItems, ...otherItems];
+  return useDocumentDetailFooter({
+    doc,
+    detail,
+    menu:
+      items.length > 0 ? (
+        <ActionMenu slot="document-detail-more">{items}</ActionMenu>
+      ) : null,
+  });
+}
+
+/** The sheet's title on one line; the full title is the Title row's value. */
+function OneLineTitle({ text }: { text: string }) {
+  return (
+    <span className="block truncate" title={text}>
+      {text}
+    </span>
   );
 }

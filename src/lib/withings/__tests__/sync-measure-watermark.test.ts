@@ -92,7 +92,7 @@ vi.mock("@/lib/logging/context", () => ({
 }));
 
 import { prisma } from "@/lib/db";
-import { fetchMeasurements } from "../client";
+import { fetchMeasurements, type WithingsMeasure } from "../client";
 import { withingsOAuth } from "../oauth";
 import {
   recordSyncFailure,
@@ -178,7 +178,7 @@ describe("syncUserMeasurements — watermark hold on hard row failure (F4)", () 
         value: 60,
         measuredAt: new Date("2026-05-16T08:05:00Z"),
       },
-    ] as never);
+    ]);
     // The weight is stored with an older value; its update hard-fails (a
     // transient DB error). The pulse is new and inserts.
     vi.mocked(prisma.measurement.findMany).mockResolvedValue([
@@ -215,7 +215,7 @@ describe("syncUserMeasurements — watermark hold on hard row failure (F4)", () 
         value: 80,
         measuredAt: new Date("2026-05-16T08:00:00Z"),
       },
-    ] as never);
+    ]);
     // A concurrent run inserted the same reading first: the batched insert
     // skips it as a duplicate.
     vi.mocked(prisma.measurement.createManyAndReturn).mockResolvedValueOnce(
@@ -234,6 +234,30 @@ describe("syncUserMeasurements — watermark hold on hard row failure (F4)", () 
     expect(recordSyncFailure).not.toHaveBeenCalled();
   });
 
+  it("counts a re-read of an unchanged stored reading as 0 imported", async () => {
+    const measuredAt = new Date("2026-05-16T08:00:00Z");
+    vi.mocked(fetchMeasurements).mockResolvedValue([
+      { type: "WEIGHT", value: 80, measuredAt },
+    ]);
+    vi.mocked(prisma.measurement.findMany).mockResolvedValue([
+      {
+        id: "m-weight",
+        type: "WEIGHT",
+        measuredAt,
+        value: 80,
+        deletedAt: null,
+      },
+    ] as never);
+
+    const result = await syncUserMeasurements("user-1");
+
+    expect(result).toEqual({ imported: 0, failed: false });
+    expect(prisma.measurement.update).not.toHaveBeenCalled();
+    expect(recordSyncSuccess).toHaveBeenCalledWith("user-1", "withings", {
+      leg: "measures",
+    });
+  });
+
   it("stamps the watermark + success on a clean run", async () => {
     vi.mocked(fetchMeasurements).mockResolvedValue([
       {
@@ -241,7 +265,7 @@ describe("syncUserMeasurements — watermark hold on hard row failure (F4)", () 
         value: 80,
         measuredAt: new Date("2026-05-16T08:00:00Z"),
       },
-    ] as never);
+    ]);
 
     const { imported } = await syncUserMeasurements("user-1");
 
@@ -251,6 +275,33 @@ describe("syncUserMeasurements — watermark hold on hard row failure (F4)", () 
       leg: "measures",
     });
     expect(recordSyncFailure).not.toHaveBeenCalled();
+  });
+
+  it("stamps the watermark with the start of the read, not the end of the run", async () => {
+    const readStartedAt = new Date("2026-05-16T09:00:00Z");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(readStartedAt);
+    try {
+      const weight: WithingsMeasure = {
+        type: "WEIGHT",
+        value: 80,
+        measuredAt: new Date("2026-05-16T08:00:00Z"),
+      };
+      vi.mocked(fetchMeasurements).mockImplementation(async () => {
+        // The writes after the read run long: a group Withings stores in
+        // between must stay inside the next run's window.
+        vi.setSystemTime(new Date(readStartedAt.getTime() + 20 * 60_000));
+        return [weight];
+      });
+
+      await syncUserMeasurements("user-1");
+
+      expect(prisma.withingsConnection.update).toHaveBeenCalledWith(
+        expect.objectContaining({ data: { lastSyncedAt: readStartedAt } }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   // Without the cache leg of the shared write tail this fails: an earlier
@@ -265,7 +316,7 @@ describe("syncUserMeasurements — watermark hold on hard row failure (F4)", () 
         value: 80,
         measuredAt: new Date("2026-05-16T08:00:00Z"),
       },
-    ] as never);
+    ]);
 
     await syncUserMeasurements("user-1");
 
@@ -275,5 +326,71 @@ describe("syncUserMeasurements — watermark hold on hard row failure (F4)", () 
       "user-1",
       { touchedFrom: new Date("2026-05-16T08:00:00Z") },
     );
+  });
+});
+
+/**
+ * A reading taken on the device and uploaded to the Withings cloud hours later
+ * (a Bluetooth cuff or a scale that syncs when the phone app opens) keeps its
+ * original measure date. The watermark advances on wall-clock time, so the
+ * incremental read must ask for what Withings received since the watermark
+ * (`lastupdate`), not for what was measured since it (`startdate`). The mocked
+ * cloud answers the way `getmeas` documents it: `startdate` filters on the
+ * measure date, `lastupdate` on the upload time.
+ */
+describe("syncUserMeasurements — late uploads", () => {
+  type CloudReading = WithingsMeasure & { uploadedAt: Date };
+  let cloud: CloudReading[] = [];
+
+  beforeEach(() => {
+    cloud = [];
+    vi.mocked(fetchMeasurements).mockImplementation(
+      async (_token, startDate, _endDate, opts = {}) =>
+        cloud
+          .filter((m) =>
+            opts.updatedSince
+              ? m.uploadedAt.getTime() > opts.updatedSince.getTime()
+              : !startDate || m.measuredAt.getTime() >= startDate.getTime(),
+          )
+          .map(({ type, value, measuredAt }) => ({ type, value, measuredAt })),
+    );
+  });
+
+  it("imports a reading measured before the watermark but uploaded after it", async () => {
+    const takenAt = new Date(Date.now() - 3 * 60 * 60 * 1000);
+    cloud = [
+      {
+        type: "WEIGHT",
+        value: 80,
+        measuredAt: takenAt,
+        uploadedAt: new Date(Date.now() - 5 * 60 * 1000),
+      },
+    ];
+
+    // `beforeEach`: the last clean poll stamped lastSyncedAt one hour ago.
+    const result = await syncUserMeasurements("user-1");
+
+    expect(result).toEqual({ imported: 1, failed: false });
+    const created = vi.mocked(prisma.measurement.createManyAndReturn).mock
+      .calls[0]![0] as { data: Array<{ type: string; measuredAt: Date }> };
+    expect(created.data).toEqual([
+      expect.objectContaining({ type: "WEIGHT", measuredAt: takenAt }),
+    ]);
+  });
+
+  it("reads by upload time, without a measure-date bound", async () => {
+    await syncUserMeasurements("user-1");
+
+    const call = vi.mocked(fetchMeasurements).mock.calls[0]!;
+    expect(call[1]).toBeUndefined();
+    expect(call[3]?.updatedSince).toBeInstanceOf(Date);
+  });
+
+  it("keeps the measure-date read for a full sync", async () => {
+    await syncUserMeasurements("user-1", { fullSync: true });
+
+    const call = vi.mocked(fetchMeasurements).mock.calls[0]!;
+    expect(call[1]).toBeUndefined();
+    expect(call[3]?.updatedSince).toBeUndefined();
   });
 });

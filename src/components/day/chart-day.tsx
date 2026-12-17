@@ -3,6 +3,7 @@
 import { useSyncExternalStore } from "react";
 import { ArrowRight } from "lucide-react";
 
+import { PERIOD_END_KEY, PERIOD_START_KEY } from "@/lib/charts/range-grain";
 import type { DateKey } from "@/lib/day/contract";
 import { dateOnlyKey } from "@/lib/tz/date-only";
 import { useTranslations } from "@/lib/i18n/context";
@@ -26,8 +27,9 @@ import { useTodayKey } from "./use-today-key";
  *     a ring the days with a notable observation. Decoration for the eye; the
  *     keyboard and screen-reader way to a day is the chart's data table.
  *
- * Only a chart drawn in days takes part: a week or month point is an average
- * of many days and has no single day to open.
+ * A week or month point averages many days; it opens the newest of them
+ * with a reading (`chartPointDoorDays`). The row of dots is drawn on a daily
+ * chart only.
  */
 
 const COARSE_QUERY = "(pointer: coarse)";
@@ -58,6 +60,30 @@ export function useCoarsePointer(): boolean {
  */
 export function chartPointDayKey(timestamp: number): DateKey {
   return dateOnlyKey(new Date(timestamp));
+}
+
+/**
+ * The day each drawn point opens, in data order. A daily point opens its own
+ * day. A week or month point (one with a period) stands for many days, so it
+ * opens the newest of `daysWithData` inside its period: a click on a 90-day
+ * chart lands on a day with something on it instead of on nothing. A period
+ * with no such day opens nothing.
+ */
+export function chartPointDoorDays(
+  points: ReadonlyArray<{ timestamp: number }>,
+  daysWithData: ReadonlyArray<DateKey>,
+): Array<DateKey | null> {
+  const newestFirst = [...daysWithData].sort().reverse();
+  return points.map((point) => {
+    const start = (point as Record<string, unknown>)[PERIOD_START_KEY];
+    const end = (point as Record<string, unknown>)[PERIOD_END_KEY];
+    if (typeof start !== "number" || typeof end !== "number") {
+      return chartPointDayKey(point.timestamp);
+    }
+    const first = dateOnlyKey(new Date(start));
+    const last = dateOnlyKey(new Date(end));
+    return newestFirst.find((day) => day >= first && day <= last) ?? null;
+  });
 }
 
 /** The tooltip's way to the day on a touch screen. */
@@ -201,7 +227,8 @@ export function rugEntries(
 }
 
 /**
- * The row of day dots under a daily chart. `insetLeft` / `insetRight` are the
+ * The row of day marks under a daily chart: a ring under each notable day
+ * and a filled dot under the open one. `insetLeft` / `insetRight` are the
  * pixels between the chart box and the first and last point (margin, axis,
  * padding), so a dot lands under its day.
  *
@@ -265,6 +292,10 @@ export function DayRug({
       {days.map(({ day, at }) => {
         const isOpen = day === open;
         const isNotable = notable.has(day);
+        // A day with nothing notable on it gets no mark: on a daily chart
+        // every such day already has its point above, and a dot under each
+        // of them read as a second, unexplained axis.
+        if (!isOpen && !isNotable) return null;
         return (
           <span
             key={day}
@@ -275,9 +306,7 @@ export function DayRug({
               "absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full",
               isOpen
                 ? "bg-foreground size-[7px]"
-                : isNotable
-                  ? "border-muted-foreground size-[7px] border-[1.5px]"
-                  : "bg-muted-foreground/55 size-1",
+                : "border-muted-foreground size-[7px] border-[1.5px]",
             )}
             style={{ left: `${at * 100}%` }}
           />

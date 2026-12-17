@@ -6,6 +6,8 @@ import { DeleteButton } from "@/components/data-list";
 import { Button } from "@/components/ui/button";
 import { useTranslations } from "@/lib/i18n/context";
 
+import { MEASUREMENT_TYPE_SHORT_LABEL_KEYS } from "@/lib/measurements/type-label-keys";
+
 import { MEASUREMENT_TYPE_LABEL_KEYS as TYPE_LABEL_KEYS } from "../measurement-list-meta";
 
 import { isGroupedRow, type Measurement } from "./list-model";
@@ -13,14 +15,24 @@ import type { MeasurementRowDisplay } from "./use-measurement-row-display";
 
 type Translate = ReturnType<typeof useTranslations>["t"];
 
-/** A type's name, or the raw type for one the catalogue does not know. */
+/**
+ * A type's name in the one-line form every list row uses (the glossary's
+ * short form, "BMI", on the phone and the desktop alike), or the raw type for
+ * one the catalogue does not know.
+ */
 export function typeLabel(type: string, t: Translate): string {
+  const shortKey = (
+    MEASUREMENT_TYPE_SHORT_LABEL_KEYS as Record<string, string | undefined>
+  )[type];
+  if (shortKey) return t(shortKey);
   return TYPE_LABEL_KEYS[type] ? t(TYPE_LABEL_KEYS[type]) : type;
 }
 
 /** What every row of either layout needs from the list around it. */
 export interface MeasurementRowContext {
   canManage: boolean;
+  /** The phone list's selection mode: rows show a checkbox and a tap selects. */
+  selecting?: boolean;
   selectedIds: ReadonlySet<string>;
   expandedDayKeys: ReadonlySet<string>;
   toggleExpand: (dayKey: string) => void;
@@ -52,6 +64,33 @@ export function rowState(m: Measurement, rows: MeasurementRowContext) {
  */
 export function isServerComputed(m: Pick<Measurement, "source">): boolean {
   return m.source === "COMPUTED";
+}
+
+/**
+ * Sources whose sync writes a deleted row back. Each of these integrations
+ * treats the provider as the source of truth for its own rows and clears
+ * `deletedAt` when it reads the row again (the Withings, Nightscout and
+ * Google Health upserts and the shared external reconciler the others write
+ * through), so deleting such a row here lasts only until the next sync.
+ */
+const SYNC_REVIVED_SOURCES: ReadonlySet<string> = new Set([
+  "WITHINGS",
+  "WHOOP",
+  "NIGHTSCOUT",
+  "POLAR",
+  "OURA",
+  "GOOGLE_HEALTH",
+  "GARMIN",
+]);
+
+/** The delete confirmation's text, saying so when a sync brings the row back. */
+export function deleteConfirmDescription(
+  m: Pick<Measurement, "source">,
+  t: Translate,
+): string {
+  return SYNC_REVIVED_SOURCES.has(m.source)
+    ? t("measurements.deleteConfirmDescriptionSynced")
+    : t("measurements.deleteConfirmDescription");
 }
 
 /**
@@ -115,7 +154,7 @@ export function MeasurementRowActions({
         iconClassName={desktop ? undefined : "h-4 w-4"}
         onConfirm={() => onDelete(m.id)}
         title={t("measurements.deleteConfirmTitle")}
-        description={t("measurements.deleteConfirmDescription")}
+        description={deleteConfirmDescription(m, t)}
       />
     </>
   );

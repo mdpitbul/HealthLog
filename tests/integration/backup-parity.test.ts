@@ -132,6 +132,8 @@ const effects = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/cache/invalidate", () => ({
+  // The dose seam evicts these after a restore (`after-dose-change.ts`).
+  invalidateUserMedications: vi.fn(),
   invalidateUserData: vi.fn((userId: string) => {
     effects.invalidated.push(userId);
   }),
@@ -516,6 +518,8 @@ const APP_SETTINGS_OVERRIDES: Readonly<Record<string, unknown>> = {
   "AppSettings.moduleAvailabilityJson": { mood: "off" },
   "AppSettings.adminAiInsightsFeedbackSummary": { helpful: 3 },
   "AppSettings.aiReasoningMaxEffort": "low",
+  // CHECK in migration 0556.
+  "AppSettings.pushRelayDecision": "off",
 };
 
 /** The whole account, and the host around it. */
@@ -1619,7 +1623,8 @@ function partlyPlaceableFile(): Record<string, unknown> {
       },
       globalExcludedInjectionSites: ["THIGH_LEFT", "NOWHERE"],
       aiProvider: "OPENAI",
-      aiBaseUrl: "https://llm.example.com/v1",
+      // Refused by the host policy: a metadata address is never allowed.
+      aiBaseUrl: "http://169.254.169.254/latest",
     },
     measurements: [
       {
@@ -1866,3 +1871,24 @@ function schemaInvalidFiles(): Record<string, unknown> {
     },
   };
 }
+
+/**
+ * The normaliser writes today's date as `<today>`, so a fixture literal that
+ * names today, or an instant inside the run's few minutes, turns into a
+ * mismatch on exactly that day. Every date the fixture writes lies before a
+ * fixed cutoff in the past, and this keeps it so.
+ */
+describe("backup fixture dates", () => {
+  const FIXTURE_DATE_CUTOFF = "2026-11-01";
+
+  it("writes no date on or after the cutoff", () => {
+    const source = readFileSync(
+      resolve(__dirname, "backup-fixture.ts"),
+      "utf8",
+    );
+    const dates = source.match(/\b20\d{2}-\d{2}-\d{2}\b/g) ?? [];
+    // The fixture writes dozens of dates; none found means the matcher broke.
+    expect(dates.length).toBeGreaterThan(20);
+    expect(dates.filter((date) => date >= FIXTURE_DATE_CUTOFF)).toEqual([]);
+  });
+});

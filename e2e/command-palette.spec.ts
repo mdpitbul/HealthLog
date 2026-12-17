@@ -120,6 +120,36 @@ test.describe("command palette", () => {
     ]);
   });
 
+  test("finds the surfaces of the registry by the word people type", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto("/");
+    await shellReady(page);
+    for (const [query, entry] of [
+      ["emergency card", "nav:/emergency-card"],
+      ["snooze", "settings:notifications#dose-snooze"],
+      ["dark mode", "settings:account#theme"],
+      ["lasting change", "settings:notifications#lasting-change"],
+    ] as const) {
+      await page.keyboard.press("ControlOrMeta+k");
+      await expect(input(page)).toBeFocused();
+      await input(page).fill(query);
+      const active = await input(page).getAttribute("aria-activedescendant");
+      await expect(page.locator(`[id="${active}"]`)).toHaveAttribute(
+        "data-entry",
+        entry,
+      );
+      await page.keyboard.press("Escape");
+      await expect(palette(page)).toHaveCount(0);
+    }
+    // Enter on the emergency card opens the page.
+    await page.keyboard.press("ControlOrMeta+k");
+    await input(page).fill("emergency card");
+    await page.keyboard.press("Enter");
+    await expect(page).toHaveURL(/\/emergency-card$/);
+  });
+
   test("Cmd/Ctrl+K, sleep, Enter opens the sleep page", async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto("/");
@@ -189,7 +219,7 @@ test.describe("command palette", () => {
     const queries = await mockRecordSearch(page);
     // Start on the page the hit opens, on another tab: the link has to move
     // the open page, not only a fresh one.
-    await page.goto("/checkups");
+    await page.goto("/care");
     await shellReady(page);
     await expect(
       page.locator('[data-testid="checkups-tab-visits"]'),
@@ -215,7 +245,7 @@ test.describe("command palette", () => {
     }
     await expect(hit).toHaveAttribute("aria-selected", "true");
     await page.keyboard.press("Enter");
-    await expect(page).toHaveURL(/\/checkups\?visit=e2e-visit$/);
+    await expect(page).toHaveURL(/\/care\?visit=e2e-visit$/);
     await expect(palette(page)).toHaveCount(0);
     await expect(
       page.locator('[data-testid="checkups-tab-visits"]'),
@@ -287,6 +317,6 @@ test.describe("command palette", () => {
       .evaluate((el) => el.scrollWidth - el.clientWidth);
     expect(overflow).toBeLessThanOrEqual(0);
     await hit.click();
-    await expect(page).toHaveURL(/\/checkups\?visit=e2e-visit$/);
+    await expect(page).toHaveURL(/\/care\?visit=e2e-visit$/);
   });
 });

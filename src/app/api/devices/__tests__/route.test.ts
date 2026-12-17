@@ -1,11 +1,31 @@
+import type { Prisma } from "@/generated/prisma/client";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { NextRequest } from "next/server";
+
+// The one device-delete path queues relay unbinds; here it is the plain
+// delete the assertions below read.
+vi.mock("@/lib/devices/delete-devices", async () => {
+  const { prisma } = await import("@/lib/db");
+  return {
+    deleteDeviceRows: async (where: Prisma.DeviceWhereInput) =>
+      (await prisma.device.deleteMany({ where }))?.count ?? 0,
+    deleteDeviceRowsIn: async (
+      tx: Prisma.TransactionClient,
+      where: Prisma.DeviceWhereInput,
+    ) => ({
+      count: (await tx.device.deleteMany({ where }))?.count ?? 0,
+      unbinds: [],
+    }),
+  };
+});
 
 vi.mock("@/lib/db", () => ({
   prisma: {
     device: {
       findUnique: vi.fn(),
       findFirst: vi.fn(),
+      // The pre-takeover Live Activity end looks for other accounts' rows.
+      findMany: async () => [],
       create: vi.fn(),
       update: vi.fn(),
       deleteMany: vi.fn(),
@@ -13,6 +33,13 @@ vi.mock("@/lib/db", () => ({
     refreshToken: {
       updateMany: vi.fn(),
     },
+    liveActivityToken: {
+      findMany: async () => [],
+      deleteMany: async () => ({ count: 0 }),
+      createMany: vi.fn(),
+    },
+    // Also answers the live sign-in check (`live-sign-in.ts`) with no row:
+    // the other account holds no sign-in on the device.
     $queryRaw: vi.fn(),
     $transaction: vi.fn(),
     notificationChannel: {
@@ -21,6 +48,17 @@ vi.mock("@/lib/db", () => ({
     },
     auditLog: {
       create: vi.fn(),
+    },
+    // The hosted relay ships its keys pinned, so the route looks up this
+    // instance's relay registration; none exists here. A plain function, so
+    // the suite's mock resets cannot turn the answer into `undefined`.
+    pushRelayRegistration: {
+      findUnique: async () => null,
+    },
+    // No Live Activity start on record for the push block.
+    pushRelayDelivery: {
+      findFirst: async () => null,
+      findMany: async () => [],
     },
   },
 }));
@@ -65,6 +103,10 @@ const SESSION_OK = {
   session: { id: "sess-1", expiresAt: new Date(Date.now() + 3_600_000) },
   user: { id: "user-1", username: "testuser", role: "USER" as const },
 };
+
+function signIn() {
+  vi.mocked(getSession).mockResolvedValue(SESSION_OK as never);
+}
 
 function req(body: unknown): NextRequest {
   return new NextRequest("http://localhost/api/devices", {
@@ -116,13 +158,13 @@ describe("POST /api/devices", () => {
   });
 
   it("returns 422 for missing token", async () => {
-    vi.mocked(getSession).mockResolvedValue(SESSION_OK as never);
+    signIn();
     const res = await POST(req({ bundleId: "io.healthlog.app" }));
     expect(res.status).toBe(422);
   });
 
   it("creates a new device row when token is unknown", async () => {
-    vi.mocked(getSession).mockResolvedValue(SESSION_OK as never);
+    signIn();
     const res = await POST(
       req({
         token: "abcd1234efgh5678",
@@ -137,23 +179,33 @@ describe("POST /api/devices", () => {
     expect(prisma.device.update).not.toHaveBeenCalled();
   });
 
-  it("rejects cross-user re-registration with 409", async () => {
-    vi.mocked(getSession).mockResolvedValue(SESSION_OK as never);
+  it("takes over a device token another account registered", async () => {
+    signIn();
     vi.mocked(prisma.device.findUnique).mockResolvedValue({
-      id: "dev-1",
+      id: "dev-foreign",
       userId: "other-user",
-      token: "abcd1234efgh5678",
+      token: "install-token-1",
+      apnsToken: null,
+      relayState: "none",
+      relayConsentAt: null,
     } as never);
     const res = await POST(
-      req({ token: "abcd1234efgh5678", bundleId: "io.healthlog.app" }),
+      req({ token: "install-token-1", bundleId: "io.healthlog.app" }),
     );
-    expect(res.status).toBe(409);
+    expect(res.status).toBe(201);
+    expect(prisma.device.deleteMany).toHaveBeenCalledWith({
+      where: { id: { in: ["dev-foreign"] } },
+    });
+    expect(prisma.device.create).toHaveBeenCalledTimes(1);
     expect(prisma.device.update).not.toHaveBeenCalled();
-    expect(prisma.device.create).not.toHaveBeenCalled();
+    expect(auditLog).toHaveBeenCalledWith("devices.register.taken_over", {
+      userId: "other-user",
+      details: { deviceId: "dev-foreign" },
+    });
   });
 
   it("updates in place when same user re-registers their own token", async () => {
-    vi.mocked(getSession).mockResolvedValue(SESSION_OK as never);
+    signIn();
     vi.mocked(prisma.device.findUnique).mockResolvedValue({
       id: "dev-1",
       userId: "user-1",
@@ -168,7 +220,7 @@ describe("POST /api/devices", () => {
   });
 
   it("returns 422 when only apnsToken is supplied without apnsEnvironment", async () => {
-    vi.mocked(getSession).mockResolvedValue(SESSION_OK as never);
+    signIn();
     const res = await POST(
       req({
         token: "abcd1234efgh5678",
@@ -180,7 +232,7 @@ describe("POST /api/devices", () => {
   });
 
   it("returns 422 when only apnsEnvironment is supplied without apnsToken", async () => {
-    vi.mocked(getSession).mockResolvedValue(SESSION_OK as never);
+    signIn();
     const res = await POST(
       req({
         token: "abcd1234efgh5678",
@@ -192,7 +244,7 @@ describe("POST /api/devices", () => {
   });
 
   it("returns 422 when apnsToken is not hex", async () => {
-    vi.mocked(getSession).mockResolvedValue(SESSION_OK as never);
+    signIn();
     const res = await POST(
       req({
         token: "abcd1234efgh5678",
@@ -205,7 +257,7 @@ describe("POST /api/devices", () => {
   });
 
   it("creates a Device row with the apnsToken + apnsEnvironment pair", async () => {
-    vi.mocked(getSession).mockResolvedValue(SESSION_OK as never);
+    signIn();
     const res = await POST(
       req({
         token: "abcd1234efgh5678",
@@ -227,33 +279,46 @@ describe("POST /api/devices", () => {
       where: {
         userId: "user-1",
         type: "APNS",
-        lastFailureReason: "apns_no_devices",
+        // A device that registers ends the rest of a channel that waited
+        // for one: none paired, or none with a route.
+        lastFailureReason: { in: ["apns_no_devices", "apns_device_unrouted"] },
       },
       data: { nextRetryAt: null, lastFailureReason: null },
     });
   });
 
-  it("rejects re-registration of an apnsToken owned by another user with 409", async () => {
-    vi.mocked(getSession).mockResolvedValue(SESSION_OK as never);
-    vi.mocked(prisma.device.findFirst).mockResolvedValue({
-      id: "other-dev",
-      userId: "other-user",
-    } as never);
+  it("takes over an apnsToken another account holds", async () => {
+    signIn();
+    vi.mocked(prisma.device.findFirst).mockImplementation((async (args: {
+      where: { apnsToken?: string; userId?: string };
+    }) =>
+      args.where.apnsToken && !args.where.userId
+        ? {
+            id: "other-dev",
+            userId: "other-user",
+            token: "other-install",
+            apnsToken: args.where.apnsToken,
+            relayState: "none",
+            relayConsentAt: null,
+          }
+        : null) as never);
     const res = await POST(
       req({
-        token: "abcd1234efgh5678",
+        token: "install-token-2",
         bundleId: "io.healthlog.app",
-        apnsToken: "deadbeef".repeat(8),
+        apnsToken: "ab".repeat(32),
         apnsEnvironment: "sandbox",
       }),
     );
-    expect(res.status).toBe(409);
-    expect(prisma.device.create).not.toHaveBeenCalled();
-    expect(prisma.device.update).not.toHaveBeenCalled();
+    expect(res.status).toBe(201);
+    expect(prisma.device.deleteMany).toHaveBeenCalledWith({
+      where: { id: { in: ["other-dev"] } },
+    });
+    expect(prisma.device.create).toHaveBeenCalledTimes(1);
   });
 
   it("reconciles a changed legacy token onto the same user's APNs device", async () => {
-    vi.mocked(getSession).mockResolvedValue(SESSION_OK as never);
+    signIn();
     vi.mocked(prisma.device.findFirst).mockResolvedValue({
       id: "self-dev",
       userId: "user-1",
@@ -282,7 +347,7 @@ describe("POST /api/devices", () => {
   });
 
   it("merges two same-user identities and migrates owned refresh tokens", async () => {
-    vi.mocked(getSession).mockResolvedValue(SESSION_OK as never);
+    signIn();
     vi.mocked(prisma.device.findUnique).mockResolvedValue({
       id: "legacy-dev",
       userId: "user-1",
@@ -326,7 +391,7 @@ describe("POST /api/devices", () => {
 
   // v1.17.1 (#22) — Live Activity push-token registration.
   it("persists liveActivityPushToken on create when supplied", async () => {
-    vi.mocked(getSession).mockResolvedValue(SESSION_OK as never);
+    signIn();
     const res = await POST(
       req({
         token: "abcd1234efgh5678",
@@ -340,7 +405,7 @@ describe("POST /api/devices", () => {
   });
 
   it("clears liveActivityPushToken on re-register when null is sent", async () => {
-    vi.mocked(getSession).mockResolvedValue(SESSION_OK as never);
+    signIn();
     vi.mocked(prisma.device.findUnique).mockResolvedValue({
       id: "dev-1",
       userId: "user-1",
@@ -358,13 +423,117 @@ describe("POST /api/devices", () => {
     expect(data.liveActivityPushToken).toBeNull();
   });
 
-  it("rejects a non-hex liveActivityPushToken with 422", async () => {
-    vi.mocked(getSession).mockResolvedValue(SESSION_OK as never);
+  it("registers the device and names a non-hex liveActivityPushToken", async () => {
+    signIn();
     const res = await POST(
       req({
-        token: "abcd1234efgh5678",
+        token: "device-token-abc",
         bundleId: "io.healthlog.app",
-        liveActivityPushToken: "not-hex-!!!",
+        liveActivityPushToken: "zzzz-not-hex-zzzz",
+      }),
+    );
+    expect(res.status).toBe(201);
+    const body = await res.json();
+    expect(body.data.ignored).toEqual([
+      {
+        field: "liveActivityPushToken",
+        code: "devices.register.invalid_field",
+      },
+    ]);
+    const data = vi.mocked(prisma.device.create).mock.calls[0][0].data;
+    expect(data).not.toHaveProperty("liveActivityPushToken");
+  });
+
+  // Apple documents no fixed token length; a push-to-start token of 256 hex
+  // characters failed the whole registration against a cap of 200.
+  it("takes APNs and Live Activity tokens of 256 and 512 hex characters", async () => {
+    signIn();
+    const res = await POST(
+      req({
+        token: "device-token-abc",
+        bundleId: "io.healthlog.app",
+        apnsToken: "ab".repeat(128),
+        apnsEnvironment: "production",
+        liveActivityPushToken: "cd".repeat(256),
+      }),
+    );
+    expect(res.status).toBe(201);
+    const body = await res.json();
+    expect(body.data.ignored).toBeUndefined();
+    const data = vi.mocked(prisma.device.create).mock.calls[0][0].data;
+    expect(data.apnsToken).toBe("ab".repeat(128));
+    expect(data.liveActivityPushToken).toBe("cd".repeat(256));
+  });
+
+  it("accepts a 256-character push-to-start token in its shape", async () => {
+    signIn();
+    const res = await POST(
+      req({
+        token: "device-token-abc",
+        bundleId: "io.healthlog.app",
+        apnsToken: "ab".repeat(32),
+        apnsEnvironment: "production",
+        liveActivityStart: {
+          token: "ef".repeat(128),
+          statement: {
+            instanceId: "0b5f3d4e-1c2a-4b6d-8e9f-0a1b2c3d4e5f",
+            tokenTag: "0".repeat(32),
+            laTokenTag: "1".repeat(32),
+            iat: Math.floor(Date.now() / 1000),
+          },
+          signature: "A".repeat(86),
+        },
+      }),
+    );
+    expect(res.status).toBe(201);
+    const body = await res.json();
+    // No relay consent on this device: the statement cannot hold, so the
+    // field is dropped with that reason, never for its length.
+    expect(body.data.ignored).toEqual([
+      {
+        field: "liveActivityStart",
+        code: "devices.push.relay_consent_required",
+      },
+    ]);
+    expect(vi.mocked(prisma.device.create)).toHaveBeenCalledTimes(1);
+  });
+
+  it("still registers when an optional Live Activity field is malformed", async () => {
+    signIn();
+    const res = await POST(
+      req({
+        token: "device-token-abc",
+        bundleId: "io.healthlog.app",
+        apnsToken: "ab".repeat(32),
+        apnsEnvironment: "production",
+        liveActivityStart: { token: "ef".repeat(300), signature: "x" },
+        liveActivityTokens: [
+          { token: "12".repeat(32), medicationId: "med-1" },
+          { token: "not hex", medicationId: "med-2" },
+        ],
+      }),
+    );
+    expect(res.status).toBe(201);
+    const body = await res.json();
+    expect(body.data.ignored).toEqual([
+      { field: "liveActivityStart", code: "devices.register.invalid_field" },
+      {
+        field: "liveActivityTokens[1]",
+        code: "devices.register.invalid_field",
+      },
+    ]);
+    const data = vi.mocked(prisma.device.create).mock.calls[0][0].data;
+    expect(data.apnsToken).toBe("ab".repeat(32));
+  });
+
+  it("still refuses a malformed apnsToken, the registration's own field", async () => {
+    signIn();
+    const res = await POST(
+      req({
+        token: "device-token-abc",
+        bundleId: "io.healthlog.app",
+        apnsToken: "ab".repeat(257),
+        apnsEnvironment: "production",
       }),
     );
     expect(res.status).toBe(422);
@@ -373,7 +542,7 @@ describe("POST /api/devices", () => {
 
 describe("POST /api/devices — 422 multi-issue envelope (v1.4.43 W6)", () => {
   it("surfaces TWO simultaneous validation errors under details.issues", async () => {
-    vi.mocked(getSession).mockResolvedValue(SESSION_OK as never);
+    signIn();
     // Missing `token` (required) + invalid `apnsEnvironment` enum.
     const res = await POST(
       req({ bundleId: "io.healthlog.app", apnsEnvironment: "tomorrow" }),
@@ -395,7 +564,7 @@ describe("POST /api/devices — 422 multi-issue envelope (v1.4.43 W6)", () => {
   });
 
   it("surfaces THREE simultaneous validation errors", async () => {
-    vi.mocked(getSession).mockResolvedValue(SESSION_OK as never);
+    signIn();
     // Missing `token` + invalid `apnsToken` (non-hex) + invalid `bundleId` (number, not string).
     const res = await POST(
       req({
@@ -412,7 +581,7 @@ describe("POST /api/devices — 422 multi-issue envelope (v1.4.43 W6)", () => {
   });
 
   it("writes one audit-ledger row keyed devices.register.validation-failed", async () => {
-    vi.mocked(getSession).mockResolvedValue(SESSION_OK as never);
+    signIn();
     const res = await POST(
       req({ bundleId: "io.healthlog.app", apnsEnvironment: "tomorrow" }),
     );
@@ -426,7 +595,7 @@ describe("POST /api/devices — 422 multi-issue envelope (v1.4.43 W6)", () => {
   });
 
   it("does not block the 422 when the audit-row write rejects", async () => {
-    vi.mocked(getSession).mockResolvedValue(SESSION_OK as never);
+    signIn();
     vi.mocked(auditLog).mockRejectedValueOnce(new Error("db down"));
     const res = await POST(
       req({ bundleId: "io.healthlog.app", apnsEnvironment: "tomorrow" }),

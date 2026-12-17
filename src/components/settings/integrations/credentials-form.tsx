@@ -2,7 +2,7 @@
 
 /**
  * The bring-your-own OAuth app credentials form, one copy for every provider
- * that takes a client id and secret (Withings, WHOOP, Fitbit, Google Health,
+ * that takes a client id and secret (Withings, WHOOP, Google Health,
  * Polar, Oura, Strava). It sits in the not-connected card before "Connect",
  * and behind "Change credentials" in the menu once connected.
  *
@@ -12,7 +12,7 @@
 
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Loader2, Save } from "lucide-react";
+import { Loader2 } from "lucide-react";
 
 import { SettingsCardActions } from "@/components/settings/_card-actions";
 import { Button } from "@/components/ui/button";
@@ -97,7 +97,7 @@ export function CredentialsForm({
       className="space-y-3"
       data-testid={`${provider}-credentials`}
     >
-      <h3 className="text-muted-foreground text-xs font-medium tracking-wide uppercase">
+      <h3 className="text-muted-foreground text-xs font-medium">
         {t(`${i18nPrefix}Credentials`)}
       </h3>
       <div className="grid gap-3 sm:grid-cols-2">
@@ -159,14 +159,11 @@ export function CredentialsForm({
           type="submit"
           variant="outline"
           size="sm"
-          className="min-h-11 w-full sm:min-h-9 sm:w-auto"
           disabled={saving || !clientId.trim() || !clientSecret.trim()}
         >
           {saving ? (
             <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" />
-          ) : (
-            <Save className="size-3.5" aria-hidden="true" />
-          )}
+          ) : null}
           {t(`${i18nPrefix}SaveCredentials`)}
         </Button>
       </SettingsCardActions>

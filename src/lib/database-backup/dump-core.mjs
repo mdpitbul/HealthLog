@@ -44,6 +44,7 @@ import {
 } from "node:fs";
 import { readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
+import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
 
@@ -77,7 +78,7 @@ export const OFFHOST_DATABASE_PREFIX = "database/";
 const STALE_LEFTOVER_MS = 12 * 60 * 60 * 1000;
 
 const NAME_PATTERN =
-  /^healthlog-(\d{8}T\d{6}Z)-(daily|pre-migration)\.(dump|manifest\.json)(\.partial|\.enc)?$/;
+  /^healthlog-(\d{8}T\d{6}Z)-(daily|pre-migration)\.(dump|manifest\.json|list)(\.partial|\.enc)?$/;
 
 /**
  * @typedef {"daily" | "pre-migration"} DumpKind
@@ -85,7 +86,7 @@ const NAME_PATTERN =
  *   base: string;
  *   kind: DumpKind;
  *   timestamp: Date;
- *   role: "dump" | "manifest";
+ *   role: "dump" | "manifest" | "list";
  *   variant: "final" | "partial" | "encrypted";
  * }} ParsedDumpName
  */
@@ -119,6 +120,17 @@ export function manifestFileName(base) {
 }
 
 /**
+ * Where a run writes the archive's table of contents while it checks it.
+ * Removed straight after; a run that dies in between leaves a `.partial`
+ * that retention sweeps like any other.
+ *
+ * @param {string} base
+ */
+export function listingFileName(base) {
+  return `${base}.list.partial`;
+}
+
+/**
  * Parse a file name this module writes. Anything else answers null, which is
  * what keeps retention away from files it did not write.
  *
@@ -129,6 +141,8 @@ export function parseDumpFileName(name) {
   const m = NAME_PATTERN.exec(name);
   if (!m) return null;
   const [, stamp, kind, role, suffix] = m;
+  // A listing only ever exists while a run checks its archive.
+  if (role === "list" && suffix !== ".partial") return null;
   const iso = `${stamp.slice(0, 4)}-${stamp.slice(4, 6)}-${stamp.slice(6, 8)}T${stamp.slice(9, 11)}:${stamp.slice(11, 13)}:${stamp.slice(13, 15)}Z`;
   const timestamp = new Date(iso);
   if (Number.isNaN(timestamp.getTime())) return null;
@@ -136,7 +150,7 @@ export function parseDumpFileName(name) {
     base: `healthlog-${stamp}-${kind}`,
     kind: /** @type {DumpKind} */ (kind),
     timestamp,
-    role: role === "dump" ? "dump" : "manifest",
+    role: role === "dump" ? "dump" : role === "list" ? "list" : "manifest",
     variant:
       suffix === ".partial"
         ? "partial"
@@ -795,9 +809,17 @@ export async function serverVersion(client) {
 // ── Running the Postgres client tools ──────────────────────────────────────
 
 /**
- * Run one Postgres client tool. Standard output goes to `stdout` when given
- * (a file stream) and is collected otherwise. Rejects with the tool's own
- * last lines on a non-zero exit, and kills it at `deadline` (epoch ms).
+ * Run one Postgres client tool. Rejects with the tool's own last lines on a
+ * non-zero exit, and kills it at `deadline` (epoch ms).
+ *
+ * Nothing a tool produces in bulk travels through a pipe: the archive and
+ * its listing are written by the tool itself with `--file`, and standard
+ * output is discarded unless `capture` asks for it. Capture is for a line or
+ * two (`--version`) and is capped; a tool that writes more is stopped. A
+ * pipe is the fragile path: a reader that falls behind, a descriptor left
+ * non-blocking by whatever sits between (a wrapper, a container client)
+ * turns into a failed write, and the pre-migration dump gates every boot
+ * that migrates, so a spurious failure there stops a working install.
  *
  * A file the tool reads is named in `args`, never streamed to its standard
  * input: `pg_restore --list` reads an archive's table of contents and exits,
@@ -808,19 +830,21 @@ export async function serverVersion(client) {
  * @param {string[]} args
  * @param {{
  *   env?: Record<string, string>;
- *   stdout?: NodeJS.WritableStream;
+ *   capture?: boolean;
  *   deadline?: number;
  * }} [options]
- * @returns {Promise<string>}
+ * @returns {Promise<string>} the captured output, or "" without `capture`
  */
 export function runTool(tool, args, options = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(tool, args, {
       env: { ...process.env, ...(options.env ?? {}) },
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["ignore", options.capture ? "pipe" : "ignore", "pipe"],
     });
     /** @type {Buffer[]} */
     const out = [];
+    let outBytes = 0;
+    let overflow = false;
     let err = "";
     let timedOut = false;
     const timer =
@@ -833,17 +857,15 @@ export function runTool(tool, args, options = {}) {
             Math.max(0, options.deadline - Date.now()),
           )
         : null;
-    if (options.stdout) {
-      // A destination that fails (a full disk) must stop the tool: unpiped,
-      // it would block on a full pipe until its deadline, or forever.
-      options.stdout.on("error", (e) => {
-        child.kill("SIGTERM");
-        reject(e);
-      });
-      child.stdout.pipe(options.stdout);
-    } else {
-      child.stdout.on("data", (c) => out.push(c));
-    }
+    child.stdout?.on("data", (c) => {
+      outBytes += c.length;
+      if (outBytes > MAX_CAPTURED_OUTPUT_BYTES) {
+        if (!overflow) child.kill("SIGTERM");
+        overflow = true;
+        return;
+      }
+      out.push(c);
+    });
     child.stderr.on("data", (c) => {
       err = (err + c.toString("utf8")).slice(-4000);
     });
@@ -861,6 +883,12 @@ export function runTool(tool, args, options = {}) {
       if (timer) clearTimeout(timer);
       if (timedOut) {
         reject(new Error(`${tool} ran past its time limit and was stopped`));
+      } else if (overflow) {
+        reject(
+          new Error(
+            `${tool} wrote more than ${MAX_CAPTURED_OUTPUT_BYTES} bytes to standard output and was stopped`,
+          ),
+        );
       } else if (code === 0) {
         resolve(Buffer.concat(out).toString("utf8"));
       } else {
@@ -875,23 +903,227 @@ export function runTool(tool, args, options = {}) {
   });
 }
 
-/** `pg_dump (PostgreSQL) 18.6`, or null when it cannot be asked. */
-export async function pgDumpVersion() {
+/** The most standard output `runTool` captures. */
+const MAX_CAPTURED_OUTPUT_BYTES = 64 * 1024;
+
+/**
+ * Create `path` empty, owner-only, and only if nothing is there yet. A tool
+ * then writes into it with `--file`: it truncates what exists and keeps the
+ * mode, so the archive is never readable by others, and a name that is
+ * already taken (or a link planted under it) fails here instead of being
+ * written through.
+ *
+ * @param {string} path
+ */
+async function createPrivateFile(path) {
+  await writeFile(path, "", { flag: "wx", mode: 0o600 });
+}
+
+/**
+ * A client tool's `--version` line, or null when it cannot be asked.
+ * @param {string} tool
+ */
+export async function toolVersion(tool) {
   try {
-    return (await runTool("pg_dump", ["--version"])).trim();
+    return (await runTool(tool, ["--version"], { capture: true })).trim();
   } catch {
     return null;
   }
+}
+
+// ── The client's major against the server's ───────────────────────────────
+//
+// `pg_dump` reads servers of its own major and older, and refuses a newer one
+// with a version-mismatch line. So the newest client major in the image is
+// the highest server major HealthLog can dump, and the dump before migrating
+// gates the boot: a server moved past it took the app down at the next
+// release with a migration, and the nightly dump failed with the same line
+// (#1431). `pg_restore` is held to the same rule. Every path that runs either
+// tool against a server checks the pair first and refuses with one message
+// that names both majors and the way out.
+//
+// Older is not free either. `pg_restore` opens its session with the settings
+// of its own major, and a server that does not know one fails the restore:
+// `pg_restore` 17 and newer set `transaction_timeout`, which Postgres 16
+// rejects, and in one transaction with `--exit-on-error` that is the whole
+// restore. So the image carries more than one client (the newest on PATH,
+// older majors in the directories `PG_CLIENT_BIN_DIRS` names), and each run
+// takes the oldest one whose major is not below the server's: its own major
+// where the image has it.
+
+/**
+ * The major in a `--version` line: `pg_dump (PostgreSQL) 19.1` is 19, and so
+ * are `19devel`, `19beta2` and `19rc1`. Null when the line names none.
+ *
+ * @param {string | null | undefined} line
+ * @returns {number | null}
+ */
+export function clientMajorFromVersionLine(line) {
+  const match = /\(PostgreSQL\)\s+(\d+)/.exec(line ?? "");
+  return match ? Number(match[1]) : null;
+}
+
+/**
+ * The major in `server_version_num`: 190001 is 19. A development or beta
+ * build reports its major's `.0` (190000). Null for anything else.
+ *
+ * @param {number | null | undefined} num
+ * @returns {number | null}
+ */
+export function serverMajorFromVersionNum(num) {
+  return typeof num === "number" && Number.isSafeInteger(num) && num > 0
+    ? Math.floor(num / 10000)
+    : null;
+}
+
+/**
+ * The operator message for a client older than the server, or null when the
+ * pair works. A side that cannot be read is not refused: the tool runs and
+ * says what is wrong in its own words.
+ *
+ * The message opens with a fixed sentence `clientTooOldIn` (dump-problems.ts)
+ * reads back from a stored failure, and stays under the ledger's 500
+ * characters.
+ *
+ * @param {{ tool: string; clientMajor: number | null; serverMajor: number | null }} pair
+ * @returns {string | null}
+ */
+export function clientServerMismatch({ tool, clientMajor, serverMajor }) {
+  if (clientMajor === null || serverMajor === null) return null;
+  if (serverMajor <= clientMajor) return null;
+  return (
+    `This image's PostgreSQL client (${tool}) is ${clientMajor}; your server is ${serverMajor}. ` +
+    `${tool} cannot work with a server newer than its own major, so this image supports PostgreSQL ${clientMajor} and older. ` +
+    `Use a HealthLog image whose client is ${serverMajor} or newer, or keep the server on ${clientMajor} or older ` +
+    `(docs/ops/postgres-major-upgrade.md).`
+  );
+}
+
+/** A client tool older than the server it was about to run against. */
+export class ClientTooOldError extends Error {
+  /**
+   * @param {string} message
+   * @param {{ tool: string; clientMajor: number; serverMajor: number }} pair
+   */
+  constructor(message, pair) {
+    super(message);
+    this.name = "ClientTooOldError";
+    this.tool = pair.tool;
+    this.clientMajor = pair.clientMajor;
+    this.serverMajor = pair.serverMajor;
+  }
+}
+
+/**
+ * The copies of `tool` this environment carries, each with its `--version`
+ * line (null when it cannot be asked): the one on PATH first, then one in
+ * each directory `PG_CLIENT_BIN_DIRS` names, separated by `:`. The image
+ * sets it to the older client it ships; elsewhere it is unset and the tool
+ * on PATH is the only one.
+ *
+ * @param {string} tool
+ * @param {Env} [env]
+ * @returns {Promise<{ path: string; versionLine: string | null }[]>}
+ */
+export async function installedClients(tool, env = process.env) {
+  const paths = [
+    tool,
+    ...(env.PG_CLIENT_BIN_DIRS ?? "")
+      .split(":")
+      .map((dir) => dir.trim())
+      .filter(Boolean)
+      .map((dir) => join(dir, tool)),
+  ];
+  return Promise.all(
+    paths.map(async (path) => ({ path, versionLine: await toolVersion(path) })),
+  );
+}
+
+/**
+ * The client to run against a server of `neededMajor`: the oldest major that
+ * is not below it. With none that old enough, or a major that could not be
+ * read, the first one (the tool on PATH), which the mismatch check then
+ * names.
+ *
+ * @template {{ path: string; versionLine: string | null }} T
+ * @param {T[]} clients
+ * @param {number | null} neededMajor
+ * @returns {T & { major: number | null }}
+ */
+export function pickClient(clients, neededMajor) {
+  const known = clients.map((c) => ({
+    ...c,
+    major: clientMajorFromVersionLine(c.versionLine),
+  }));
+  if (neededMajor !== null) {
+    const fitting = known
+      .filter((c) => c.major !== null && c.major >= neededMajor)
+      .sort(
+        (a, b) =>
+          /** @type {number} */ (a.major) - /** @type {number} */ (b.major),
+      );
+    if (fitting.length > 0) return fitting[0];
+  }
+  return known[0];
+}
+
+/**
+ * The check before `tool` runs against the server `client` is connected to,
+ * and the choice of which copy runs: throws `ClientTooOldError` when even the
+ * newest client is older than the server. `atLeast` raises the floor, for an
+ * archive only a client of that major or newer reads. Answers the copy to
+ * run, its `--version` line and both majors, a major null when it could not
+ * be read.
+ *
+ * @param {Queryable} client
+ * @param {string} tool
+ * @param {{
+ *   clients?: () => Promise<{ path: string; versionLine: string | null }[]>;
+ *   atLeast?: number | null;
+ * }} [options]
+ * @returns {Promise<{ path: string; versionLine: string | null; clientMajor: number | null; serverMajor: number | null }>}
+ */
+export async function assertClientServesServer(client, tool, options = {}) {
+  const [clients, server] = await Promise.all([
+    (options.clients ?? (() => installedClients(tool)))(),
+    serverVersion(client).catch(() => null),
+  ]);
+  const serverMajor = serverMajorFromVersionNum(server?.versionNum ?? null);
+  const floor = Math.max(serverMajor ?? 0, options.atLeast ?? 0);
+  const chosen = pickClient(clients, floor > 0 ? floor : null);
+  const clientMajor = chosen.major;
+  const message = clientServerMismatch({ tool, clientMajor, serverMajor });
+  if (message !== null && clientMajor !== null && serverMajor !== null) {
+    throw new ClientTooOldError(message, { tool, clientMajor, serverMajor });
+  }
+  return {
+    path: chosen.path,
+    versionLine: chosen.versionLine,
+    clientMajor,
+    serverMajor,
+  };
 }
 
 /**
  * Read an archive's table of contents back. A file `pg_restore` cannot list
  * is not a dump, whatever its name. Answers the number of entries.
  *
+ * The listing is written by `pg_restore` to `listingPath` (beside the
+ * archive, so in the same private directory), read, and removed whether the
+ * listing worked or not.
+ *
  * @param {string} path
+ * @param {string} [listingPath]
  */
-export async function verifyArchive(path) {
-  const listing = await runTool("pg_restore", ["--list", path]);
+export async function verifyArchive(path, listingPath = `${path}.list`) {
+  await createPrivateFile(listingPath);
+  let listing;
+  try {
+    await runTool("pg_restore", ["--list", `--file=${listingPath}`, path]);
+    listing = await readFile(listingPath, "utf8");
+  } finally {
+    await rm(listingPath, { force: true });
+  }
   const entries = listing
     .split("\n")
     .filter((line) => line.trim() && !line.startsWith(";")).length;
@@ -1035,26 +1267,18 @@ export async function createDatabaseDump(options) {
   /** The files this call created, and only those, go on a failure. */
   const created = [];
   try {
+    // Before anything is written: a server newer than this image's
+    // `pg_dump` is refused with the majors and the way out, not with the
+    // tool's own mismatch line.
+    const pgDump = await assertClientServesServer(client, "pg_dump");
     await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY");
     const { rows } = await client.query(
       "SELECT pg_export_snapshot() AS snapshot",
     );
     const snapshot = String(rows[0].snapshot);
 
-    const out = createWriteStream(partialDump, { flags: "wx", mode: 0o600 });
-    const opened = new Promise((resolve, reject) => {
-      out.once("open", resolve);
-      out.once("error", reject);
-    });
-    await opened;
+    await createPrivateFile(partialDump);
     created.push(partialDump);
-    const closed = new Promise((resolve, reject) => {
-      out.once("close", resolve);
-      out.once("error", reject);
-    });
-    // Awaited below on success; on a failure the run is already rejecting
-    // and this must not surface a second time as unhandled.
-    closed.catch(() => {});
     // `pg_dump` reads the snapshot in its own session while this one counts
     // the rows of the same snapshot; the queries on this client run one
     // after another (a `pg` client does not overlap them).
@@ -1063,25 +1287,27 @@ export async function createDatabaseDump(options) {
       server: await serverVersion(client),
       migration: await latestMigration(client, connection.schema),
     });
-    const [, { counts, server, migration }, pgDump] = await Promise.all([
+    const [, { counts, server, migration }] = await Promise.all([
       runTool(
-        "pg_dump",
+        pgDump.path,
         [
           "--format=custom",
           "--no-password",
           `--snapshot=${snapshot}`,
           "--lock-wait-timeout=120000",
+          `--file=${partialDump}`,
         ],
-        { env: connection.pgEnv, stdout: out, deadline: options.deadline },
+        { env: connection.pgEnv, deadline: options.deadline },
       ),
       facts(),
-      pgDumpVersion(),
     ]);
-    await closed;
     await client.query("COMMIT");
 
     const { sha256, bytes } = await hashFile(partialDump);
-    const entries = await verifyArchive(partialDump);
+    const entries = await verifyArchive(
+      partialDump,
+      join(options.dir, listingFileName(base)),
+    );
     const manifest = buildManifest({
       kind: options.kind,
       file: dumpFileName(base),
@@ -1090,7 +1316,7 @@ export async function createDatabaseDump(options) {
       buildSha: options.buildSha,
       latestMigration: migration,
       server,
-      pgDump,
+      pgDump: pgDump.versionLine,
       archive: { bytes, sha256, entries },
       rowCounts: counts,
       env,
@@ -1450,24 +1676,70 @@ export async function decryptOffhostFile(options) {
   const decipher = createDecipheriv("aes-256-gcm", key, header.iv);
   decipher.setAAD(Buffer.from(`${AAD_PREFIX}${options.objectKey}`, "utf8"));
   decipher.setAuthTag(tag);
+  // The tag is checked in `final()`. Its failure is told apart by where it
+  // was thrown, never by OpenSSL's wording, which differs between Node and
+  // OpenSSL versions ("unable to authenticate data", "bad decrypt", ...).
+  let tagRefused = false;
+  const opener = new Transform({
+    transform(chunk, _encoding, callback) {
+      let out;
+      try {
+        out = decipher.update(chunk);
+      } catch (err) {
+        callback(err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
+      callback(null, out);
+    },
+    flush(callback) {
+      let last;
+      try {
+        last = decipher.final();
+      } catch (cause) {
+        tagRefused = true;
+        callback(
+          cause instanceof Error ? cause : new Error(String(cause), { cause }),
+        );
+        return;
+      }
+      callback(null, last);
+    },
+  });
   try {
     await pipeline(
       createReadStream(options.inPath, {
         start: header.length,
         end: size - TAG_LENGTH - 1,
       }),
-      decipher,
+      opener,
       createGunzip(),
       createWriteStream(options.outPath, { flags: "wx", mode: 0o600 }),
     );
   } catch (err) {
     await rm(options.outPath, { force: true });
+    if (tagRefused) {
+      throw new OffhostTagRefusedError(
+        "the off-host copy does not open with this key under this name (altered, renamed, or written with another key)",
+        { cause: err },
+      );
+    }
     const reason = err instanceof Error ? err.message : String(err);
-    throw new Error(
-      /auth|unable to authenticate/i.test(reason)
-        ? "the off-host copy does not open with this key under this name (altered, renamed, or written with another key)"
-        : `could not open the off-host copy: ${reason}`,
-    );
+    throw new Error(`could not open the off-host copy: ${reason}`, {
+      cause: err,
+    });
+  }
+}
+
+/** An off-host copy whose GCM tag does not verify under the key and name given. */
+export class OffhostTagRefusedError extends Error {
+  /**
+   * @param {string} message
+   * @param {ErrorOptions} [options]
+   */
+  constructor(message, options) {
+    super(message, options);
+    this.name = "OffhostTagRefusedError";
+    this.code = "OFFHOST_TAG_REFUSED";
   }
 }
 

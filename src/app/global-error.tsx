@@ -65,14 +65,17 @@ export default function GlobalError({
       <body
         style={{
           fontFamily: "system-ui, sans-serif",
-          backgroundColor: "#1e1f29",
+          backgroundColor: "#101113",
           color: "#f8f8f2",
           margin: 0,
           // v1.4.27 — `100dvh` follows the dynamic viewport on
           // iOS Safari (URL-bar collapse) so the wrapper still
           // anchors centred when the browser chrome animates in or
           // out. `safe-area-inset-top` keeps the headline out from
-          // under the notch / Dynamic Island.
+          // under the notch / Dynamic Island. The one direct
+          // `env(safe-area-*)` outside globals.css: this boundary replaces
+          // the root layout, so the stylesheet that defines
+          // `--safe-area-top` is not on the page.
           minHeight: "100dvh",
           display: "flex",
           alignItems: "center",
@@ -87,7 +90,7 @@ export default function GlobalError({
             bad-state moment. The root layout has failed by the time
             this fires, so no i18n provider is available; the static
             DE/EN pairing covers the dominant audience without a
-            runtime cost. Copy tightened per the v1.4.43 audit (L1)
+            runtime cost. Copy tightened per the v1.4.43 audit
             to drop the verbose secondary sentence.
           */}
           <h1 style={{ fontSize: 20, marginBottom: 12 }}>
@@ -98,13 +101,13 @@ export default function GlobalError({
           </p>
           <pre
             style={{
-              background: "#282a36",
+              background: "#1a1b1f",
               padding: 12,
               borderRadius: 6,
               fontSize: 12,
               overflow: "auto",
               marginBottom: 16,
-              border: "1px solid #44475a",
+              border: "1px solid #3b3c41",
             }}
           >
             {error.message || "Unknown error"}
@@ -130,7 +133,7 @@ export default function GlobalError({
                 style={{
                   background: "transparent",
                   color: "#f8f8f2",
-                  border: "1px solid #44475a",
+                  border: "1px solid #3b3c41",
                   borderRadius: 6,
                   minHeight: 44,
                   padding: "6px 12px",
@@ -146,8 +149,8 @@ export default function GlobalError({
             <button
               onClick={reset}
               style={{
-                background: "#bd93f9",
-                color: "#282a36",
+                background: "#ebebf5",
+                color: "#101113",
                 border: "none",
                 borderRadius: 6,
                 // v1.4.27 — 44 px minimum height matches the
@@ -167,7 +170,7 @@ export default function GlobalError({
               style={{
                 background: "transparent",
                 color: "#f8f8f2",
-                border: "1px solid #44475a",
+                border: "1px solid #3b3c41",
                 borderRadius: 6,
                 minHeight: 44,
                 padding: "10px 16px",

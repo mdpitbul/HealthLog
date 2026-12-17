@@ -26,7 +26,6 @@ import {
   Info,
   Loader2,
   RefreshCw,
-  X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
@@ -38,17 +37,10 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import {
-  Dialog,
-  DialogClose,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import { formatDateTime } from "@/lib/format";
+import { LogDetailSheet } from "./log-detail-sheet";
 import { SettingsCard } from "@/components/settings/settings-card";
 import { SettingsCardHeader } from "@/components/settings/_card-header";
-import { useTranslations } from "@/lib/i18n/context";
+import { useFormatters, useTranslations } from "@/lib/i18n/context";
 import { queryKeys } from "@/lib/query-keys";
 import type { WideEvent, LogLevel } from "@/lib/logging/types";
 import { apiGet } from "@/lib/api/api-fetch";
@@ -93,7 +85,7 @@ function levelIcon(level: LogLevel) {
 }
 
 export function AppLogPreviewSection() {
-  const { t } = useTranslations();
+  const [{ t }, fmt] = [useTranslations(), useFormatters()];
 
   const [requestId, setRequestId] = useState("");
   const [traceId, setTraceId] = useState("");
@@ -154,7 +146,6 @@ export function AppLogPreviewSection() {
       <SettingsCardHeader
         icon={FileText}
         title={t("admin.section.app-logs.cardTitle")}
-        description={t("admin.section.app-logs.processNote")}
       />
 
       <p className="text-sm">{t("admin.section.app-logs.processDetail")}</p>
@@ -267,11 +258,7 @@ export function AppLogPreviewSection() {
           <Loader2 className="text-muted-foreground h-5 w-5 animate-spin motion-reduce:animate-none" />
         </div>
       ) : events.length === 0 ? (
-        <EmptyState
-          icon={<FileText className="size-6" />}
-          title={t("admin.section.app-logs.empty")}
-          description={t("admin.section.app-logs.emptyDescription")}
-        />
+        <EmptyState variant="plain" title={t("admin.section.app-logs.empty")} />
       ) : (
         // v1.4.27 — keep the table scroll container, but lift the
         // "showing X of Y" summary line out into a sibling `<div>` so
@@ -318,12 +305,12 @@ export function AppLogPreviewSection() {
                       className={`${i % 2 === 0 ? "bg-muted/30" : ""} hover:bg-muted cursor-pointer`}
                       // Pointer convenience only — the row itself is not
                       // keyboard-reachable; the real interactive control is
-                      // the button below (2026-07-17 a11y audit H1).
+                      // the button below.
                       onClick={() => setSelected(event)}
                     >
                       <td className="px-2 py-2">{levelIcon(event.level)}</td>
                       <td className="text-muted-foreground px-2 py-2 text-xs whitespace-nowrap">
-                        {formatDateTime(event.timestamp)}
+                        {fmt.dateTime(event.timestamp)}
                       </td>
                       <td className="px-2 py-2 text-xs">
                         <button
@@ -332,7 +319,7 @@ export function AppLogPreviewSection() {
                           className="focus-visible:ring-ring w-full rounded text-left underline-offset-2 hover:underline focus-visible:ring-2 focus-visible:outline-none"
                           aria-label={t("admin.section.app-logs.viewDetails", {
                             action: actionLabel,
-                            timestamp: formatDateTime(event.timestamp),
+                            timestamp: fmt.dateTime(event.timestamp),
                           })}
                         >
                           {actionLabel}
@@ -369,7 +356,6 @@ export function AppLogPreviewSection() {
                 <Button
                   variant="outline"
                   size="sm"
-                  className="min-h-11 sm:min-h-9"
                   disabled={currentPage <= 1}
                   onClick={() => setPage(Math.max(1, currentPage - 1))}
                 >
@@ -384,7 +370,6 @@ export function AppLogPreviewSection() {
                 <Button
                   variant="outline"
                   size="sm"
-                  className="min-h-11 sm:min-h-9"
                   disabled={currentPage >= lastPage}
                   onClick={() => setPage(Math.min(lastPage, currentPage + 1))}
                 >
@@ -396,40 +381,20 @@ export function AppLogPreviewSection() {
         </>
       )}
 
-      <Dialog
-        open={selected !== null}
-        onOpenChange={(open) => !open && setSelected(null)}
-      >
-        <DialogContent className="max-h-[80vh] max-w-2xl overflow-hidden">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              {selected && levelIcon(selected.level)}
-              <span className="font-mono text-sm">
-                {selected?.action?.name ??
-                  selected?.http?.path ??
-                  t("admin.section.app-logs.eventDetails")}
-              </span>
-            </DialogTitle>
-          </DialogHeader>
-          <div className="overflow-y-auto">
-            {selected && (
-              <pre className="bg-muted text-foreground rounded-md p-3 font-mono text-xs break-words whitespace-pre-wrap">
-                {JSON.stringify(selected, null, 2)}
-              </pre>
-            )}
-          </div>
-          <DialogClose asChild>
-            <Button
-              variant="outline"
-              size="sm"
-              className="absolute top-3 right-3"
-              aria-label={t("admin.section.app-logs.closeDetails")}
-            >
-              <X className="h-4 w-4" />
-            </Button>
-          </DialogClose>
-        </DialogContent>
-      </Dialog>
+      <LogDetailSheet
+        value={selected}
+        onClose={() => setSelected(null)}
+        title={
+          <span className="flex items-center gap-2">
+            {selected && levelIcon(selected.level)}
+            <span className="font-mono text-sm">
+              {selected?.action?.name ??
+                selected?.http?.path ??
+                t("admin.section.app-logs.eventDetails")}
+            </span>
+          </span>
+        }
+      />
     </SettingsCard>
   );
 }

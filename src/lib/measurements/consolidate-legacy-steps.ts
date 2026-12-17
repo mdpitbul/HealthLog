@@ -44,6 +44,7 @@
  * production standalone image strips `tsx`. Modelled on the
  * `rollup-full-backfill` boot-time converging-backfill pattern.
  */
+import { operatorLine } from "@/lib/logging/operator-line";
 import { holdAccountAgainstRestore } from "@/lib/export/restore-lock";
 import type {
   MeasurementSource,
@@ -53,11 +54,7 @@ import { isP2002 as isUniqueConstraintViolation } from "@/lib/prisma-errors";
 import { recomputeBucketsForMeasurement } from "@/lib/rollups/measurement-rollups";
 
 import { dailyStatsExternalId } from "./apple-health-mapping";
-import {
-  bucketRowsByDay,
-  runConsolidation,
-  type DayWriteOutcome,
-} from "./consolidation-base";
+import { runConsolidation, type DayWriteOutcome } from "./consolidation-base";
 import { type PerSampleRow } from "./drain-per-sample-cumulative";
 
 /** HealthLog measurement type that carries step counts. */
@@ -188,21 +185,6 @@ export interface StepConsolidationOptions {
   log?: (line: string) => void;
 }
 
-/**
- * Group legacy step rows into per-day buckets in the user's timezone.
- * Rows already in the daily-stats shape are skipped — they are the
- * canonical total, not a legacy sample. Exposed for unit testing the
- * bucketing semantics without booting Prisma.
- */
-export function bucketLegacyStepRows(
-  rows: readonly PerSampleRow[],
-  tz: string,
-): Map<string, PerSampleRow[]> {
-  // Skip on the BROAD `stats:` prefix so a daily total from ANY provider
-  // (Apple `stats:HK…`, Google / Fitbit `stats:steps:…`) is never bucketed.
-  return bucketRowsByDay(rows, tz, ANY_DAILY_STATS_PREFIX);
-}
-
 /** SUM the values in a per-day legacy bucket. */
 export function sumLegacyStepValues(rows: readonly PerSampleRow[]): number {
   let acc = 0;
@@ -221,7 +203,7 @@ export async function consolidateLegacySteps(
   prismaClient: PrismaClient,
   options: StepConsolidationOptions = {},
 ): Promise<StepConsolidationSummary> {
-  const log = options.log ?? ((line) => console.log(line));
+  const log = options.log ?? operatorLine;
 
   const summary: StepConsolidationSummary = {
     dryRun: options.dryRun ?? false,

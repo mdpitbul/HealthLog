@@ -10,7 +10,10 @@ import {
   selectorNamesAnAccount,
   type ActingCarrier,
 } from "@/lib/auth/acting-carrier";
-import { meterAccountWrite } from "@/lib/auth/write-meter";
+import {
+  meterAccountWrite,
+  type WriteMeterOptions,
+} from "@/lib/auth/write-meter";
 import {
   findActiveGrant,
   grantAllows,
@@ -18,7 +21,7 @@ import {
   touchGrantUsage,
   type GrantNeed,
 } from "@/lib/sharing/grant-access";
-import type { ShareScope } from "@/lib/sharing/scope";
+import { ENTIRE_RECORD, type ShareScope } from "@/lib/sharing/scope";
 import { assertRecordSessionFence } from "@/lib/sharing/record-session-fence";
 import {
   SharingAccessDeniedError,
@@ -81,6 +84,23 @@ export interface RecordAuthContext extends AuthContext {
   readonly grantId: string | null;
 }
 
+/**
+ * What a delegable route declares it does to the record.
+ *
+ * The three grant levels, plus `"guardian"`: this route changes a section
+ * that only the record's own owner or the guardian of a managed profile may
+ * change (#1403, the document vault). It admits a MANAGE grant on a record
+ * carrying the managed-profile marker and nothing else, on every method, so
+ * an adult who granted MANAGE over their own record reaches none of it. The
+ * marker is read from the owner row the resolver loads anyway, for the reason
+ * `requireGuardianAuth` gives: no change to what MANAGE means can widen it.
+ *
+ * It is a need on this resolver rather than a call to `requireGuardianAuth`
+ * because the vault is health data in a section, and the section check, the
+ * Bearer scope option and the frozen per-route lists all live here.
+ */
+export type RecordNeed = GrantNeed | "guardian";
+
 /** What a delegable route may additionally declare about the credentials it takes. */
 export interface RecordAuthOptions {
   /**
@@ -134,7 +154,9 @@ export interface RecordAuthOptions {
  *   method (no event context) counts as a write and is refused, the same
  *   fail-closed posture as the MCP audience guard in `caller.ts`. A route declaring
  *   `"manage"` refuses everything below it regardless of method: the method
- *   can only escalate what the declaration asked for, never satisfy it.
+ *   can only escalate what the declaration asked for, never satisfy it. A
+ *   route declaring `"guardian"` admits only a managed profile's guardian, on
+ *   every method (see {@link RecordNeed}).
  * @param domain v1.37.0 — which section of the record the route touches, or
  *   `"record"` when it reads across sections. Required, and the requirement is
  *   the fail-closed lever: a delegable route without a classification does not
@@ -149,7 +171,7 @@ export interface RecordAuthOptions {
  *   visible decision rather than an omission.
  */
 export async function requireRecordAuth(
-  need: GrantNeed,
+  need: RecordNeed,
   domain: ShareScope,
   options?: RecordAuthOptions,
 ): Promise<RecordAuthContext> {
@@ -213,6 +235,12 @@ export async function requireRecordAuth(
     throw refuseUndeclaredMode(auth, carrier, "misplaced_selector");
   }
 
+  if (need === "guardian") {
+    // Every method alike: the declaration names who may touch the section at
+    // all, so a safe method cannot lower it.
+    return resolveSwitchedRecord(auth, carrier, admitGuardianNeed(domain));
+  }
+
   const method = (getEvent()?.getHttpMethod() ?? "").toUpperCase();
   const readsOnly =
     READ_HTTP_METHODS.has(method) ||
@@ -234,6 +262,27 @@ export async function requireRecordAuth(
 }
 
 /**
+ * The admission for a route declaring `"guardian"` (#1403).
+ *
+ * The one place the record resolver reads the managed-profile marker, kept
+ * out of `requireRecordAuth`'s own body so the structural guard can hold the
+ * other three needs to never reading it: a marker check that drifted into the
+ * read, write or manage path would blur exactly the line it draws. Level
+ * first, then the marker, then the section — the order the other arms keep for
+ * the audit trail. Every refusal is the same bytes on the wire.
+ */
+function admitGuardianNeed(
+  domain: ShareScope,
+): (grant: AccountGrant, owner: SessionUser) => string | null {
+  return (grant, owner) => {
+    if (!grantAllows(grant, "manage")) return "insufficient_access";
+    if (owner.managedProfileAt === null) return "guardian_only";
+    if (!grantCoversDomain(grant, domain)) return "out_of_scope";
+    return null;
+  };
+}
+
+/**
  * The need a non-safe method implies, for a route that declared `need`.
  *
  * A PUT on a route declaring `"read"` needs a write grant, which is what this
@@ -243,6 +292,90 @@ export async function requireRecordAuth(
  */
 function escalate(need: GrantNeed): GrantNeed {
   return need === "manage" ? "manage" : "write";
+}
+
+/**
+ * The default resolver, and the one rule for a managed profile (#1615).
+ *
+ * Without a switch this is the caller's own account, exactly as before. Under
+ * a switch it admits one person: the guardian of a managed profile, holding a
+ * MANAGE grant over the whole record. For them the route serves the profile
+ * as it would serve the profile's owner, because a managed profile has no
+ * login and therefore no owner who could do anything the guardian cannot.
+ * Every other switched caller (an adult's delegate at any level, a scoped
+ * guardian grant, a narrow single-purpose Bearer, a misplaced selector) is
+ * refused with the same `sharing.not_permitted` the route answered before.
+ *
+ * Why the default and not a declaration: the guardian's rights used to be
+ * granted route by route, and each route that nobody had thought about was a
+ * gap a guardian found in the middle of ordinary work (#1403, #1408, #1615).
+ * Making the owner rule the default turns that around. A new route reaches
+ * the guardian unless it opts out through `requireSelfAuth()`, and that opt-out
+ * is a short list with a reason per entry, frozen by
+ * `managed-profile-owner-rule-guard.test.ts`.
+ *
+ * What the guardian reaches is the profile, never more: `user` is the profile,
+ * `actor` is the guardian, and every audit row filed under `user` names the
+ * guardian as the actor (`auditLog` reads it off the request). The adult
+ * delegate's narrower, per-section rights stay where they were, on
+ * `requireRecordAuth`; this function never reads a grant's level below MANAGE
+ * as anything but a refusal.
+ *
+ * The write meter is charged to the ACTING account after admission, so a
+ * refused request costs what it always cost.
+ */
+export async function requireAuth(
+  requiredPermission?: string,
+  options?: WriteMeterOptions,
+): Promise<RecordAuthContext> {
+  const auth = await authenticateCaller(requiredPermission);
+  // Before the carrier, for the reason `requireRecordAuth` gives. A tab that
+  // still believes it is inside a profile while its session is back on the
+  // caller's own record must not write into the wrong one; a request that
+  // claims nothing (an image, a download link, an older client) is served on
+  // the caller's own record as it always was.
+  await assertRecordSessionFence(auth, { unclaimedOnOwnRecord: "pass" });
+  const carrier = await readActingCarrier(auth);
+
+  if (carrier.kind === "none") {
+    await meterAccountWrite(auth.user.id, options);
+    return { ...auth, actor: auth.user, grantId: null };
+  }
+  if (carrier.kind === "misplaced-header") {
+    throw refuseUndeclaredMode(auth, carrier, "misplaced_selector");
+  }
+  if (isScopedCredential(auth)) {
+    throw refuseUndeclaredMode(auth, carrier, "narrow_scope_selector");
+  }
+
+  const resolved = await resolveSwitchedRecord(
+    auth,
+    carrier,
+    admitManagedProfileOwnerRights,
+    // The refusal a non-guardian always got from this resolver: the same
+    // bytes, the same wide event and the same audit rule as before the rule.
+    () => refuseUndeclaredMode(auth, carrier),
+  );
+  await meterAccountWrite(auth.user.id, options);
+  return resolved;
+}
+
+/**
+ * Who holds the owner's rights over a record they are switched into: the
+ * guardian of a managed profile, by a MANAGE grant over the whole record.
+ *
+ * The marker is read off the owner row, for the reason `requireGuardianAuth`
+ * gives: no change to what MANAGE means can widen this. A MANAGE grant from an
+ * adult reaches none of it, because the adult's record carries no marker.
+ */
+function admitManagedProfileOwnerRights(
+  grant: AccountGrant,
+  owner: SessionUser,
+): string | null {
+  if (!grantAllows(grant, "manage")) return "insufficient_access";
+  if (owner.managedProfileAt === null) return "guardian_only";
+  if (!grantCoversDomain(grant, ENTIRE_RECORD)) return "out_of_scope";
+  return null;
 }
 
 /**
@@ -316,9 +449,11 @@ async function resolveSwitchedRecord(
   auth: AuthContext,
   carrier: Extract<ActingCarrier, { accountId: string }>,
   admit: (grant: AccountGrant, owner: SessionUser) => string | null,
+  refuse?: (reason: string) => Error,
 ): Promise<RecordAuthContext> {
   /** Every refusal below is this one error, with the reason kept off the wire. */
-  const denied = (reason: string): SharingAccessDeniedError => {
+  const denied = (reason: string): Error => {
+    if (refuse) return refuse(reason);
     annotate({ meta: { sharing_refusal: reason } });
     auditRefusal(auth, carrier, reason);
     return new SharingAccessDeniedError();

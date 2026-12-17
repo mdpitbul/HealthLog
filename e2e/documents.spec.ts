@@ -26,6 +26,7 @@ import {
   ensureVaultFixture,
   seedNamespaceDocs,
   vaultFixtureIds,
+  openDocumentMenu,
 } from "./setup/vault-fixture";
 
 // The vault on an account of its own (`E2E_VAULT`): its layout is account
@@ -60,6 +61,39 @@ function openButton(page: Page, title: string) {
 /** The card checkbox for a document titled `title`. */
 function selectBox(page: Page, title: string) {
   return page.getByRole("checkbox", { name: `Select ${title}` }).first();
+}
+
+/**
+ * A success toast, addressed by its type rather than its copy. Count strings
+ * are ICU plurals whose wording belongs to the bundle, and a literal here has
+ * gone stale more than once.
+ */
+function successToast(page: Page) {
+  return page.locator('[data-sonner-toast][data-type="success"]').first();
+}
+
+/**
+ * Counts the bulk POSTs the page sends and the per-id results that came back
+ * ok. Poll them once the outcome is on screen: the toast shows after every
+ * chunk has answered, and the body reads here settle shortly after.
+ */
+function collectBulkResults(page: Page): { posts: number; ok: number } {
+  const tally = { posts: 0, ok: 0 };
+  page.on("response", async (response) => {
+    const request = response.request();
+    if (
+      request.method() !== "POST" ||
+      new URL(response.url()).pathname !== "/api/documents/inbound/bulk"
+    ) {
+      return;
+    }
+    tally.posts += 1;
+    const body = (await response.json()) as {
+      data: { results: { ok: boolean }[] };
+    };
+    tally.ok += body.data.results.filter((r) => r.ok).length;
+  });
+  return tally;
 }
 
 /** Upload `bytes` through the picker input and return when queued. */
@@ -147,6 +181,16 @@ test.describe("document vault", () => {
   // mocked AI routes below are what the surfaces talk to.
   test.beforeEach(async ({ page }) => {
     await serveAiBlock(page, aiBlockAvailable());
+    // The sheet frames a PDF only where the browser reports an in-page PDF
+    // viewer. Headless Chromium reports none, so the suite stands in for the
+    // desktop browser the preview tests are about; the test for a browser
+    // without a viewer overrides it.
+    await page.addInitScript(() => {
+      Object.defineProperty(Navigator.prototype, "pdfViewerEnabled", {
+        configurable: true,
+        get: () => true,
+      });
+    });
   });
 
   test.use({ storageState: VAULT_STORAGE_STATE_PATH });
@@ -254,9 +298,13 @@ test.describe("document vault", () => {
     await openButton(page, "MRT Knie").click();
     const sheet = page.getByRole("dialog", { name: "MRT Knie" });
     await expect(sheet.locator("iframe")).toBeVisible({ timeout: 5_000 });
-    const open = sheet.locator('[data-slot="document-open-in-tab"]');
     // Enabled once the preview's bytes are in hand.
-    await expect(open).toBeEnabled();
+    await expect(
+      sheet.locator('[data-slot="document-download"]'),
+    ).toBeEnabled();
+    const menu = await openDocumentMenu(page, sheet);
+    const open = menu.locator('[data-slot="document-open-in-tab"]');
+    await expect(open).not.toHaveAttribute("data-disabled");
     if (process.env.E2E_SHOT_DIR) {
       await page.screenshot({
         path: `${process.env.E2E_SHOT_DIR}/open-in-tab-${test.info().project.name}.png`,
@@ -273,6 +321,53 @@ test.describe("document vault", () => {
     expect(opened).toEqual([[previewSrc, "_blank", "noopener"]]);
     // The sheet stays where it was.
     await expect(sheet).toBeVisible();
+  });
+
+  test("the sheet's row values end on one line at 390 px", async ({ page }) => {
+    // ui-standards §20: a text, a select and a date in one group end against
+    // the same glyph slot, so their right edges agree.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`/documents?episode=${KNIE_EPISODE_ID}&view=compact&q=MRT`);
+    await openButton(page, "MRT Knie").click();
+    const group = page
+      .getByRole("dialog", { name: "MRT Knie" })
+      .locator('[data-slot="document-detail-fields"]');
+    const values = group.locator(
+      '[data-slot="row-value-text"], [data-slot="row-value"] input[type="text"]',
+    );
+    await expect(values).toHaveCount(3);
+    const edges = await values.evaluateAll((els) =>
+      els.map((el) => el.getBoundingClientRect().right),
+    );
+    expect(Math.max(...edges) - Math.min(...edges)).toBeLessThanOrEqual(1);
+  });
+
+  test("a browser without a PDF viewer gets the file row, not a frame", async ({
+    page,
+  }) => {
+    // #1403 — Chrome on Android has no in-page PDF viewer; the framed PDF
+    // went down the download path and, on a plain-http origin, painted
+    // Chrome's "This content is blocked" page inside the sheet.
+    await page.addInitScript(() => {
+      Object.defineProperty(Navigator.prototype, "pdfViewerEnabled", {
+        configurable: true,
+        get: () => false,
+      });
+    });
+    await page.goto(`/documents?episode=${KNIE_EPISODE_ID}&view=compact&q=MRT`);
+    await openButton(page, "MRT Knie").click();
+    const sheet = page.getByRole("dialog", { name: "MRT Knie" });
+    await expect(
+      sheet.locator('[data-slot="document-file-row"]'),
+    ).toBeVisible();
+    await expect(sheet.locator("iframe")).toHaveCount(0);
+    await expect(
+      sheet.locator('[data-slot="document-download"]'),
+    ).toBeEnabled();
+    const menu = await openDocumentMenu(page, sheet);
+    await expect(
+      menu.locator('[data-slot="document-open-in-tab"]'),
+    ).toHaveCount(0);
   });
 
   test("doctor flow B: the condition filter reaches the MRT report", async ({
@@ -399,7 +494,11 @@ test.describe("document vault", () => {
       .toBe(MRT_DOC_ID);
 
     const detail = page.getByRole("dialog", { name: "MRT Knie" });
-    await detail.locator('[data-slot="document-chat-open"]').click();
+    await (
+      await openDocumentMenu(page, detail)
+    )
+      .locator('[data-slot="document-chat-open"]')
+      .click();
     const drawer = page.locator('[data-slot="coach-drawer"]');
     await expect(drawer).toBeVisible();
     await expect(detail).not.toBeVisible();
@@ -428,7 +527,11 @@ test.describe("document vault", () => {
 
     await openButton(page, "MRT Knie").click();
     await expect(detail).toBeVisible();
-    await detail.locator('[data-slot="document-chat-open"]').click();
+    await (
+      await openDocumentMenu(page, detail)
+    )
+      .locator('[data-slot="document-chat-open"]')
+      .click();
     await expect(drawer).toBeVisible();
     await page
       .locator('[data-slot="sheet-overlay"]')
@@ -453,7 +556,11 @@ test.describe("document vault", () => {
       .toBe(MRT_DOC_ID);
 
     const detail = page.getByRole("dialog", { name: "MRT Knie" });
-    await detail.locator('[data-slot="document-chat-open"]').click();
+    await (
+      await openDocumentMenu(page, detail)
+    )
+      .locator('[data-slot="document-chat-open"]')
+      .click();
     const drawer = page.locator('[data-slot="coach-drawer"]');
     await expect(drawer).toBeVisible();
     // The drawer being on screen is not the same event as the vault having
@@ -461,11 +568,9 @@ test.describe("document vault", () => {
     // the detail sheet is actually closed with the drawer owning the same
     // document; maximize before that and the close path takes the other branch
     // — `history.back()` — which races the push to `/coach` and lands back on
-    // `/documents` with nothing raised. The sheet's own close control leaves
-    // the tree with the sheet, so its absence is that hand-off, observed.
-    await expect(
-      page.locator('[data-slot="document-detail-close"]'),
-    ).toHaveCount(0);
+    // `/documents` with nothing raised. The sheet leaving the tree is that
+    // hand-off, observed.
+    await expect(detail).toHaveCount(0);
     await drawer.locator('[data-slot="coach-drawer-maximize"]').click();
     await expect.poll(() => new URL(page.url()).pathname).toBe("/coach");
     expect(new URL(page.url()).searchParams.get("doc")).toBe(MRT_DOC_ID);
@@ -482,7 +587,7 @@ test.describe("document vault", () => {
 
   test("the condition page links into the vault and back", async ({ page }) => {
     await page.goto(`/illness/${KNIE_EPISODE_ID}`);
-    const card = page.locator('[data-slot="episode-documents-card"]');
+    const card = page.locator('[data-slot="episode-links-card"]');
     await expect(card).toBeVisible();
     await card.getByRole("link", { name: /MRT Knie/ }).click();
     // Lands on the vault, episode-filtered, with the detail sheet open.
@@ -510,7 +615,11 @@ test.describe("document vault", () => {
     await openButton(page, `${title}.pdf`).click();
     const sheet = page.getByRole("dialog", { name: `${title}.pdf` });
     await expect(sheet).toBeVisible();
-    await sheet.getByRole("button", { name: "Delete" }).click();
+    await (
+      await openDocumentMenu(page, sheet)
+    )
+      .getByRole("menuitem", { name: "Delete" })
+      .click();
     // v1.42 — the sheet's Delete asks first, like every vault delete.
     await page.locator('[data-slot="document-detail-delete-confirm"]').click();
 
@@ -529,6 +638,40 @@ test.describe("document vault", () => {
     await expect(openButton(page, `${title}.pdf`)).not.toBeVisible();
     await undo.click();
     await expect(openButton(page, `${title}.pdf`)).toBeVisible();
+  });
+
+  test("a renamed title says it was saved", async ({ page }, testInfo) => {
+    // #1403 — the sheet saves on commit with no Save button; the status line
+    // is the only thing telling a person that closing loses nothing.
+    const title = `saved-probe-${testInfo.project.name}-${Date.now()}`;
+    await page.goto("/documents");
+    await uploadViaPicker(page, `${title}.pdf`, uniquePdf(title));
+    await page.getByRole("searchbox", { name: "Search documents" }).fill(title);
+    await expect
+      .poll(() => new URL(page.url()).searchParams.get("q"))
+      .toBe(title);
+    await openButton(page, `${title}.pdf`).click();
+    const sheet = page.getByRole("dialog", { name: `${title}.pdf` });
+    await expect(sheet).toBeVisible();
+    await expect(
+      sheet.locator('[data-slot="document-detail-saved"]'),
+    ).toHaveCount(0);
+
+    await sheet
+      .locator(
+        '[data-slot="document-detail-title-row"] [data-slot="list-item-action"]',
+      )
+      .click();
+    const input = page.locator("input#document-title-input");
+    await input.fill(`${title} renamed`);
+    await input.press("Enter");
+
+    // The sheet's accessible name follows the new title, so the renamed
+    // sheet is found by its new name.
+    const renamed = page.getByRole("dialog", { name: `${title} renamed` });
+    await expect(
+      renamed.locator('[data-slot="document-detail-saved"]'),
+    ).toBeVisible();
   });
 
   // ── Bulk flows (desktop-only: shift-click ranges are a pointer flow) ──
@@ -552,11 +695,15 @@ test.describe("document vault", () => {
     await expect(bar).toBeVisible();
     await expect(bar.getByText("50 selected")).toBeVisible();
 
+    const bulkResults = collectBulkResults(page);
     await bar.getByRole("button", { name: "Change type" }).click();
     await page.getByRole("menuitem", { name: "Referral" }).click();
-    await expect(page.getByText("50 document(s) updated")).toBeVisible({
-      timeout: 15_000,
-    });
+    // The outcome is read from the toast's type and the wire, not its copy:
+    // the count string is an ICU plural and its wording is the bundle's.
+    await expect(successToast(page)).toBeVisible({ timeout: 15_000 });
+    await expect.poll(() => bulkResults.posts).toBe(1);
+    await expect.poll(() => bulkResults.ok).toBe(50);
+    await expect(bar).toBeHidden();
 
     // Server state: all 50 now carry the new kind.
     const res = await page.request.get(
@@ -619,23 +766,15 @@ test.describe("document vault", () => {
     await selectBox(page, "bulkchunk 001").click({ modifiers: ["Shift"] });
     await expect(page.getByText("101 selected")).toBeVisible();
 
-    let bulkPosts = 0;
-    page.on("request", (req) => {
-      if (
-        req.method() === "POST" &&
-        req.url().includes("/api/documents/inbound/bulk")
-      ) {
-        bulkPosts += 1;
-      }
-    });
-
+    const bulkResults = collectBulkResults(page);
     const bar = page.locator('[data-slot="document-bulk-bar"]');
     await bar.getByRole("button", { name: "Change type" }).click();
     await page.getByRole("menuitem", { name: "Vaccination" }).click();
-    await expect(page.getByText("101 document(s) updated")).toBeVisible({
-      timeout: 15_000,
-    });
-    expect(bulkPosts).toBe(2);
+    await expect(successToast(page)).toBeVisible({ timeout: 15_000 });
+    // 100 + 1: the client chunks at the route's cap, and every id lands.
+    await expect.poll(() => bulkResults.posts).toBe(2);
+    await expect.poll(() => bulkResults.ok).toBe(101);
+    await expect(bar).toBeHidden();
   });
 
   // ── Keyboard-only doctor flow ──────────────────────────────────────────
@@ -692,7 +831,7 @@ test.describe("document vault", () => {
     // to the dialog after Chromium's PDF viewer grabs it, so Escape works
     // regardless of when the user presses it.
     await expect(dialog.locator("iframe")).toBeVisible();
-    // True grace (C3): Chromium's PDF viewer steals focus from inside the
+    // True grace: Chromium's PDF viewer steals focus from inside the
     // iframe and the sheet hands it back — both moves are invisible to the
     // outer document (activeElement is "the iframe" before AND after the
     // grab), so there is no condition to poll on. The window only needs to
@@ -711,7 +850,7 @@ test.describe("document vault", () => {
     await expect(button).toBeVisible();
 
     await button.dispatchEvent("touchstart");
-    // Not a wait-for-condition sleep (C3): this IS the gesture — the finger
+    // Not a wait-for-condition sleep: this IS the gesture — the finger
     // stays down past the long-press threshold before lifting.
     await page.waitForTimeout(700);
     await button.dispatchEvent("touchend");

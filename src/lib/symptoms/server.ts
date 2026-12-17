@@ -12,12 +12,14 @@ import { decryptFromBytes, encryptToBytes } from "@/lib/ai/coach/bytes-codec";
 import { prisma } from "@/lib/db";
 import { getEvent } from "@/lib/logging/context";
 import type {
+  Prisma,
   SymptomDefinition,
   SymptomEvent,
 } from "@/generated/prisma/client";
 
 import {
   isEpisodeLinkableAt,
+  MAX_SYMPTOM_CORRELATION_CHANNELS,
   type SymptomDefinitionDTO,
   type SymptomEventDTO,
 } from "./shared";
@@ -63,7 +65,7 @@ const EMPTY_RECENT: SymptomRecentSummary = {
 export function toSymptomDefinitionDTO(
   row: Pick<
     SymptomDefinition,
-    "id" | "labelEncrypted" | "icon" | "sortOrder" | "isActive"
+    "id" | "labelEncrypted" | "icon" | "sortOrder" | "isActive" | "code"
   >,
   recent: SymptomRecentSummary = EMPTY_RECENT,
 ): SymptomDefinitionDTO {
@@ -73,6 +75,7 @@ export function toSymptomDefinitionDTO(
     icon: row.icon,
     sortOrder: row.sortOrder,
     isActive: row.isActive,
+    code: row.code,
     recent,
   };
 }
@@ -85,6 +88,9 @@ export function toSymptomEventDTO(row: SymptomEvent): SymptomEventDTO {
     intensity: row.intensity,
     note: decryptSymptomText(row.noteEncrypted, "note"),
     episodeId: row.episodeId,
+    endAt: row.endAt ? row.endAt.toISOString() : null,
+    source: row.source,
+    externalId: row.externalId,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   };
@@ -113,17 +119,18 @@ export async function listSymptomDefinitions(
         icon: true,
         sortOrder: true,
         isActive: true,
+        code: true,
       },
     }),
     prisma.symptomEvent.groupBy({
       by: ["definitionId"],
-      where: { userId, occurredAt: { gte: since, lte: now } },
+      where: { userId, deletedAt: null, occurredAt: { gte: since, lte: now } },
       _count: { _all: true },
       _max: { intensity: true },
     }),
     prisma.symptomEvent.groupBy({
       by: ["definitionId"],
-      where: { userId },
+      where: { userId, deletedAt: null },
       _max: { occurredAt: true },
     }),
   ]);
@@ -156,4 +163,84 @@ export async function isLinkableEpisode(
     select: { onsetAt: true, resolvedAt: true },
   });
   return episode !== null && isEpisodeLinkableAt(episode, occurredAt);
+}
+
+/**
+ * The definitions that hold a slot of `MAX_ACTIVE_SYMPTOM_DEFINITIONS`: the
+ * active ones the person named. A built-in one (`code` set) never does; Apple
+ * Health creates it on demand, and refusing it would drop the sample.
+ */
+export function countCappedSymptomDefinitions(
+  userId: string,
+  db: Prisma.TransactionClient = prisma,
+): Promise<number> {
+  return db.symptomDefinition.count({
+    where: { userId, isActive: true, code: null },
+  });
+}
+
+/**
+ * Hold the account's symptom definitions for the rest of the transaction.
+ *
+ * The cap is a count and a write in two statements; two requests that both
+ * count 29 would otherwise both write and leave 31. Every write that takes a
+ * slot (a create, showing a hidden one again) takes this lock first and
+ * counts under it.
+ */
+export async function lockSymptomDefinitions(
+  tx: Prisma.TransactionClient,
+  userId: string,
+): Promise<void> {
+  await tx.$queryRaw`SELECT 1 AS "locked" FROM (SELECT pg_advisory_xact_lock(hashtextextended(${`symptom-definitions:${userId}`}, 0))) AS lock`;
+}
+
+/**
+ * The place a new definition takes: after every definition the account has,
+ * its own and the built-in ones alike, hidden ones included. The one rule for
+ * a create through the route and for a built-in one Apple Health creates.
+ */
+export async function nextSymptomDefinitionSortOrder(
+  userId: string,
+  db: Prisma.TransactionClient = prisma,
+): Promise<number> {
+  const last = await db.symptomDefinition.aggregate({
+    where: { userId },
+    _max: { sortOrder: true },
+  });
+  return (last._max.sortOrder ?? -1) + 1;
+}
+
+/** One active definition as the correlation pick sees it. */
+export interface CorrelationSymptomCandidate {
+  id: string;
+  createdAt: Date;
+  /** Live occurrences in the analysis window. */
+  eventCount: number;
+  /** The newest of them, or null when there are none. */
+  lastOccurredAt: Date | null;
+}
+
+/**
+ * The definitions that are correlation channels, at most `max` of the
+ * active ones, built-in and own alike: the most logged in the analysis
+ * window first; on a tie the one felt most recently, then the older
+ * definition, then the id, so the same data always yields the same channels.
+ * The chip-row cap no longer bounds the matrix (an account may keep many
+ * more symptoms active than the matrix pairs), so this is where that bound
+ * lives. Pure, so the caller folds it into the read it already makes.
+ */
+export function pickCorrelationSymptoms<T extends CorrelationSymptomCandidate>(
+  active: readonly T[],
+  max: number = MAX_SYMPTOM_CORRELATION_CHANNELS,
+): T[] {
+  return [...active]
+    .sort(
+      (a, b) =>
+        b.eventCount - a.eventCount ||
+        (b.lastOccurredAt?.getTime() ?? -Infinity) -
+          (a.lastOccurredAt?.getTime() ?? -Infinity) ||
+        a.createdAt.getTime() - b.createdAt.getTime() ||
+        (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+    )
+    .slice(0, max);
 }

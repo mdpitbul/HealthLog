@@ -74,6 +74,11 @@ const assessmentDetail = assessmentRow
     items: z.array(z.number().int()).nullable(),
     functionalDifficulty: z.number().int().nullable(),
     itemsUnavailable: z.boolean(),
+    source: z
+      .string()
+      .describe(
+        "Where the administration came from: `WEB` or `IOS` (the in-app questionnaire) or `APPLE_HEALTH` (a PHQ-9 / GAD-7 scored assessment from the measurement batch). An `APPLE_HEALTH` row sent without its answers has `items: null` and `itemsUnavailable: true` because the answers were never shared, not because they failed to decrypt. Decode unknown values leniently.",
+      ),
   })
   .meta({
     id: "MentalHealthAssessmentDetail",
@@ -139,9 +144,28 @@ const assessmentTrend = z
       "v1.44 — the latest total against the previous and the first administration, classified against the instrument's meaningful-change threshold in its own direction. A change below the threshold is `within_threshold`. Server-computed over the whole history, not the page.",
   });
 
+const assessmentListRow = assessmentRow
+  .extend({
+    source: z
+      .string()
+      .describe(
+        "Where the administration came from: `WEB`, `IOS` or `APPLE_HEALTH`, as on the detail read. Decode unknown values leniently.",
+      ),
+    itemsUnavailable: z
+      .boolean()
+      .describe(
+        'The detail read\'s own verdict, without its answers: true when the detail read would answer `items: null`, for a score-only `APPLE_HEALTH` row whose answers were never shared or a row whose answers no longer decrypt. Lets a history say "answers not shared" without a detail read per row.',
+      ),
+  })
+  .meta({
+    id: "MentalHealthAssessmentListRow",
+    description:
+      "One row of the screener history: the administration plus `source` and `itemsUnavailable`. No item answer.",
+  });
+
 const listResponse = z
   .object({
-    assessments: z.array(assessmentRow),
+    assessments: z.array(assessmentListRow),
     trends: z
       .array(assessmentTrend)
       .optional()

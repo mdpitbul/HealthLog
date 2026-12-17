@@ -3,12 +3,14 @@ import { describe, expect, it } from "vitest";
 import {
   buildMarkerCategoryMap,
   filterMarkerRows,
+  labDetailHref,
   labListFiltersToSearch,
-  labReadingDayKey,
+  labListHref,
   parseLabListSearchParams,
   sortMarkerRows,
   type LabListFilters,
 } from "../lab-list-filters";
+import { labReadingDay } from "@/lib/labs/reading-day";
 import type { MarkerRow } from "../lab-list-rows";
 import type { LabOverviewCategoryDto, LabResultDto } from "../types";
 
@@ -197,6 +199,31 @@ describe("filterMarkerRows", () => {
     expect(filterMarkerRows(rows, { status: "below" })).toEqual([row2]);
   });
 
+  it("filters by the newest reading's source", () => {
+    const imported = mockMarkerRow({
+      key: "bm:ah",
+      analyte: "HbA1c",
+      latest: mockReading({ source: "APPLE_HEALTH" }),
+    });
+    expect(
+      filterMarkerRows([...rows, imported], { source: "APPLE_HEALTH" }),
+    ).toEqual([imported]);
+    expect(filterMarkerRows([...rows, imported], { source: "MANUAL" })).toEqual(
+      rows,
+    );
+  });
+
+  it("round-trips the source through the URL and drops a malformed one", () => {
+    const parsed = parseLabListSearchParams(
+      new URLSearchParams("source=APPLE_HEALTH"),
+    );
+    expect(parsed.source).toBe("APPLE_HEALTH");
+    expect(labListFiltersToSearch(parsed)).toBe("source=APPLE_HEALTH");
+    expect(
+      parseLabListSearchParams(new URLSearchParams("source=<b>")).source,
+    ).toBeUndefined();
+  });
+
   it("filters by category using categoryOf lookup", () => {
     const categoryOf = (key: string) =>
       key === "bm:1" || key === "bm:2" ? "iron_panel" : "lipid_panel";
@@ -223,7 +250,7 @@ describe("filterMarkerRows", () => {
     ).toEqual([row1, row2]);
   });
 
-  it("matches local day bounds using labReadingDayKey (handling timezone shifts)", () => {
+  it("matches local day bounds using labReadingDay (handling timezone shifts)", () => {
     // 2026-08-31T22:30:00.000Z in UTC is 2026-08-31.
     // In Europe/Warsaw (UTC+2 in summer / CEST), it is 2026-09-01 00:30.
     // In America/New_York (UTC-4 in summer / EDT), it is 2026-08-31 18:30.
@@ -235,9 +262,9 @@ describe("filterMarkerRows", () => {
     });
 
     const dayKeyWarsaw = (takenAt: string) =>
-      labReadingDayKey(takenAt, "Europe/Warsaw");
+      labReadingDay(takenAt, "Europe/Warsaw");
     const dayKeyNy = (takenAt: string) =>
-      labReadingDayKey(takenAt, "America/New_York");
+      labReadingDay(takenAt, "America/New_York");
 
     // Warsaw (local date 2026-09-01): matches from 2026-09-01, excluded by to 2026-08-31
     expect(
@@ -308,46 +335,6 @@ describe("sortMarkerRows", () => {
   });
 });
 
-describe("labReadingDayKey", () => {
-  it("keeps noon UTC anchors on their stated date across all timezones", () => {
-    const noonInstant = "2026-09-01T12:00:00.000Z";
-    expect(labReadingDayKey(noonInstant, "UTC")).toBe("2026-09-01");
-    expect(labReadingDayKey(noonInstant, "America/New_York")).toBe(
-      "2026-09-01",
-    );
-    expect(labReadingDayKey(noonInstant, "Pacific/Kiritimati")).toBe(
-      "2026-09-01",
-    );
-  });
-
-  it("documents exact-noon date-anchor ambiguity vs true instant timestamps", () => {
-    // Because the data model does not have an explicit `dateOnly` boolean flag,
-    // exact 12:00:00.000Z is treated as a date anchor by convention to align with
-    // `useLabDate` / `date-only.ts`. In Pacific/Kiritimati (UTC+14), 12:00 UTC would be
-    // 02:00 on the NEXT calendar day if treated as an instant; but as an anchor it stays 2026-09-01.
-    const noonAnchor = "2026-09-01T12:00:00.000Z";
-    expect(labReadingDayKey(noonAnchor, "Pacific/Kiritimati")).toBe(
-      "2026-09-01",
-    );
-
-    // Any non-noon instant (even 1 second off noon) is recognized as a true instant with time
-    // and correctly shifts to the local date in the user's timezone:
-    const nonNoonInstant = "2026-09-01T12:00:01.000Z";
-    expect(labReadingDayKey(nonNoonInstant, "Pacific/Kiritimati")).toBe(
-      "2026-09-02",
-    );
-    expect(labReadingDayKey(nonNoonInstant, "UTC")).toBe("2026-09-01");
-  });
-
-  it("formats timestamps with times in the user's timezone", () => {
-    // 2026-09-01 00:30 UTC+2 (Warsaw) = 2026-08-31 22:30 UTC
-    const eveningUtc = "2026-08-31T22:30:00.000Z";
-    expect(labReadingDayKey(eveningUtc, "UTC")).toBe("2026-08-31");
-    expect(labReadingDayKey(eveningUtc, "Europe/Warsaw")).toBe("2026-09-01");
-    expect(labReadingDayKey(eveningUtc, "America/New_York")).toBe("2026-08-31");
-  });
-});
-
 describe("buildMarkerCategoryMap", () => {
   it("builds map from categories", () => {
     const categories: LabOverviewCategoryDto[] = [
@@ -371,5 +358,35 @@ describe("buildMarkerCategoryMap", () => {
     expect(map.get("bm:2")).toBe("cat1");
     expect(map.get("bm:3")).toBe("cat2");
     expect(map.get("bm:4")).toBeUndefined();
+  });
+});
+
+describe("the round trip through a biomarker detail (#1116)", () => {
+  it("carries the list's filters to the detail and back", () => {
+    const search = labListFiltersToSearch({
+      status: "abnormal",
+      category: "cat_iron",
+      fromDay: "2026-01-01",
+    });
+    const href = labDetailHref("bm-1", search);
+    expect(href).toBe(
+      "/labs/bm-1?list=status%3Dabnormal%26category%3Dcat_iron%26from%3D2026-01-01",
+    );
+    const list = new URL(href, "http://x").searchParams.get("list");
+    expect(labListHref(list)).toBe(
+      "/labs?status=abnormal&category=cat_iron&from=2026-01-01",
+    );
+  });
+
+  it("keeps the detail link bare when the list is unfiltered", () => {
+    expect(labDetailHref("bm-1", "")).toBe("/labs/bm-1");
+    expect(labListHref(null)).toBe("/labs");
+  });
+
+  it("lets nothing but the list's own facets ride along", () => {
+    expect(labListHref("next=https://evil.example&status=nonsense")).toBe(
+      "/labs",
+    );
+    expect(labListHref("q=ferr&redirect=//evil")).toBe("/labs?q=ferr");
   });
 });

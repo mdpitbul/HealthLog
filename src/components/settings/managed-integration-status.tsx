@@ -44,7 +44,6 @@ interface ManagedIntegrationStatusResponse {
 const INTEGRATION_DISPLAY_NAMES = {
   withings: "Withings",
   whoop: "WHOOP",
-  fitbit: "Fitbit",
   nightscout: "Nightscout",
   polar: "Polar",
   oura: "Oura",
@@ -207,7 +206,6 @@ export function ManagedIntegrationStatus() {
         <Button
           type="button"
           size="sm"
-          className="min-h-11 sm:min-h-9"
           onClick={() => connect.mutate(provider)}
           disabled={pending}
           aria-busy={pending || undefined}
@@ -235,7 +233,6 @@ export function ManagedIntegrationStatus() {
         icon={Plug}
         id="managed-integration-status-title"
         title={t("settings.sections.integrations.title")}
-        subtitle={t("settings.sharedRecord.integrationStatusDescription")}
       />
       <p className="text-sm" data-slot="managed-integration-target">
         {t("settings.sharedRecord.integrationStatusDetail", {

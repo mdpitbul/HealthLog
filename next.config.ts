@@ -90,9 +90,10 @@ const nextConfig: NextConfig = {
   // store personal data), still forces revalidation on every
   // navigation so session swaps detect on the wire, and is
   // bfcache-eligible — back/forward navigation restores the page
-  // from memory instead of paying a full reload. See
-  // `src/lib/http/cache-headers.ts` for the typed constant reused by
-  // route handlers that opt into the same posture.
+  // from memory instead of paying a full reload. A page rendered for a
+  // session is still answered `private, no-store`: the proxy overrides
+  // this value there (`src/lib/http/page-cache-headers.ts`), and every API
+  // response defaults to it in `apiHandler`.
   // v1.8.0 — the routed Insights sub-pages migrated from German to
   // English slugs (`/insights/blutdruck` → `/insights/blood-pressure`,
   // …). Every legacy German URL 301-redirects to its English target so
@@ -164,6 +165,14 @@ const nextConfig: NextConfig = {
       // v1.18.1 — Sources is a standalone `/settings/sources` route again
       // (split back out of the Integrations sub-tabs), so the v1.18.0 redirect
       // to `/settings/integrations` was dropped.
+      // The per-channel matrix was a page of its own beside
+      // Settings > Notifications under the same name; it is now that page's
+      // last group. Bookmarks and installed PWAs keep resolving.
+      {
+        source: "/notifications",
+        destination: "/settings/notifications#per-channel",
+        permanent: true,
+      },
       // v1.18.0 — the standalone "Erinnerungen" hub at
       // `/settings/reminders` was a link-only page that duplicated the
       // canonical editors. Reminder TYPES now live in Notifications, each
@@ -254,18 +263,30 @@ const nextConfig: NextConfig = {
         permanent: true,
       },
       // v1.22.0 — the preventive-care surface moved from the German slug
-      // `/vorsorge` to the English `/checkups` (the feature reads "Checkups"
-      // in every non-German locale now). 301-redirect so bookmarks, the PWA's
-      // cached navigation, and any push deep-link keep resolving. The
-      // persisted internal id stays `vorsorge`; only the URL changes.
+      // `/vorsorge` to the English `/checkups`; it was then renamed Care and
+      // moved to `/care`. Every older address goes straight to the new one
+      // in one hop, query string kept (Next.js carries it over), so bookmarks,
+      // the PWA's cached navigation and every push notification already sitting
+      // on a phone keep resolving. `permanent` answers 308. The persisted
+      // internal id stays `vorsorge`; only the URL changes.
       {
         source: "/vorsorge",
-        destination: "/checkups",
+        destination: "/care",
         permanent: true,
       },
       {
         source: "/vorsorge/:path*",
-        destination: "/checkups/:path*",
+        destination: "/care/:path*",
+        permanent: true,
+      },
+      {
+        source: "/checkups",
+        destination: "/care",
+        permanent: true,
+      },
+      {
+        source: "/checkups/:path*",
+        destination: "/care/:path*",
         permanent: true,
       },
     ];
@@ -282,6 +303,22 @@ const nextConfig: NextConfig = {
           {
             key: "Cache-Control",
             value: "private, max-age=0, must-revalidate",
+          },
+        ],
+      },
+      // The message catalog boot script. Its `?v=` is the catalogs' content
+      // hash (`catalogVersion` above), so a versioned URL never changes and
+      // may be kept for good; the rule above made every cold load without a
+      // service worker revalidate the largest file of the page. Listed after
+      // it, so this value wins for these URLs. A bare URL keeps the rule
+      // above.
+      {
+        source: "/i18n/:file*",
+        has: [{ type: "query", key: "v" }],
+        headers: [
+          {
+            key: "Cache-Control",
+            value: "public, max-age=31536000, immutable",
           },
         ],
       },
@@ -303,6 +340,12 @@ const nextConfig: NextConfig = {
     // still ships pdfjs's wasm decoders.
     "pdfjs-dist",
     "@napi-rs/canvas",
+    // The activity FIT decoder (`src/lib/fit/parse.ts`) runs from its own
+    // published files, pinned exactly in package.json, rather than a copy
+    // the bundler rewrote: what the golden tests decode is what the image
+    // decodes. The tracer copies it into the standalone output, and the
+    // Dockerfile asserts the alias the server imports it through.
+    "fit-file-parser",
   ],
   // v1.4.25 — `src/lib/ai/prompts/safety-contracts.ts` reads its
   // sibling YAML files at runtime via `__dirname + readFileSync`. The
@@ -321,9 +364,16 @@ const nextConfig: NextConfig = {
       "./src/lib/documents/pdf-child.mjs",
       "./src/lib/documents/pdf-engine.mjs",
       "./src/lib/documents/image-engine.mjs",
+      // The child's OCR engine for scanned pages. tesseract.js itself is
+      // not traced: the Dockerfile copies the tree
+      // `scripts/stage-ocr-runtime.mjs` stages.
+      "./src/lib/documents/ocr-engine.mjs",
       // The doctor-report PDF embeds its fonts, read from disk by a path the
       // tracer cannot follow (`src/lib/doctor-report-pdf/fonts.ts`).
       "./src/lib/doctor-report-pdf/fonts/**",
+      // The Wallet pass images, read from disk the same way
+      // (`src/lib/emergency-card/wallet-pass/assets.ts`).
+      "./src/lib/emergency-card/wallet-pass/assets/*.png",
       // Document AI local text extraction and rasterization both run the
       // app's one pdfjs-dist (`src/lib/documents/pdfjs.ts`) server-side; the
       // text read is the provider-free fallback that keeps content search

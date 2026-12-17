@@ -20,7 +20,11 @@ import {
 } from "@/lib/dashboard/bands";
 import type { DashboardLayout } from "@/lib/dashboard-layout";
 import { resolveGlucoseUnit } from "@/lib/glucose";
-import { useFormatters, useTranslations } from "@/lib/i18n/context";
+import {
+  useDisplayTimezone,
+  useFormatters,
+  useTranslations,
+} from "@/lib/i18n/context";
 import type { TrendDirectionSentiment } from "@/lib/insights/trend-sentiment";
 import { toProfileSex } from "@/lib/profile/sex";
 import {
@@ -29,6 +33,7 @@ import {
 } from "@/lib/targets/weight-trend";
 
 import type { DashboardData } from "./use-dashboard-data";
+import { seriesColorsFor } from "@/components/measurements/measurement-type-colors";
 
 /**
  * The resolved bands in the shape the tiles and charts draw them: weight in
@@ -64,24 +69,29 @@ function bandsForDisplay(
         }))
       : weightBands;
   const bpTargets = bands.bpTargets;
+  // The zones take their series' colours, so a zone and its line agree.
+  const [sysColor, diaColor] = seriesColorsFor([
+    "BLOOD_PRESSURE_SYS",
+    "BLOOD_PRESSURE_DIA",
+  ]);
   const bpTargetZones = bpTargets
     ? [
         {
           min: bpTargets.sysLow,
           max: bpTargets.sysHigh,
-          color: "var(--chart-3)",
+          color: sysColor,
           opacity: 0.21,
           label: t("charts.systolic"),
-          textColor: "var(--chart-3)",
+          textColor: sysColor,
           lineOpacity: 0.24,
         },
         {
           min: bpTargets.diaLow,
           max: bpTargets.diaHigh,
-          color: "var(--chart-4)",
+          color: diaColor,
           opacity: 0.21,
           label: t("charts.diastolic"),
-          textColor: "var(--chart-4)",
+          textColor: diaColor,
           lineOpacity: 0.24,
         },
       ]
@@ -191,6 +201,7 @@ export function useDashboardTileContext({
   // waits for the snapshot's, which resolve against the record. Keyed on the
   // `user` identity so the React Compiler can preserve the memo.
   const inSharedRecord = user?.accountAccess?.active != null;
+  const displayTimezone = useDisplayTimezone();
   const clientBandProfile = useMemo(
     () =>
       viewerBandProfile(
@@ -199,10 +210,11 @@ export function useDashboardTileContext({
           gender: toProfileSex(user?.gender),
           heightCm: user?.heightCm ?? null,
           thresholdsJson: null,
+          timezone: displayTimezone,
         },
         inSharedRecord,
       ),
-    [user, inSharedRecord],
+    [user, inSharedRecord, displayTimezone],
   );
   const clientBands = useMemo(
     () => buildDashboardBands(clientBandProfile),
@@ -253,6 +265,12 @@ export function useDashboardTileContext({
     isTileVisible,
     widgetOrder,
     directionOf,
+    // The one-row order (pinned, then the tiles with something to say, then
+    // the rest), resolved on the server; saving the layout refetches it.
+    tileOrder: snapshot?.tiles.order,
+    // Where each ranged tile's means sit against its band, placed on the
+    // server; until the snapshot lands the lines render uncoloured.
+    tileComparison: snapshot?.tiles.comparison,
     weightTrend,
     ...bandsForDisplay(bands, unitDisplay, t),
     displayGlucoseUnit,

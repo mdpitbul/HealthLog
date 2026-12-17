@@ -6,7 +6,7 @@
 
 import { useRef, useState, type FormEvent } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Loader2, Save } from "lucide-react";
+import { Loader2 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { SettingsCardActions } from "@/components/settings/_card-actions";
@@ -16,6 +16,7 @@ import { NativeSelect } from "@/components/ui/native-select";
 import { PasswordInput } from "@/components/ui/password-input";
 import { apiPatch } from "@/lib/api/api-fetch";
 import { localizedApiError } from "@/lib/api/localized-error";
+import { CONFIRMS_INLINE } from "@/lib/api/mutation-feedback";
 import { useTranslations } from "@/lib/i18n/context";
 import { aiInputDependentKeys, invalidateKeys } from "@/lib/query-keys";
 
@@ -49,23 +50,27 @@ export function LocalProviderForm({
 
   const seededKey =
     userProvider != null
-      ? `${userProvider.provider ?? ""}|${userProvider.model ?? ""}|${userProvider.baseUrl ?? ""}|${userProvider.localReasoningEffort ?? ""}`
+      ? `${userProvider.localModel ?? ""}|${userProvider.baseUrl ?? ""}|${userProvider.localReasoningEffort ?? ""}`
       : null;
   const [previousSeed, setPreviousSeed] = useState<string | null>(null);
   if (seededKey && seededKey !== previousSeed) {
     setPreviousSeed(seededKey);
-    // Stored on the chain entry, so it seeds whichever provider is selected.
+    // #1417 — Local's base URL and model are its own, so the card shows
+    // what is saved for Local whichever provider is selected. It used to
+    // fill them only while Local was selected, and a Save on the blank card
+    // then cleared them.
     setReasoning(userProvider?.localReasoningEffort ?? null);
-    if (userProvider?.provider === "LOCAL") {
-      setBaseUrl(userProvider.baseUrl ?? "");
-      const saved = userProvider.model ?? "";
-      if (saved && (LOCAL_MODEL_PRESETS as readonly string[]).includes(saved)) {
-        setModelChoice(saved);
-        setCustomModel("");
-      } else if (saved) {
-        setModelChoice(CUSTOM_MODEL_SENTINEL);
-        setCustomModel(saved);
-      }
+    setBaseUrl(userProvider?.baseUrl ?? "");
+    const saved = userProvider?.localModel ?? "";
+    if (saved && (LOCAL_MODEL_PRESETS as readonly string[]).includes(saved)) {
+      setModelChoice(saved);
+      setCustomModel("");
+    } else if (saved) {
+      setModelChoice(CUSTOM_MODEL_SENTINEL);
+      setCustomModel(saved);
+    } else {
+      setModelChoice("");
+      setCustomModel("");
     }
   }
 
@@ -75,9 +80,12 @@ export function LocalProviderForm({
       : modelChoice.trim();
 
   const saveMutation = useMutation({
+    // Confirms in place: the saved line above the action row.
+    meta: CONFIRMS_INLINE,
     mutationFn: async () => {
       const body: Record<string, unknown> = {
         provider: uiToLegacyProviderEnum("local"),
+        // With `provider: LOCAL`, `model` is Local's own model.
         baseUrl: baseUrl.trim() || null,
         model: effectiveModel || null,
         localReasoningEffort: reasoning,
@@ -114,13 +122,6 @@ export function LocalProviderForm({
       onSubmit={submit}
       noValidate
     >
-      {/* v1.28.28 (#470) — name the gateway path explicitly. The Local
-          provider is the ONE user-level custom-URL provider, so it is also
-          the documented way to reach LiteLLM / OpenRouter / vLLM and any
-          other OpenAI-compatible endpoint — not just an on-host model. */}
-      <p className="text-muted-foreground text-xs">
-        {t("settings.ai.localDescription")}
-      </p>
       <div>
         <Label htmlFor="ai-local-base-url">
           {t("settings.ai.baseUrlLabel")}
@@ -135,15 +136,19 @@ export function LocalProviderForm({
       </div>
       <div>
         <Label htmlFor="ai-local-key">{t("settings.ai.localKeyLabel")}</Label>
-        <PasswordInput
-          id="ai-local-key"
-          value={apiKey}
-          onChange={(e) => setApiKey(e.target.value)}
-          placeholder={
-            userProvider?.hasLocalKey ? t("settings.ai.savedShort") : ""
-          }
-          className="mt-1"
-        />
+        <div className="mt-1 flex items-center gap-2 [&>div]:min-w-0 [&>div]:flex-1">
+          <PasswordInput
+            id="ai-local-key"
+            value={apiKey}
+            onChange={(e) => setApiKey(e.target.value)}
+            placeholder={
+              userProvider?.hasLocalKey ? t("settings.ai.savedShort") : ""
+            }
+          />
+          {userProvider?.hasLocalKey ? (
+            <RemoveSavedKeyButton field="localKey" />
+          ) : null}
+        </div>
       </div>
       <div>
         <Label htmlFor="ai-local-model">{t("settings.ai.modelLabel")}</Label>
@@ -191,19 +196,15 @@ export function LocalProviderForm({
       )}
 
       <SettingsCardActions>
-        {userProvider?.hasLocalKey && <RemoveSavedKeyButton field="localKey" />}
         <Button
           type="submit"
           size="sm"
-          className="min-h-11 sm:min-h-9"
           aria-busy={saveMutation.isPending || undefined}
           disabled={saveMutation.isPending}
         >
           {saveMutation.isPending ? (
             <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" />
-          ) : (
-            <Save className="h-4 w-4" />
-          )}
+          ) : null}
           {t("settings.ai.saveCta")}
         </Button>
       </SettingsCardActions>

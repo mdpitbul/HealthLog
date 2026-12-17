@@ -1,8 +1,11 @@
 "use client";
 
+import { WORKOUTS_HREF } from "@/lib/links/pages";
 import { useState } from "react";
+import Link from "next/link";
 import {
   Activity,
+  BrainCircuit,
   Flag,
   Footprints,
   Pill,
@@ -22,6 +25,11 @@ import {
   SymptomEntryForm,
 } from "@/components/dashboard/quick-entry-forms.lazy";
 import { LifeEventForm } from "@/components/timeline/life-event-form.lazy";
+import {
+  MEASUREMENT_TYPES,
+  measurementFormTypes,
+} from "@/components/measurements/measurement-form-types";
+import { useRecentEntryTypes } from "@/components/measurements/entry/use-entry-recall";
 import { useTranslations } from "@/lib/i18n/context";
 import { isSurfaceVisible, type SurfaceModuleMap } from "@/lib/modules/surface";
 import type { ShareDomain } from "@/lib/sharing/scope";
@@ -29,6 +37,7 @@ import { useAuth } from "@/hooks/use-auth";
 import {
   useRecordCapabilities,
   type RecordCapabilities,
+  holdsOwnerRights,
 } from "@/hooks/use-record-capabilities";
 
 /**
@@ -58,7 +67,13 @@ import {
  */
 
 export type CaptureKind =
-  "measurement" | "medication" | "mood" | "symptom" | "workout" | "lifeEvent";
+  | "measurement"
+  | "medication"
+  | "mood"
+  | "symptom"
+  | "seizure"
+  | "workout"
+  | "lifeEvent";
 
 /**
  * The section each capture surface writes to.
@@ -80,6 +95,8 @@ const CAPTURE_KIND_DOMAIN: Readonly<Record<CaptureKind, ShareDomain | null>> = {
   mood: "mind",
   // A symptom occurrence is an illness-section write, admitted at WRITE.
   symptom: "illness",
+  // A seizure is an illness-section write too (#1368), admitted at WRITE.
+  seizure: "illness",
   // A workout goes through the batch ingest, which resolves the caller:
   // no grant reaches it, so it is offered in one's own record only.
   workout: null,
@@ -94,6 +111,7 @@ export const CAPTURE_KIND_ORDER: ReadonlyArray<CaptureKind> = [
   "medication",
   "mood",
   "symptom",
+  "seizure",
   "workout",
   "lifeEvent",
 ];
@@ -137,77 +155,120 @@ export function admittedCaptureKind(
  * kind the record allows, the gate's default-on contract.
  */
 export function visibleCaptureKinds(
-  caps: Pick<RecordCapabilities, "canWriteDomain" | "inSharedRecord">,
+  caps: Pick<RecordCapabilities, "canWriteDomain" | "inSharedRecord"> &
+    Parameters<typeof holdsOwnerRights>[0],
   kinds: ReadonlyArray<CaptureKind>,
   modules?: SurfaceModuleMap | null,
 ): CaptureKind[] {
   return kinds.filter((kind) => {
     const domain = CAPTURE_KIND_DOMAIN[kind];
+    // A kind outside every section takes the owner rule (#1615).
     const writable =
-      domain === null ? !caps.inSharedRecord : caps.canWriteDomain(domain);
+      domain === null ? holdsOwnerRights(caps) : caps.canWriteDomain(domain);
     return writable && isSurfaceVisible(`capture:${kind}`, modules);
   });
 }
 
-interface CapturePickerProps {
-  /** Whether the picker chooser sheet is open. */
-  open: boolean;
-  /** Open-state setter for the chooser sheet. */
-  onOpenChange: (open: boolean) => void;
-  /**
-   * v1.42 — the day the picker was opened from ("Capture for this day" in the
-   * day view), `YYYY-MM-DD`. Every form starts on it. Omitted, they start now.
-   */
-  defaultDate?: string;
-}
+const OPTION_CLASS =
+  "border-border hover:bg-accent/40 focus-visible:ring-ring/50 flex min-h-14 items-center gap-3 rounded-lg border px-4 py-3 text-left transition-colors focus-visible:ring-2 focus-visible:outline-none";
 
-export function CapturePicker({
-  open,
-  onOpenChange,
-  defaultDate,
-}: CapturePickerProps) {
-  const { t } = useTranslations();
-  const capabilities = useRecordCapabilities();
-  const { user } = useAuth();
-  const offered = visibleCaptureKinds(
-    capabilities,
-    CAPTURE_KIND_ORDER,
-    user?.modules,
-  );
-  const [kind, setKind] = useState<CaptureKind | null>(null);
-  // Re-derived on every render, never latched: the offer can shrink under a
-  // sheet that is already open. See `admittedCaptureKind`.
-  const openKind = admittedCaptureKind(kind, offered);
-  const [footerEl, setFooterEl] = useState<HTMLDivElement | null>(null);
-
-  function chooseKind(next: CaptureKind) {
-    if (!offered.includes(next)) return;
-    // Close the chooser first, then open the form sheet so only one
-    // bottom-sheet is mounted at a time (no stacked backdrops).
-    onOpenChange(false);
-    setKind(next);
-  }
-
-  function closeForm() {
-    setKind(null);
-  }
-
-  function handleFormOpenChange(next: boolean) {
-    if (!next) closeForm();
-  }
-
-  const allOptions: ReadonlyArray<{
+/**
+ * One row of the chooser. A seizure is logged with the diary's timer, which
+ * has to outlive any sheet, so that row opens the diary instead of a form.
+ * A plain function, not a component, so the rows stay in the picker's own
+ * element tree.
+ */
+function captureOption(
+  option: {
     kind: CaptureKind;
     label: string;
     description: string;
     icon: typeof Activity;
-  }> = [
+    /** A quick row for one measurement type, beside the kind's own row. */
+    measurementType?: string;
+  },
+  onChoose: () => void,
+  onLeave: () => void,
+) {
+  const body = (
+    <>
+      <span className="bg-primary/10 text-primary flex h-9 w-9 shrink-0 items-center justify-center rounded-full">
+        <option.icon className="h-5 w-5" aria-hidden="true" />
+      </span>
+      <span className="min-w-0">
+        <span className="block text-sm font-medium">{option.label}</span>
+        <span className="text-muted-foreground block text-xs">
+          {option.description}
+        </span>
+      </span>
+    </>
+  );
+  const testId = option.measurementType
+    ? `capture-picker-measurement-${option.measurementType}`
+    : `capture-picker-${option.kind}`;
+  const key = option.measurementType ?? option.kind;
+  return option.kind === "seizure" ? (
+    <Link
+      key={key}
+      href="/seizures"
+      data-testid={testId}
+      onClick={onLeave}
+      className={OPTION_CLASS}
+    >
+      {body}
+    </Link>
+  ) : (
+    <button
+      key={key}
+      type="button"
+      data-testid={testId}
+      onClick={onChoose}
+      className={OPTION_CLASS}
+    >
+      {body}
+    </button>
+  );
+}
+
+type Translate = ReturnType<typeof useTranslations>["t"];
+
+interface CaptureOptionRow {
+  kind: CaptureKind;
+  label: string;
+  description: string;
+  icon: typeof Activity;
+  measurementType?: string;
+}
+
+/**
+ * Every row the chooser can show, in order: each kind, with the person's
+ * recently logged measurement types as quick rows right under Measurement.
+ */
+function captureOptions(
+  t: Translate,
+  recentTypes: ReadonlyArray<string>,
+): CaptureOptionRow[] {
+  return [
     {
       kind: "measurement",
       label: t("nav.capture.measurement"),
       description: t("nav.capture.measurementDescription"),
       icon: Activity,
     },
+    ...recentTypes.flatMap((type) => {
+      const row = MEASUREMENT_TYPES.find((mt) => mt.value === type);
+      return row
+        ? [
+            {
+              kind: "measurement" as const,
+              label: t(row.labelKey),
+              description: t("nav.capture.recentMeasurementDescription"),
+              icon: Activity,
+              measurementType: type,
+            },
+          ]
+        : [];
+    }),
     {
       kind: "medication",
       label: t("nav.capture.medication"),
@@ -227,6 +288,12 @@ export function CapturePicker({
       icon: Stethoscope,
     },
     {
+      kind: "seizure",
+      label: t("nav.capture.seizure"),
+      description: t("nav.capture.seizureDescription"),
+      icon: BrainCircuit,
+    },
+    {
       kind: "workout",
       label: t("nav.capture.workout"),
       description: t("nav.capture.workoutDescription"),
@@ -239,6 +306,107 @@ export function CapturePicker({
       icon: Flag,
     },
   ];
+}
+
+interface CapturePickerProps {
+  /** Whether the picker chooser sheet is open. */
+  open: boolean;
+  /** Open-state setter for the chooser sheet. */
+  onOpenChange: (open: boolean) => void;
+  /**
+   * v1.42 — the day the picker was opened from ("Capture for this day" in the
+   * day view), `YYYY-MM-DD`. Every form starts on it. Omitted, they start now.
+   */
+  defaultDate?: string;
+  /**
+   * The kind to open straight away, skipping the chooser: the tab bar's plus
+   * on a domain page opens that domain's form (`captureKindForPath`). A kind
+   * the record does not offer falls back to the chooser.
+   */
+  direct?: CaptureKind | null;
+}
+
+/**
+ * The domain pages whose own form the tab bar's plus opens directly (domain
+ * page template, rule 2). Every other page opens the chooser.
+ */
+const CAPTURE_KIND_FOR_PATH: Readonly<Record<string, CaptureKind>> = {
+  [WORKOUTS_HREF]: "workout",
+};
+
+export function captureKindForPath(
+  pathname: string | null | undefined,
+): CaptureKind | null {
+  return pathname ? (CAPTURE_KIND_FOR_PATH[pathname] ?? null) : null;
+}
+
+/**
+ * The line under a capture form's title. The intake sheet says what it
+ * records, as the medications page's own "Log intake" sheet does; the other
+ * forms speak for themselves.
+ */
+export function captureFormDescription(
+  kind: CaptureKind | null,
+  t: (key: string) => string,
+): string | undefined {
+  return kind === "medication"
+    ? t("medications.intakeForm.description")
+    : undefined;
+}
+
+export function CapturePicker({
+  open,
+  onOpenChange,
+  defaultDate,
+  direct = null,
+}: CapturePickerProps) {
+  const { t } = useTranslations();
+  const capabilities = useRecordCapabilities();
+  const { user } = useAuth();
+  const offered = visibleCaptureKinds(
+    capabilities,
+    CAPTURE_KIND_ORDER,
+    user?.modules,
+  );
+  const [kind, setKind] = useState<CaptureKind | null>(null);
+  // The type a quick row opened the measurement form on.
+  const [measurementType, setMeasurementType] = useState<string | undefined>(
+    undefined,
+  );
+  // The two or three types the person logs by hand most recently, each a
+  // row of its own under Measurement, so a morning weight + blood pressure
+  // routine skips the type list.
+  const recentTypes = useRecentEntryTypes(
+    measurementFormTypes(user?.modules).map((mt) => mt.value),
+    open && offered.includes("measurement"),
+  );
+  // Re-derived on every render, never latched: the offer can shrink under a
+  // sheet that is already open. See `admittedCaptureKind`.
+  // Opened from a domain page: that page's form, no chooser. Held while the
+  // picker is open, so it closes with the form.
+  const directKind = open ? admittedCaptureKind(direct, offered) : null;
+  const openKind = admittedCaptureKind(kind, offered) ?? directKind;
+  const [footerEl, setFooterEl] = useState<HTMLDivElement | null>(null);
+
+  function chooseKind(next: CaptureKind, type?: string) {
+    if (!offered.includes(next)) return;
+    setMeasurementType(type);
+    // Close the chooser first, then open the form sheet so only one
+    // bottom-sheet is mounted at a time (no stacked backdrops).
+    onOpenChange(false);
+    setKind(next);
+  }
+
+  function closeForm() {
+    setKind(null);
+    if (directKind !== null) onOpenChange(false);
+  }
+
+  function handleFormOpenChange(next: boolean) {
+    if (!next) closeForm();
+  }
+
+  const allOptions = captureOptions(t, recentTypes);
   const options = allOptions.filter((opt) => offered.includes(opt.kind));
 
   // One title per kind, the same verb phrase the dashboard's add menu
@@ -248,6 +416,8 @@ export function CapturePicker({
     medication: t("dashboard.quickAddMedicationIntake"),
     mood: t("dashboard.quickAddMood"),
     symptom: t("dashboard.quickAddSymptom"),
+    // Never shown: the seizure choice navigates instead of opening a form.
+    seizure: t("nav.capture.seizure"),
     workout: t("dashboard.quickAddWorkout"),
     lifeEvent: t("dashboard.quickAddLifeEvent"),
   };
@@ -261,34 +431,21 @@ export function CapturePicker({
     <>
       {/* The capture-kind chooser. */}
       <ResponsiveSheet
-        open={open}
+        open={open && directKind === null}
         onOpenChange={onOpenChange}
         title={t("nav.capture.title")}
-        description={t("nav.capture.description")}
       >
         <div
           className="grid grid-cols-1 gap-2"
           data-testid="capture-picker-options"
         >
-          {options.map((opt) => (
-            <button
-              key={opt.kind}
-              type="button"
-              data-testid={`capture-picker-${opt.kind}`}
-              onClick={() => chooseKind(opt.kind)}
-              className="border-border hover:bg-accent/40 focus-visible:ring-ring/50 flex min-h-14 items-center gap-3 rounded-lg border px-4 py-3 text-left transition-colors focus-visible:ring-2 focus-visible:outline-none"
-            >
-              <span className="bg-primary/10 text-primary flex h-9 w-9 shrink-0 items-center justify-center rounded-full">
-                <opt.icon className="h-5 w-5" aria-hidden="true" />
-              </span>
-              <span className="min-w-0">
-                <span className="block text-sm font-medium">{opt.label}</span>
-                <span className="text-muted-foreground block text-xs">
-                  {opt.description}
-                </span>
-              </span>
-            </button>
-          ))}
+          {options.map((opt) =>
+            captureOption(
+              opt,
+              () => chooseKind(opt.kind, opt.measurementType),
+              () => onOpenChange(false),
+            ),
+          )}
         </div>
       </ResponsiveSheet>
 
@@ -298,6 +455,7 @@ export function CapturePicker({
         onOpenChange={handleFormOpenChange}
         dirty={sheetBodyHasUnsavedInput}
         title={formTitle}
+        description={captureFormDescription(openKind, t)}
         footer={<div ref={setFooterEl} className="flex w-full" />}
       >
         {openKind === "measurement" && (
@@ -306,6 +464,8 @@ export function CapturePicker({
             onCancel={closeForm}
             footerSlot={footerEl}
             defaultDate={defaultDate}
+            defaultType={measurementType}
+            chain
           />
         )}
         {openKind === "medication" && (

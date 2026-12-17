@@ -15,7 +15,7 @@
  * `bloodPressure`, `pulse`), a delegated key (`cycle`, `coach`), or any
  * unknown key is a 422 — the core measurement engine can never be disabled
  * here, and a value for a delegated module can never land inert in
- * `modulePreferencesJson`. v1.18.1 (D3) — `medications` graduated to a
+ * `modulePreferencesJson`. v1.18.1 — `medications` graduated to a
  * toggleable module, so it IS accepted here now. The delegated modules are
  * managed at their real control (cycle in Account, coach in Settings →
  * Coach); the Modules hub deep-links there rather than offering a dead
@@ -35,12 +35,14 @@ import {
 import { annotate } from "@/lib/logging/context";
 import { auditLog } from "@/lib/auth/audit";
 import { prisma } from "@/lib/db";
+import { withUserRowLock } from "@/lib/user-row-lock";
 import { invalidateUserHealthScore } from "@/lib/cache/invalidate";
 import { checkRateLimit, rateLimitHeaders } from "@/lib/rate-limit";
 import {
   takeBaseToken,
-  guardedUserUpdate,
+  guardedUserDocumentUpdate,
   invalidBaseTokenError,
+  userDocumentToken,
 } from "@/lib/optimistic-lock";
 import { resolveModuleMap, normalisePrefs } from "@/lib/modules/gate";
 import { modulePrefsPatchSchema } from "@/lib/validations/modules";
@@ -56,13 +58,17 @@ export const GET = apiHandler(async () => {
   annotate({ action: { name: "auth.me.modules.get" } });
 
   const modules = await resolveModuleMap(user.id);
-  // v1.32.22 — surface the optimistic-concurrency token. `resolveModuleMap`
-  // returns no row metadata, so read `updatedAt` on its own.
+  // v1.32.22 — surface the optimistic-concurrency token: the module
+  // document's own revision. `resolveModuleMap` returns no row metadata, so
+  // read it on its own.
   const row = await prisma.user.findUnique({
     where: { id: user.id },
-    select: { updatedAt: true },
+    select: { modulePreferencesRevisedAt: true },
   });
-  return apiSuccess({ modules, updatedAt: row?.updatedAt?.toISOString() });
+  return apiSuccess({
+    modules,
+    updatedAt: userDocumentToken(row, "modulePreferences"),
+  });
 });
 
 export const PATCH = apiHandler(async (req: Request) => {
@@ -113,32 +119,41 @@ export const PATCH = apiHandler(async (req: Request) => {
   // row so a previously-corrupted blob can't poison the merge, and the
   // strict schema guarantees `parsed.data` carries only toggleable keys
   // (core domains were rejected at the 422 above).
-  const existing = await prisma.user.findUnique({
-    where: { id: user.id },
-    select: { modulePreferencesJson: true },
-  });
-  const merged: Record<string, boolean> = normalisePrefs(
-    existing?.modulePreferencesJson,
-  );
-  const changed: string[] = [];
-  for (const [key, value] of Object.entries(parsed.data)) {
-    if (value === undefined) continue;
-    merged[key] = value;
-    changed.push(key);
-  }
-
+  //
   // v1.32.22 — guard the write on the client's base token; a stale base
-  // 409s and writes nothing. Tokenless requests keep the unconditional write.
-  const guarded = await guardedUserUpdate({
-    userId: user.id,
-    base,
-    data: { modulePreferencesJson: merged },
-    conflict: {
-      action: "auth.me.modules.conflict",
-      errorCode: "modules_conflict",
-      message: "Module preferences changed since they were loaded",
+  // 409s and writes nothing. Tokenless requests keep the unconditional write,
+  // read and merged under the row lock so two that overlap keep both keys.
+  const changed: string[] = [];
+  const { existing, merged, guarded } = await withUserRowLock(
+    user.id,
+    async (tx) => {
+      const existing = await tx.user.findUnique({
+        where: { id: user.id },
+        select: { modulePreferencesJson: true },
+      });
+      const updates = Object.entries(parsed.data).filter(
+        (entry): entry is [string, boolean] => entry[1] !== undefined,
+      );
+      const merged: Record<string, boolean> = {
+        ...normalisePrefs(existing?.modulePreferencesJson),
+        ...Object.fromEntries(updates),
+      };
+      changed.push(...updates.map(([key]) => key));
+      const guarded = await guardedUserDocumentUpdate({
+        userId: user.id,
+        document: "modulePreferences",
+        base,
+        data: { modulePreferencesJson: merged },
+        conflict: {
+          action: "auth.me.modules.conflict",
+          errorCode: "modules_conflict",
+          message: "Module preferences changed since they were loaded",
+        },
+        client: tx,
+      });
+      return { existing, merged, guarded };
     },
-  });
+  );
   if ("conflict" in guarded) return guarded.conflict;
 
   await recomputeSupplementsIfNutrientsTurnedOn(

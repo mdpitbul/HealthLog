@@ -159,8 +159,6 @@ export const ENCRYPTED_COLUMNS: readonly EncryptedColumn[] = [
   { model: "User", field: "withingsClientSecretEncrypted", kind: "string" },
   { model: "User", field: "whoopClientIdEncrypted", kind: "string" },
   { model: "User", field: "whoopClientSecretEncrypted", kind: "string" },
-  { model: "User", field: "fitbitClientIdEncrypted", kind: "string" },
-  { model: "User", field: "fitbitClientSecretEncrypted", kind: "string" },
   // v1.27.0 — Google Health (Fitbit / Pixel Watch) BYO OAuth client.
   { model: "User", field: "googleHealthClientIdEncrypted", kind: "string" },
   { model: "User", field: "googleHealthClientSecretEncrypted", kind: "string" },
@@ -200,8 +198,6 @@ export const ENCRYPTED_COLUMNS: readonly EncryptedColumn[] = [
   { model: "WithingsConnection", field: "refreshToken", kind: "string" },
   { model: "WhoopConnection", field: "accessToken", kind: "string" },
   { model: "WhoopConnection", field: "refreshToken", kind: "string" },
-  { model: "FitbitConnection", field: "accessToken", kind: "string" },
-  { model: "FitbitConnection", field: "refreshToken", kind: "string" },
   { model: "GoogleHealthConnection", field: "accessToken", kind: "string" },
   { model: "GoogleHealthConnection", field: "refreshToken", kind: "string" },
 
@@ -212,12 +208,59 @@ export const ENCRYPTED_COLUMNS: readonly EncryptedColumn[] = [
     field: "tokenEncrypted",
     kind: "string",
   },
+  // ───── Apple Wallet passes of the emergency card (v1.50) ─────
+  // A WALLET link's raw `hlm_` token (the pass draws its QR code from it on
+  // every update) and a device's pass push token.
+  {
+    model: "EmergencyCardLink",
+    field: "tokenEncrypted",
+    kind: "string",
+  },
+  {
+    model: "WalletPassRegistration",
+    field: "pushTokenEncrypted",
+    kind: "string",
+  },
+  // The WebDAV credentials of the Health Connect folder fetch.
+  {
+    model: "HealthConnectRemoteSource",
+    field: "credentialsEncrypted",
+    kind: "string",
+  },
 
   // ───── AppSettings — operator credentials ─────
   { model: "AppSettings", field: "adminAiKeyEncrypted", kind: "string" },
   {
     model: "AppSettings",
     field: "webPushVapidPrivateKeyEncrypted",
+    kind: "string",
+  },
+  // The push relay: this instance's Ed25519 key at the relay, and the
+  // envelope sender key with the collapse-id secret.
+  {
+    model: "PushRelayRegistration",
+    field: "instanceKeyEncrypted",
+    kind: "string",
+  },
+  {
+    model: "PushRelayRegistration",
+    field: "pendingInstanceKeyEncrypted",
+    kind: "string",
+  },
+  {
+    model: "PushRelayRegistration",
+    field: "previousInstanceKeyEncrypted",
+    kind: "string",
+  },
+  { model: "PushEnvelopeKeys", field: "senderKeyEncrypted", kind: "string" },
+  {
+    model: "PushEnvelopeKeys",
+    field: "nextSenderKeyEncrypted",
+    kind: "string",
+  },
+  {
+    model: "PushEnvelopeKeys",
+    field: "collapseSecretEncrypted",
     kind: "string",
   },
   // Operator-shared central Codex (ChatGPT subscription) OAuth credential — the
@@ -257,6 +300,8 @@ export const ENCRYPTED_COLUMNS: readonly EncryptedColumn[] = [
   // ───── Cycle day-log sensitive payloads (String?) ─────
   { model: "CycleDayLog", field: "sensitiveEncrypted", kind: "string" },
   { model: "CycleDayLog", field: "notesEncrypted", kind: "string" },
+  // The pregnancy state and its days (`src/lib/cycle/pregnancy-store.ts`).
+  { model: "CycleProfile", field: "pregnancyEncrypted", kind: "string" },
 
   // ───── Coach (Bytes columns) ─────
   { model: "CoachMessage", field: "encryptedContent", kind: "bytes" },
@@ -346,6 +391,21 @@ export const ENCRYPTED_COLUMNS: readonly EncryptedColumn[] = [
   // v1.40 — the person's own symptom names and the note on one occurrence.
   { model: "SymptomDefinition", field: "labelEncrypted", kind: "bytes" },
   { model: "SymptomEvent", field: "noteEncrypted", kind: "bytes" },
+  // The seizure diary: the family's name for a type, its
+  // rescue plan, and the free text on one seizure.
+  { model: "SeizureTypeProfile", field: "labelEncrypted", kind: "bytes" },
+  { model: "SeizureTypeProfile", field: "rescuePlanEncrypted", kind: "bytes" },
+  { model: "SeizureEvent", field: "semiologyNoteEncrypted", kind: "bytes" },
+  { model: "SeizureEvent", field: "auraEncrypted", kind: "bytes" },
+  { model: "SeizureEvent", field: "witnessNoteEncrypted", kind: "bytes" },
+  { model: "SeizureEvent", field: "noteEncrypted", kind: "bytes" },
+  // Meal entries (#1116): the food or meal name a tracker wrote.
+  { model: "MealEntry", field: "nameEncrypted", kind: "bytes" },
+  // Imaging exams (#1672): the person's own words about one exam.
+  { model: "ImagingExam", field: "bodyPartEncrypted", kind: "bytes" },
+  { model: "ImagingExam", field: "facilityEncrypted", kind: "bytes" },
+  { model: "ImagingExam", field: "requestingDoctorEncrypted", kind: "bytes" },
+  { model: "ImagingExam", field: "conclusionEncrypted", kind: "bytes" },
   // v1.42 — a life event's title and note, in the person's own words.
   { model: "LifeEvent", field: "titleEncrypted", kind: "bytes" },
   { model: "LifeEvent", field: "noteEncrypted", kind: "bytes" },
@@ -413,6 +473,9 @@ export const ENCRYPTED_COLUMNS: readonly EncryptedColumn[] = [
   // v1.39.1 — where on the body a procedure was done. The side beside it
   // (`laterality`) stays plaintext: a side alone says nothing.
   { model: "Encounter", field: "bodySiteEncrypted", kind: "bytes" },
+  // A treatment series' title and note; its count and window stay plaintext.
+  { model: "TreatmentSeries", field: "titleEncrypted", kind: "bytes" },
+  { model: "TreatmentSeries", field: "noteEncrypted", kind: "bytes" },
   { model: "Practitioner", field: "noteEncrypted", kind: "bytes" },
   // v1.39.4 — the practice's phone number and address. The name and the
   // specialty stay plaintext: the picker searches and sorts on them.
@@ -528,7 +591,7 @@ export const ENCRYPTED_COLUMNS: readonly EncryptedColumn[] = [
   // The normalised extracted text of an indexed document, AES-256-GCM at rest
   // in the `encrypt()`-string-as-UTF-8 Bytes shape. Rotation re-encrypts it AND
   // re-tokenises the sibling blind token array from the decrypted text under the
-  // new active index subkey (P2-D7) — a dedicated block in the rotation script,
+  // new active index subkey — a dedicated block in the rotation script,
   // not the generic Bytes walk. The `search_tokens` array itself is one-way
   // (HMAC) and is not a registry column.
   { model: "DocumentContentIndex", field: "textEncrypted", kind: "bytes" },
@@ -626,6 +689,21 @@ export function encryptedColumnKey(c: EncryptedColumn): string {
 }
 
 /**
+ * Sealed columns of the removed Fitbit integration. Migration 0503 emptied
+ * them, and they stay one release only so the v1.47.6 image keeps reading
+ * user rows during the switchover and after a rollback. Nothing in this
+ * release reads or writes them, the key rotation included; the next minor
+ * release drops them. `encrypted-columns.test.ts` accepts them as accounted
+ * for instead of as a rotation gap.
+ */
+export const RETIRED_ENCRYPTED_COLUMNS: ReadonlySet<string> = new Set([
+  "User.fitbitClientIdEncrypted",
+  "User.fitbitClientSecretEncrypted",
+  "FitbitConnection.accessToken",
+  "FitbitConnection.refreshToken",
+]);
+
+/**
  * The registry models that carry a Prisma `@updatedAt` column. Re-sealing a
  * value under a new key is not an edit, so the rotation carries each row's
  * own `updatedAt` through the write instead of letting Prisma stamp the run
@@ -641,6 +719,7 @@ export const UPDATED_AT_MODELS: ReadonlySet<string> = new Set([
   "CoachPlan",
   "CoachReminder",
   "CycleDayLog",
+  "CycleProfile",
   "DawarichDay",
   "DocumentContentIndex",
   "DocumentSourceConnection",
@@ -651,14 +730,16 @@ export const UPDATED_AT_MODELS: ReadonlySet<string> = new Set([
   "EnvironmentTravelLocation",
   "ExtractedFact",
   "FamilyHistoryEntry",
-  "FitbitConnection",
   "GoogleHealthConnection",
+  "HealthConnectRemoteSource",
   "IllnessDayLog",
   "IllnessEpisode",
   "InboundDocument",
   "InsightNarrative",
   "InsightStatusCache",
+  "ImagingExam",
   "IntegrationStatus",
+  "MealEntry",
   "LabResult",
   "LifeEvent",
   "Measurement",
@@ -669,13 +750,19 @@ export const UPDATED_AT_MODELS: ReadonlySet<string> = new Set([
   "MentalHealthAssessment",
   "MoodContext",
   "MoodEntry",
+  "PushEnvelopeKeys",
+  "PushRelayRegistration",
   "NotificationChannel",
   "Practitioner",
+  "SeizureEvent",
+  "SeizureTypeProfile",
   "SymptomDefinition",
   "SymptomEvent",
+  "TreatmentSeries",
   "User",
   "UserHealthProfile",
   "VaccinationRecord",
+  "WalletPassRegistration",
   "WhoopConnection",
   "WithingsConnection",
 ]);

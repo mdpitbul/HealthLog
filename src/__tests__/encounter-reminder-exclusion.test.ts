@@ -53,7 +53,7 @@ function read(relativePath: string): string {
 const VORSORGE_READ_SITES: ReadonlyArray<{ file: string; surface: string }> = [
   {
     // The list query moved out of the route into the shared read so the
-    // `/checkups` SSR prefetch and `GET /api/measurement-reminders` cannot
+    // `/care` SSR prefetch and `GET /api/measurement-reminders` cannot
     // drift; the exclusion travels with the query.
     file: "src/lib/measurement-reminders/list-read.ts",
     surface: "the reminder list the checkups page and its SSR prefetch render",
@@ -61,6 +61,10 @@ const VORSORGE_READ_SITES: ReadonlyArray<{ file: string; surface: string }> = [
   {
     file: "src/lib/daily/load-digest.ts",
     surface: "the daily digest's due list",
+  },
+  {
+    file: "src/lib/navigation/nav-counts.ts",
+    surface: "the navigation's check-up count",
   },
   {
     file: "src/lib/insights/feature-blocks.ts",
@@ -208,7 +212,7 @@ describe("an appointment reminder is not addressable by id", () => {
 
 describe("appointment reminders are excluded from every Vorsorge read", () => {
   it("names a read set that is not empty (no vacuous pass)", () => {
-    expect(VORSORGE_READ_SITES.length).toBe(4);
+    expect(VORSORGE_READ_SITES.length).toBe(5);
   });
 
   for (const { file, surface } of VORSORGE_READ_SITES) {

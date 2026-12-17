@@ -49,7 +49,7 @@ describe("target section builders", () => {
       }),
     ).toEqual({
       type: "SLEEP_DURATION",
-      label: "Sleep duration",
+      label: "serverText.targetLabels.sleepDuration",
       current: null,
       average30: null,
       trend: null,
@@ -82,14 +82,13 @@ describe("target section builders", () => {
   it("keeps mood hidden below the three-entry threshold", () => {
     expect(
       buildMoodTargets({
-        moodRollups: [
+        moodDays: [
           {
             bucketStart: NOW,
             count: 2,
             mean: 4,
           },
         ],
-        recentRawMood: null,
         latestMoodEntry: { score: 4, moodLoggedAt: NOW },
         timezone: TZ,
         now: NOW,

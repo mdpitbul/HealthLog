@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
- * v1.29.x (S7) — the shared fenced turn pipeline (design §3, adversarial tests
+ * v1.29.x — the shared fenced turn pipeline (design §3, adversarial tests
  * 12, 14, 16, 17, 18, 19). Pins: the capability re-check at the wire (the
  * document pick answers `documentAi`, each extra capability the entry point
  * names is asked for the same provider; any refusal means zero egress and no
@@ -248,4 +248,36 @@ describe("loadFencedDocuments — owner-scoped, fail-closed", () => {
     expect(out.ok).toBe(false);
     if (!out.ok) expect(out.unavailableDocId).toBe("gone");
   });
+});
+
+describe("streamFencedReply — assistant reply language instruction", () => {
+  it.each([
+    ["pl", "Polish"],
+    ["fr", "French"],
+    ["pt-BR", "Brazilian Portuguese"],
+    ["de", "German"],
+  ] as const)(
+    "names %s as %s in the reply directive under the English contract",
+    async (locale, languageName) => {
+      await drain(
+        await streamFencedReply({
+          ...baseArgs,
+          locale,
+          contractLocale: "en",
+          docs: [doc(`doc-${locale}`, "document text")],
+        }),
+      );
+      const call = vi.mocked(runStreamingRawCompletionWithFallback).mock
+        .calls[0][0];
+      const userPrompt = (call.params.messages[0] as { content: string })
+        .content;
+      expect(userPrompt).toContain(
+        `Reply now as the assistant, grounded ONLY in the documents above, in ${languageName}.`,
+      );
+      // The contract language stays independent of the reply language.
+      expect(call.params.system).toContain(
+        "GROUND EVERY ANSWER IN THE FENCED DOCUMENTS.",
+      );
+    },
+  );
 });

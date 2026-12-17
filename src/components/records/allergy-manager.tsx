@@ -94,7 +94,7 @@ export function AllergyManager({
       row.reaction,
     ]
       .filter(Boolean)
-      .join(" · ");
+      .join(", ");
     return (
       <li
         key={row.id}
@@ -173,7 +173,6 @@ export function AllergyManager({
         <EmptyState
           icon={<ShieldAlert className="size-6" />}
           title={t("records.allergies.emptyTitle")}
-          description={t("records.allergies.emptyDescription")}
           action={
             <Button onClick={openNew}>{t("records.allergies.addFirst")}</Button>
           }
@@ -201,7 +200,7 @@ export function AllergyManager({
             ? t("records.allergies.editTitle")
             : t("records.allergies.addTitle")
         }
-        description={t("records.allergies.formDescription")}
+        note={t("records.allergies.formDescription")}
         footer={
           <div
             ref={setFormFooterEl}

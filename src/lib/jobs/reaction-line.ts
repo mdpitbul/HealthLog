@@ -41,6 +41,7 @@ import { withBackgroundEvent } from "@/lib/logging/background";
 import { resolveProviderChain } from "@/lib/ai/provider";
 import { aiEgressRefusal } from "@/lib/ai/capabilities/egress";
 import { aiCapabilityForJob } from "@/lib/ai/capabilities/gate";
+import { trackAiJob } from "@/lib/ai/job-failure/report";
 import {
   buildDateKey,
   reconcileSpend,
@@ -64,6 +65,7 @@ import type { Locale } from "@/lib/i18n/config";
 import { resolveJobLocale } from "@/lib/i18n/job-locale";
 import { openerArchetypeHint } from "@/lib/ai/prompts/opener-archetype";
 import { loadDailyDigest } from "@/lib/daily/load-digest";
+import { buildEvidence } from "@/lib/jobs/reaction-line-evidence";
 import type { DailyDigest } from "@/lib/daily/digest";
 import {
   pickMainNightAndNaps,
@@ -122,13 +124,10 @@ export function sanitiseReactionLine(
 ): string | null {
   let text = (raw ?? "").trim();
   if (!text) return null;
-  // v1.32.20 — the same structured-envelope detection the status cards run
-  // (`extractAssessmentSummary`). A hero line is one plain sentence; a
-  // brace-led or fenced `{"line":"…"}` reply — or a truncated envelope under
-  // the char cap — is a broken contract, not a sentence, and must resolve to
-  // the deterministic lead rather than render raw JSON. Only genuine prose
-  // (`kind === "prose"`) passes; a parsed `{ summary }`/`{ line }` object or an
-  // unparseable brace-led attempt both reject here.
+  // The status cards' envelope detection (`extractAssessmentSummary`): a
+  // brace-led or fenced `{"line":"…"}` reply, or a truncated envelope under
+  // the char cap, is no sentence and resolves to the deterministic lead
+  // instead of raw JSON. Only `kind === "prose"` passes.
   if (extractAssessmentSummary(text).kind !== "prose") return null;
   text = text
     .replace(/^["“”'`]+/, "")
@@ -203,8 +202,10 @@ export async function loadArrivalEvidence(
         value: true,
         measuredAt: true,
         sleepStage: true,
+        externalId: true,
         source: true,
         deviceType: true,
+        ingestTokenId: true,
       },
       orderBy: { measuredAt: "asc" },
     });
@@ -272,42 +273,6 @@ export async function loadArrivalEvidence(
   }
 
   return "- The arrival marker was written, but its exact value is unavailable.";
-}
-
-/**
- * The deterministic evidence block. The first section is the exact new datum;
- * the remaining context comes from the already-computed digest the line will
- * sit inside.
- */
-function buildEvidence(
-  arrived: string,
-  digest: {
-    score: { value: number; band: string; delta: number | null } | null;
-    topSignal: { headline: string; delta: string | null } | null;
-    briefingLead: string | null;
-  },
-): string {
-  const parts: string[] = [arrived];
-  if (digest.score) {
-    const delta =
-      digest.score.delta === null
-        ? "no baseline comparison available"
-        : `${digest.score.delta > 0 ? "+" : ""}${Math.round(digest.score.delta)} vs their baseline`;
-    parts.push(
-      `- Health score: ${Math.round(digest.score.value)} (${digest.score.band}), ${delta}.`,
-    );
-  }
-  if (digest.topSignal) {
-    parts.push(
-      `- Today's leading signal: ${digest.topSignal.headline}${
-        digest.topSignal.delta ? ` (${digest.topSignal.delta})` : ""
-      }.`,
-    );
-  }
-  if (digest.briefingLead) {
-    parts.push(`- The day's standing read: ${digest.briefingLead}`);
-  }
-  return parts.join("\n");
 }
 
 type ReactionReservation = {
@@ -487,7 +452,7 @@ export async function runReactionLine(
   if (!user) return { status: "skipped", reason: "no_user" };
 
   const locale = await resolveJobLocale(user.locale);
-  const chain = await resolveProviderChain(job.userId);
+  const chain = await resolveProviderChain(job.userId, "reactionLines");
   if (chain.length === 0) return { status: "skipped", reason: "no_provider" };
 
   // The wire re-check for exactly this chain: the capability again, and the
@@ -769,7 +734,10 @@ export async function handleReactionLine(
     let skipped = 0;
     for (const job of jobs) {
       try {
-        const outcome = await runReactionLine(job.data);
+        const outcome = await trackAiJob(
+          { userId: job.data.userId, job: "reactionLine" },
+          () => runReactionLine(job.data),
+        );
 
         if (outcome.status === "skipped") {
           skipped++;
@@ -788,9 +756,8 @@ export async function handleReactionLine(
         });
         evt.addMeta("reaction_line", "generated");
       } catch (err) {
-        // Only a pre-provider transient fault reaches here. The durable
-        // reservation is reused on retry; a provider-invoked marker returns a
-        // terminal skipped outcome instead of spending twice.
+        // Only a pre-provider transient fault reaches here; a retry reuses
+        // the reservation, and a provider-invoked marker never spends twice.
         workerLog("error", "[reaction-line] pass failed", err);
         throw err;
       }

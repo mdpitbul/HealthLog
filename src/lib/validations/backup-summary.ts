@@ -40,6 +40,10 @@ export interface BackupSummary {
   cycleDayLogs: number;
   /** Lab results in the backup. */
   labResults: number;
+  /** Identities of Health Records lab readings the person deleted. */
+  labResultImportKeys: number;
+  /** FHIR Bundle resources already imported (the import ledger). */
+  fhirImportedResources: number;
   nutrientDays: number;
   /** User-scoped biomarker catalog entries in the backup. */
   biomarkers: number;
@@ -79,6 +83,8 @@ export interface BackupSummary {
   onboardingRecords: number;
   /** v1.37.19 — the visit address book. */
   practitioners: number;
+  /** Treatment series (courses of several visits). */
+  treatmentSeries: number;
   /** v1.37.19 — doctor visits, planned and past. */
   encounters: number;
   /** v1.37.19 — the three encounter link tables, summed. */
@@ -146,6 +152,8 @@ export function summarizeBackup(payload: BackupPayload): BackupSummary {
     cycleDayLogs: payload.cycleDayLogs.length,
     nutrientDays: payload.nutrientDays.length,
     labResults: payload.labResults.length,
+    labResultImportKeys: payload.labResultImportKeys.length,
+    fhirImportedResources: payload.fhirImportedResources.length,
     biomarkers: payload.biomarkers.length,
     illnessEpisodes: payload.illnessEpisodes.length,
     illnessDayLogs: payload.illnessEpisodes.reduce(
@@ -178,6 +186,7 @@ export function summarizeBackup(payload: BackupPayload): BackupSummary {
     // restore" answer silently under-counted a file that carried visits or
     // an Impfpass.
     practitioners: payload.practitioners.length,
+    treatmentSeries: payload.treatmentSeries.length,
     encounters: payload.encounters.length,
     encounterLinks:
       payload.encounterDocumentLinks.length +

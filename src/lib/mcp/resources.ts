@@ -25,6 +25,7 @@
  * username, role, insurance number) — narrowing the surface on the
  * external-assistant boundary.
  */
+import { ageInYears } from "@/lib/tz/date-only";
 import { prisma } from "@/lib/db";
 import { resolveMarkerForRead } from "@/lib/labs/biomarker-resolve";
 import { fenceUserText } from "@/lib/ai/coach/data-fence";
@@ -32,7 +33,7 @@ import { resolveMedicationCategories } from "@/lib/medication-category";
 import { dayKeyOfDate } from "@/lib/medications/course-window";
 import { annotate } from "@/lib/logging/context";
 import { executeCoachTool } from "@/lib/ai/coach/tools/executor";
-import { buildCoachDataInventory } from "@/lib/ai/coach/tools/inventory";
+import { buildMcpDataInventory } from "@/lib/mcp/data-inventory";
 import {
   BIOMARKER_CATALOG,
   BIOMARKER_PANELS,
@@ -47,6 +48,7 @@ import { summariseForVisit } from "./doctor-visit-summary";
 import type { McpAuthContext } from "./auth";
 import { MEDICATION_SCHEDULE_ORDER } from "@/lib/medications/read-order";
 import { readMedicationNote } from "@/lib/medications/medication-note";
+import { ownValue } from "@/lib/own-key";
 
 export interface McpResourceDefinition {
   name: string;
@@ -114,21 +116,6 @@ const WINDOW_DAYS: Record<string, number> = {
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
-/** Whole-year age from a date of birth, or null when unknown. */
-function ageYears(dateOfBirth: Date | null): number | null {
-  if (!dateOfBirth) return null;
-  const now = new Date();
-  let age = now.getUTCFullYear() - dateOfBirth.getUTCFullYear();
-  const monthDelta = now.getUTCMonth() - dateOfBirth.getUTCMonth();
-  if (
-    monthDelta < 0 ||
-    (monthDelta === 0 && now.getUTCDate() < dateOfBirth.getUTCDate())
-  ) {
-    age -= 1;
-  }
-  return age >= 0 && age < 150 ? age : null;
-}
-
 /** First value of a template variable that may arrive exploded as an array. */
 /**
  * The explicit-absence answer for a resource whose module is switched off
@@ -173,7 +160,7 @@ export const MCP_RESOURCES: McpResourceDefinition[] = [
       if (!user) return { present: false };
       return {
         present: true,
-        ageYears: ageYears(user.dateOfBirth),
+        ageYears: ageInYears(user.dateOfBirth, user.timezone),
         gender: user.gender ?? null,
         heightCm: user.heightCm ?? null,
         timezone: user.timezone,
@@ -223,8 +210,10 @@ export const MCP_RESOURCES: McpResourceDefinition[] = [
           // v1.40 (#1041) — the clinical category: a built-in value or
           // `custom:<uuid>`, with the person's own label (their text, fenced)
           // for a custom one.
-          category: categories[med.id]?.category ?? "OTHER",
-          categoryLabel: fenceOptional(categories[med.id]?.categoryLabel),
+          category: ownValue(categories, med.id)?.category ?? "OTHER",
+          categoryLabel: fenceOptional(
+            ownValue(categories, med.id)?.categoryLabel,
+          ),
           // #1371 — the person's own note (directions), fenced as their text.
           note: fenceOptional(readMedicationNote(med.noteEncrypted)),
           asNeeded: med.asNeeded,
@@ -285,12 +274,12 @@ export const MCP_RESOURCES: McpResourceDefinition[] = [
     uri: "healthlog://measurements/inventory",
     title: "Data inventory",
     description:
-      "What health data the user has and which tool retrieves each domain — one row per domain with presence + approximate sample count. The same manifest list_metrics returns; read this first to discover what is available before fetching figures.",
+      "What health data the user has and which tool retrieves each domain — one row per domain with presence in the last 30 days and its reading count there (a compare_metric row counts its whole history). The same manifest list_metrics returns; read this first to discover what is available before fetching figures.",
     mimeType: "application/json",
     async read(ctx) {
       const [inventory, statusDiscoveryRows] = await Promise.all([
-        buildCoachDataInventory(ctx.userId, undefined),
-        // v1.30 coverage review (G5/C4) — mirrors the same supplement rows
+        buildMcpDataInventory(ctx.userId),
+        // v1.30 coverage review — mirrors the same supplement rows
         // `list_metrics` appends, so the two discovery surfaces stay in sync.
         metricStatusDiscoveryRows(ctx.userId),
       ]);
@@ -349,7 +338,7 @@ async function readDoctorVisit(
     );
   }
 
-  const days = WINDOW_DAYS[window] ?? 90;
+  const days = ownValue(WINDOW_DAYS, window) ?? 90;
   const end = new Date();
   const start = new Date(end.getTime() - days * MS_PER_DAY);
   // The assistant cannot ask a human, so this replays the owner's SAVED
@@ -380,7 +369,9 @@ function completeWindow(_ctx: McpAuthContext, value: string): string[] {
 
 /** The user's own present metric types (the `metric` arg get_metric_series takes). */
 async function userMetricTypes(ctx: McpAuthContext): Promise<string[]> {
-  const inventory = await buildCoachDataInventory(ctx.userId, undefined);
+  const inventory = await buildMcpDataInventory(ctx.userId, {
+    availability: false,
+  });
   const seen = new Set<string>();
   for (const entry of inventory.entries) {
     if (entry.present && entry.metric) seen.add(entry.metric);
@@ -442,7 +433,7 @@ async function completeAnalyte(
 }
 
 /**
- * The user's own logged nutrient codes (v1.30 coverage review G1). Gated on
+ * The user's own logged nutrient codes (v1.30 coverage review). Gated on
  * the opt-in `nutrients` module exactly like `get_nutrients` — an account
  * with the module off sees an empty template, never a leaked code list.
  */
@@ -627,7 +618,7 @@ export const MCP_RESOURCE_TEMPLATES: McpResourceTemplateDefinition[] = [
     uriTemplate: "healthlog://nutrient/{code}",
     title: "Nutrient intake",
     description:
-      "One tracked nutrient's per-day summed intake series (e.g. healthlog://nutrient/water) over the default 30-day window, plus its EFSA dietary reference resolved against the user's own profile sex. Same read get_nutrients serves. Gated on the opt-in nutrients module. Returns { present: false } when the module is off or nothing is logged for that code.",
+      "One tracked nutrient's per-day intake series (e.g. healthlog://nutrient/water, healthlog://nutrient/protein) over the default 30-day window, plus its dietary reference resolved against the user's own profile sex and the user's own target, if set. Same read get_nutrients serves. Gated on the opt-in nutrients module. Returns { present: false } when the module is off or nothing is logged for that code.",
     mimeType: "application/json",
     complete: { code: completeNutrient },
     async list(ctx) {

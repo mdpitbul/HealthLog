@@ -53,6 +53,8 @@ import {
   loadBaselineProfile,
 } from "@/lib/insights/derived/baseline";
 import { scoreDeviation } from "@/lib/insights/derived/readiness";
+import { pickCanonicalSourceRows } from "@/lib/analytics/source-priority";
+import { loadUserSourcePriority } from "@/lib/rollups/measurement-read";
 import type { BaselineProfile } from "@/lib/insights/derived/baseline";
 import {
   scoreDayKey,
@@ -75,16 +77,6 @@ export const STRESS_BASELINE_WINDOW_DAYS = 7;
 export const STRESS_MIN_INTRADAY_SAMPLES = 3;
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
-
-/**
- * The UTC calendar day a Stress run scores — the PREVIOUS day relative to
- * `now`. The cron fires in the small hours; scoring the just-ended day is what
- * gives the intra-day SDNN set a full day of samples instead of a near-empty
- * few hours. Delegates to the shared `scoreDayKey` so all three engines agree.
- */
-export function stressDayKey(now: Date): string {
-  return scoreDayKey(now);
-}
 
 /** The full `externalId` for a given run's Stress score row. */
 export function stressExternalId(now: Date): string {
@@ -122,21 +114,24 @@ export function stressProxyFromSdnn(
 }
 
 /**
- * Read the scored day's intra-day SDNN samples (raw `HEART_RATE_VARIABILITY`
- * rows on the scored UTC day). The dense intra-day retention tier keeps
- * these raw within its window, so for a recently-synced day the engine sees
- * the full intra-day set. Returns the per-sample values for the day.
+ * The scored day's intra-day SDNN: how many raw `HEART_RATE_VARIABILITY`
+ * rows the scored UTC day holds, and their mean, aggregated in Postgres per
+ * source and device, of the source the ladder picks for the day. The
+ * dense intra-day retention tier keeps these raw within its window, so for a
+ * recently-synced day the engine sees the full intra-day set; the aggregate
+ * counts every one of them, where a row read used to stop at 2 000.
  */
 async function readIntradaySdnn(
   prisma: PrismaClient,
   userId: string,
   now: Date,
-): Promise<number[]> {
-  const dayKey = stressDayKey(now);
+): Promise<{ count: number; mean: number | null }> {
+  const dayKey = scoreDayKey(now);
   // eslint-disable-next-line healthlog/no-utc-day-key -- UTC by design: UTC day window of the UTC-day score engines (scoreDayKey)
   const dayStart = new Date(`${dayKey}T00:00:00.000Z`);
   const dayEnd = new Date(dayStart.getTime() + MS_PER_DAY);
-  const rows = await prisma.measurement.findMany({
+  const groups = await prisma.measurement.groupBy({
+    by: ["source", "deviceType"],
     where: {
       userId,
       type: "HEART_RATE_VARIABILITY" as MeasurementType,
@@ -146,10 +141,30 @@ async function readIntradaySdnn(
       // already-folded `stats:` daily-mean row is one point, not a shape.
       NOT: { externalId: { startsWith: "stats:" } },
     },
-    select: { value: true },
-    take: 2000,
+    orderBy: [{ source: "asc" }, { deviceType: "asc" }],
+    _count: { _all: true },
+    _sum: { value: true },
   });
-  return rows.map((r) => r.value);
+  // A day with SDNN from two sources scores the one the person's ladder puts
+  // first. The picker decides from which sources and device types are
+  // present, never from the values, so it picks the same over these groups
+  // as over the raw rows.
+  const { canonicalRows } = pickCanonicalSourceRows(
+    groups.map((g) => ({
+      measuredAt: dayStart,
+      source: g.source,
+      deviceType: g.deviceType,
+      type: "HEART_RATE_VARIABILITY" as MeasurementType,
+      n: g._count._all,
+      sum: g._sum.value ?? 0,
+    })),
+    "hrv",
+    await loadUserSourcePriority(userId),
+    () => dayKey,
+  );
+  const count = canonicalRows.reduce((acc, g) => acc + g.n, 0);
+  const total = canonicalRows.reduce((acc, g) => acc + g.sum, 0);
+  return { count, mean: count === 0 ? null : total / count };
 }
 
 export interface StressComputeResult {
@@ -164,8 +179,8 @@ export interface StressComputeResult {
 /**
  * Compute the Stress score for one user as of `now`. Pure of persistence —
  * the job calls this, then writes the row. Reuses the shared vitals-baseline
- * engine (the same SDNN baseline the readiness blend reads) so the two
- * surfaces can never drift.
+ * engine (the same SDNN baseline the readiness blend reads for an account
+ * whose HRV is SDNN) so the two surfaces can never drift.
  */
 export async function computeStressScore(
   prisma: PrismaClient,
@@ -174,11 +189,11 @@ export async function computeStressScore(
   now: Date,
 ): Promise<StressComputeResult> {
   const sdnn = await readIntradaySdnn(prisma, userId, now);
-  if (sdnn.length < STRESS_MIN_INTRADAY_SAMPLES) {
+  if (sdnn.count < STRESS_MIN_INTRADAY_SAMPLES || sdnn.mean === null) {
     return {
       score: null,
       reason: "insufficient_intraday_samples",
-      intradaySamples: sdnn.length,
+      intradaySamples: sdnn.count,
     };
   }
 
@@ -191,17 +206,16 @@ export async function computeStressScore(
     return {
       score: null,
       reason: "insufficient_baseline",
-      intradaySamples: sdnn.length,
+      intradaySamples: sdnn.count,
     };
   }
 
-  const dayMean = sdnn.reduce((s, v) => s + v, 0) / sdnn.length;
   const score = stressProxyFromSdnn(
-    dayMean,
+    sdnn.mean,
     baseline.value.center,
     baseline.value.spread,
   );
-  return { score, reason: "ok", intradaySamples: sdnn.length };
+  return { score, reason: "ok", intradaySamples: sdnn.count };
 }
 
 /**

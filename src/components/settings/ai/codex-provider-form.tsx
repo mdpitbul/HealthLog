@@ -8,14 +8,13 @@ import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Loader2, Sparkles, Trash2 } from "lucide-react";
 
-import { Badge } from "@/components/ui/badge";
+import { StatusChip } from "@/components/ui/status-chip";
 import { Button } from "@/components/ui/button";
 import { SettingsCardActions } from "@/components/settings/_card-actions";
 import { ConfirmButton } from "@/components/ui/confirm-button";
 import { apiDelete, apiPost } from "@/lib/api/api-fetch";
 import { localizedApiError } from "@/lib/api/localized-error";
-import { formatDateTime } from "@/lib/format";
-import { useTranslations } from "@/lib/i18n/context";
+import { useFormatters, useTranslations } from "@/lib/i18n/context";
 import { aiInputDependentKeys, invalidateKeys } from "@/lib/query-keys";
 
 import type { InsightsSettings } from "./shared";
@@ -27,7 +26,7 @@ export function CodexProviderForm({
 }: {
   settings: InsightsSettings | null | undefined;
 }) {
-  const { t } = useTranslations();
+  const [{ t }, fmt] = [useTranslations(), useFormatters()];
   const queryClient = useQueryClient();
 
   const [msg, setMsg] = useState<string | null>(null);
@@ -162,35 +161,31 @@ export function CodexProviderForm({
         <span className="font-medium">
           {t("settings.ai.codex.modelSlugLabel")}
         </span>
-        {isConnected ? (
-          <Badge className="border-success/30 bg-success/15 text-success">
-            {t("settings.ai.codex.statusConnected")}
-          </Badge>
-        ) : status === "expired" ? (
-          <Badge className="border-warning/30 bg-warning/15 text-warning">
-            {t("settings.ai.codex.statusExpired")}
-          </Badge>
-        ) : (
-          <Badge variant="outline">
-            {t("settings.ai.codex.statusDisconnected")}
-          </Badge>
-        )}
+        <StatusChip
+          tone={isConnected ? "active" : status === "expired" ? "error" : "off"}
+        />
       </div>
-      <p className="text-muted-foreground text-xs">
-        {t("settings.ai.codex.modelSlugBody")}
-      </p>
       {settings?.lastInsightAt && (
         <p className="text-muted-foreground text-xs">
           {t("settings.ai.codex.lastInsight", {
-            when: formatDateTime(settings.lastInsightAt),
+            when: fmt.dateTime(settings.lastInsightAt),
           })}
         </p>
       )}
       {settings?.codexConnectedAt && isConnected && (
         <p className="text-muted-foreground text-xs">
           {t("settings.ai.connectedSince", {
-            when: formatDateTime(settings.codexConnectedAt),
+            when: fmt.dateTime(settings.codexConnectedAt),
           })}
+        </p>
+      )}
+
+      {msg && (
+        <p
+          role="alert"
+          className={`text-sm ${msgType === "success" ? "text-success" : "text-destructive"}`}
+        >
+          {msg}
         </p>
       )}
 
@@ -204,7 +199,7 @@ export function CodexProviderForm({
           destructive
           variant="outline"
           size="sm"
-          className="text-destructive min-h-11 shrink-0 sm:min-h-9"
+          className="text-destructive shrink-0"
           icon={<Trash2 className="h-4 w-4" />}
           label={t("settings.ai.codex.disconnectButton")}
           title={t("settings.ai.codex.disconnectTitle")}
@@ -214,7 +209,7 @@ export function CodexProviderForm({
           onConfirm={handleDisconnect}
         />
       ) : deviceCode ? (
-        <div className="border-primary bg-primary/5 space-y-3 rounded-lg border-l-4 p-4">
+        <div className="space-y-3">
           <p className="text-sm font-medium">
             {t("settings.ai.deviceCodeHeading")}
           </p>
@@ -266,10 +261,10 @@ export function CodexProviderForm({
       ) : (
         <SettingsCardActions>
           <Button
+            size="sm"
             variant="outline"
             onClick={handleConnect}
             disabled={devicePolling}
-            className="min-h-11 sm:min-h-9"
           >
             {devicePolling ? (
               <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" />
@@ -279,15 +274,6 @@ export function CodexProviderForm({
             {t("settings.ai.codex.connectButton")}
           </Button>
         </SettingsCardActions>
-      )}
-
-      {msg && (
-        <p
-          role="alert"
-          className={`text-sm ${msgType === "success" ? "text-success" : "text-destructive"}`}
-        >
-          {msg}
-        </p>
       )}
     </div>
   );

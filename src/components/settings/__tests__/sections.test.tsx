@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 // Stub out next/navigation. The settings sections that read it (Account)
 // only call `useRouter().push()` from inside an effect after mount, so a
-// no-op stub is enough for SSR smoke rendering. v1.4.16 phase B2:
+// no-op stub is enough for SSR smoke rendering. v1.4.16:
 // `<AiSection>` reads `?provider=…` via `useSearchParams()` to pick the
 // dropdown branch, so the mock has to expose that hook too.
 vi.mock("next/navigation", () => ({
@@ -45,6 +45,15 @@ vi.mock("@tanstack/react-query", () => ({
   useMutation: () => ({ mutate: vi.fn(), isPending: false }),
 }));
 
+// The theme row in Display reads the app's theme store.
+vi.mock("@/components/theme-provider", () => ({
+  useTheme: () => ({
+    theme: "system",
+    resolvedTheme: "dark",
+    setTheme: vi.fn(),
+  }),
+}));
+
 // The AI capability map on `/api/auth/me`: everything available, a provider
 // configured, nothing switched off by the operator.
 vi.mock("@/hooks/use-ai-capability", () => ({
@@ -80,6 +89,8 @@ vi.mock("@/hooks/use-mounted", () => ({
 // We return `isAuthenticated: true` + a minimal user so the loading-spinner
 // branch in AccountSection paints the real form.
 vi.mock("@/hooks/use-auth", () => ({
+  isFullAccount: (user: { accountSeed?: true } | null) =>
+    user !== null && user.accountSeed !== true,
   useAuth: () => ({
     user: {
       id: "u1",
@@ -220,17 +231,14 @@ describe("settings sections — SSR smoke", () => {
     expect(html).toContain("settings-section-ai-title");
   });
 
-  it("<IntegrationsSection> renders Withings card + the delivery-channels group", () => {
+  it("<IntegrationsSection> paints both lists while the overview loads", () => {
     const html = renderFramed(
       "integrations",
       <IntegrationsSection callbackUrls={CALLBACK_URLS} />,
     );
     expect(html).toContain("Integrations");
-    expect(html).toContain("Withings");
-    // v1.25.7 — delivery channels moved here from Notifications: the
-    // `#channels` anchor and the embedded channels panel both render.
-    expect(html).toContain('id="channels"');
-    expect(html).toContain('data-slot="notification-channels-panel"');
+    // Data sources and delivery channels, the two groups of the page.
+    expect(html).toContain("Data sources");
     expect(html).toContain("Delivery channels");
   });
 
@@ -295,7 +303,7 @@ describe("settings sections — SSR smoke", () => {
   });
 
   it("<ThresholdsSection> renders the Targets heading and the threshold editor only", () => {
-    // v1.4.16 phase B6 contract: the route wrapper is named
+    // v1.4.16 contract: the route wrapper is named
     // `<ThresholdsSection>` (was `<ThresholdsSettingsSection>`), lives
     // at `thresholds-section.tsx`, and embeds the inner editor under
     // `<ThresholdsEditorSection>` (was `<ThresholdsSection>`).

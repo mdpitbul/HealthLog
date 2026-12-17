@@ -565,7 +565,11 @@ describe("E7 — the cookie flow is unchanged", () => {
       (await mintElevation(PASSWORD)).body.data as { elevation: string }
     ).elevation;
 
+    // A browser request: the cookie and the stray header, no Bearer. (A
+    // request that also carried the token would be the token's request, and
+    // the cookie beside it would not be read at all.)
     await useCookieSession();
+    headerJar.delete("authorization");
     useElevation(elevation);
     expect((await callMfaSetup()).status).toBe(200);
 
@@ -1242,7 +1246,7 @@ describe("E14 — removing a passkey needs a fresh possession proof", () => {
     const passkeyId = await seedPasskey("e14b");
     const sessionId = await useCookieSession();
     // Exactly what `/api/auth/passkey/login-verify` writes on a passkey login
-    // (v1.23, M-review M1). Still no second factor anywhere on the account.
+    // (v1.23, M-review). Still no second factor anywhere on the account.
     await getPrismaClient().session.update({
       where: { id: sessionId },
       data: { mfaVerifiedAt: new Date() },

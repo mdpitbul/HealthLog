@@ -12,9 +12,11 @@
  *   - Mood is a section whose create answers at MANAGE, so the add control
  *     is there and an entry can be added — asserted on the POST's status, not
  *     on the paint, because the paint is what lied before.
- *   - Documents is the section with no delegated write route, so the upload
- *     control is absent and the page says why, in a sentence, where the
- *     control would have been.
+ *   - Documents takes its writes from the record's owner and, since #1403,
+ *     from a managed profile's guardian, so the guardian is offered the
+ *     upload and a file lands in the profile's vault — asserted on the POST's
+ *     status. An adult's MANAGE share is still offered none of it, and the
+ *     page says why, in a sentence, where the control would have been.
  *
  * A third journey reaches the profile's Settings from the navigation (#939).
  * The Settings shell has always listed a managed profile's own configuration,
@@ -110,6 +112,10 @@ test.describe.serial("a guardian's controls inside a managed profile", () => {
     (record) => record.recordKind === "managed",
   );
   if (!managed) throw new Error("managed record fixture is missing");
+  const adultManage = E2E_LEVEL_RECORDS.find(
+    (record) => record.recordKind === "shared" && record.access === "MANAGE",
+  );
+  if (!adultManage) throw new Error("adult MANAGE record fixture is missing");
 
   test("offers the mood add control and lands the entry", async ({ page }) => {
     // The profile starts every run without mood entries. The form stamps an
@@ -187,7 +193,36 @@ test.describe.serial("a guardian's controls inside a managed profile", () => {
     const settings = sidebar.locator('[data-slot="nav-settings-link"]');
     await expect(settings).toHaveCount(1);
     await expect(settings).toHaveAttribute("href", "/settings/account");
-    await expect(sidebar.locator('a[href="/notifications"]')).toHaveCount(0);
+    await expect(
+      sidebar.locator('a[href="/settings/notifications"]'),
+    ).toHaveCount(0);
+
+    // The guardian holds the profile's emergency card, and the page opens for
+    // them exactly as far as its routes admit (`RECORD_PAGE_SURFACES`). It
+    // opens from the account menu, not the rail.
+    await expect(sidebar.locator('a[href="/emergency-card"]')).toHaveCount(0);
+    await sidebar
+      .locator('[data-slot="sidebar-account"] [aria-haspopup="menu"]')
+      .click();
+    await page
+      .locator('[data-slot="account-menu-record-link"][href="/emergency-card"]')
+      .click();
+    await expect(page).toHaveURL(/\/emergency-card$/);
+    await expect(
+      page.locator('[data-slot="emergency-card-preview"]'),
+    ).toBeVisible({ timeout: 30_000 });
+    // Settings > Health record: the report schedule, the care calendar and,
+    // under the owner rule (#1615), the clinician links are the guardian's.
+    await page.goto("/settings/health-record");
+    await expect(page.locator('[data-slot="report-schedule"]')).toBeVisible({
+      timeout: 30_000,
+    });
+    await expect(
+      page.locator('[data-slot="care-calendar-feed"]'),
+    ).toBeVisible();
+    await expect(page.locator("#sharing")).toHaveCount(1);
+    await page.goto("/");
+    await expect(banner).toBeVisible({ timeout: 30_000 });
 
     await settings.click();
     await expect(page).toHaveURL(/\/settings\/account$/);
@@ -223,7 +258,9 @@ test.describe.serial("a guardian's controls inside a managed profile", () => {
     const menuSettings = menu.locator('[data-slot="nav-settings-link"]');
     await expect(menuSettings).toHaveAttribute("href", "/settings/account");
     // The menu is open and populated, so this absence is the menu's answer.
-    await expect(menu.locator('a[href="/notifications"]')).toHaveCount(0);
+    await expect(menu.locator('a[href="/settings/notifications"]')).toHaveCount(
+      0,
+    );
     await menuSettings.click();
     await expect(page).toHaveURL(/\/settings\/account$/);
     await expect(
@@ -236,10 +273,69 @@ test.describe.serial("a guardian's controls inside a managed profile", () => {
     await leaveRecord(page);
   });
 
-  test("withholds the vault's upload control and says why", async ({
+  test("offers a guardian the vault's upload and lands the file in the profile", async ({
     page,
   }) => {
+    // A fresh vault each run: the empty state carries the upload, and a
+    // re-run's bytes are new anyway, so the sha256 dedupe never answers 200.
+    const dbUrl = process.env.DATABASE_URL;
+    test.skip(!dbUrl, "DATABASE_URL is required to reset the profile's vault");
+    const pool = new pg.Pool({ connectionString: dbUrl });
+    try {
+      await pool.query(
+        `DELETE FROM inbound_documents
+          WHERE user_id = (SELECT id FROM users WHERE username = $1)`,
+        [managed.username],
+      );
+    } finally {
+      await pool.end();
+    }
+
     await openRecord(page, managed.username);
+    await page.goto("/documents");
+
+    // The zone carries the picker's file input and no visible card of its
+    // own; in an empty vault the empty state's button is what the guardian
+    // sees.
+    const zone = page.locator('[data-slot="document-upload-zone"]');
+    await expect(zone).toBeAttached({ timeout: 30_000 });
+    await expect(
+      page.getByRole("button", { name: "Upload a first document" }),
+    ).toBeVisible();
+    await expect(
+      page.locator('[data-slot="documents-owner-only"]'),
+    ).toHaveCount(0);
+
+    const posted = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        /\/api\/documents\/inbound(\?|$)/.test(response.url()),
+      { timeout: 30_000 },
+    );
+    await zone.locator('input[type="file"]').setInputFiles([
+      {
+        name: "guardian-scan.pdf",
+        mimeType: "application/pdf",
+        buffer: Buffer.from(
+          `%PDF-1.4\n%guardian-${Date.now()}-${Math.random()}\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n`,
+          "utf8",
+        ),
+      },
+    ]);
+    // The route, not the paint: the control is only worth offering if the
+    // server takes the file into the profile's vault.
+    expect((await posted).status()).toBe(201);
+    await expect(
+      page.getByRole("button", { name: /Open guardian-scan/ }).first(),
+    ).toBeVisible({ timeout: 30_000 });
+
+    await leaveRecord(page);
+  });
+
+  test("still withholds the vault's upload from an adult's manager and says why", async ({
+    page,
+  }) => {
+    await openRecord(page, adultManage.username);
 
     await page.goto("/documents");
     const note = page.locator('[data-slot="documents-owner-only"]');

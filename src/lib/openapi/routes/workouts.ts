@@ -41,7 +41,7 @@ const workoutBatchEntryResult = z
     status: z
       .enum(["inserted", "duplicate", "enriched", "updated", "skipped"])
       .describe(
-        "`inserted`: a new workout row. `duplicate`: the workout was already stored and nothing was written. `enriched`: the workout was already stored and the heart-rate series or GPS track this entry carried (or both) was attached because the stored workout had none; no workout row was inserted, and the entry also counts towards the top-level `duplicates`. A track is attached only while the account keeps tracks (`storeWorkoutRoutes`), and when the stored workout had no elevation, the climb derived from the attached track fills `elevationM`; no other column of the workout row is written. `updated` (since v1.40.0): a workout entered by hand (`source: MANUAL`, `externalId` starting `manual:`) was sent again with different values and the stored row now carries them; no row was inserted, so it also counts towards `duplicates`. `skipped`: the server refused the entry, see `reason`.",
+        "`inserted`: a new workout row. `duplicate`: the workout was already stored and nothing was written. From v1.48.2 to v1.48.x also an `APPLE_HEALTH` workout whose externalId was deleted through `DELETE /api/workouts/by-external-ids`; since v1.49.0 such a re-post is written again (`inserted`): only the phone can delete an Apple Health workout, so one it posts again is back in Apple Health. `enriched`: the workout was already stored and the heart-rate series or GPS track this entry carried (or both) was attached because the stored workout had none; no workout row was inserted, and the entry also counts towards the top-level `duplicates`. A track is attached only while the account keeps tracks (`storeWorkoutRoutes`), and when the stored workout had no elevation, the climb derived from the attached track fills `elevationM`; no other column of the workout row is written. `updated` (since v1.40.0): a workout entered by hand (`source: MANUAL`, `externalId` starting `manual:`) was sent again with different values and the stored row now carries them; no row was inserted, so it also counts towards `duplicates`. `skipped`: the server refused the entry, see `reason`.",
       ),
     reason: z
       .string()
@@ -179,6 +179,23 @@ const workoutListResponse = z
       .describe(
         "v1.44 — on the first page (`offset=0`) only, account-wide whatever the filter. Absent on later pages and older servers.",
       ),
+    sports: z
+      .array(
+        z.object({
+          sportType: z.string(),
+          count: z.number().int().positive(),
+        }),
+      )
+      .optional()
+      .describe(
+        "The sports of the whole deduped history whatever the filter, most frequent first: the vocabulary of a sport filter. First page only; absent on later pages and older servers.",
+      ),
+    sources: z
+      .array(z.string())
+      .optional()
+      .describe(
+        "The sources the deduped history comes from, most frequent first. First page only; absent on later pages and older servers.",
+      ),
   })
   .meta({ id: "WorkoutListResponse" });
 
@@ -233,11 +250,17 @@ const workoutHrCurve = z
   .meta({ id: "WorkoutHrCurve" });
 
 // #67 — effort-zone distribution. WHOOP device durations win; else a
-// %HRmax fold from the HR curve when profile age exists.
+// %HRmax fold from the HR curve when an HRmax resolves.
 const workoutZones = z
   .object({
     model: z.enum(["whoop", "tanaka"]),
-    hrMax: z.number().int().nullable(),
+    hrMax: z
+      .number()
+      .int()
+      .nullable()
+      .describe(
+        "The maximum heart rate the zone bounds are drawn against: the one a connected WHOOP holds for the user when there is one, else the age-predicted value (Tanaka). Null without either.",
+      ),
     zones: z.array(
       z.object({
         zone: z.number().int().min(1).max(5),
@@ -276,6 +299,38 @@ const workoutActivityInsight = z
     generatedAt: isoDateTime(),
   })
   .meta({ id: "WorkoutActivityInsight" });
+
+/**
+ * #1343 — the watch's own figures for one session, read server-side from the
+ * workout's metadata (the FIT import's keys, the Garmin and WHOOP
+ * integrations' as a fallback). Every figure is null when the source did not
+ * compute it.
+ */
+const workoutPerformance = z
+  .object({
+    strain: z
+      .number()
+      .nullable()
+      .describe(
+        "WHOOP's strain for the session, 0–21. Also present on a session another source won when a WHOOP band recorded it too.",
+      ),
+    aerobicTrainingEffect: z.number().nullable().describe("0–5 score."),
+    anaerobicTrainingEffect: z.number().nullable().describe("0–5 score."),
+    trainingLoad: z.number().nullable(),
+    recoveryTimeMin: z
+      .number()
+      .nullable()
+      .describe("Minutes until the watch considers the person recovered."),
+    sweatLossMl: z.number().nullable().describe("Estimated, millilitres."),
+    avgPowerW: z.number().nullable(),
+    avgVerticalOscillationMm: z.number().nullable(),
+    avgGroundContactTimeMs: z.number().nullable(),
+    avgGroundContactBalancePct: z
+      .number()
+      .nullable()
+      .describe("The left foot's share of ground contact, percent."),
+  })
+  .meta({ id: "WorkoutPerformance" });
 
 const workoutDetailResponse = z
   .object({
@@ -318,6 +373,7 @@ const workoutDetailResponse = z
     source: measurementSourceEnum,
     externalId: z.string().nullable(),
     metadata: z.unknown().nullable(),
+    performance: workoutPerformance.nullable().optional(),
     route: workoutRouteGeometry.nullable(),
     samples: workoutHrSeries.nullable(),
     // #67 enrichment — additive; absent from a pre-enrichment client's

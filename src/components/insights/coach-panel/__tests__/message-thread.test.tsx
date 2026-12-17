@@ -489,7 +489,7 @@ describe("<MessageThread>", () => {
     const html = render(<MessageThread conversation={withKeyValues} />);
     expect(html).not.toContain('data-slot="coach-evidence"');
     expect(html).not.toContain("What I&#x27;m looking at");
-    expect(html).not.toContain("138 mmHg");
+    expect(html).not.toMatch(/138[ \u00a0]mmHg/);
     // The areas the answer drew on stay reachable from the row.
     expect(html).toContain("Thought process (1 step)");
   });
@@ -735,7 +735,7 @@ describe("<MessageThread>", () => {
       />,
     );
     expect(html).toContain(
-      "Provider temporarily rate-limited; retry in ~5 min.",
+      "Provider temporarily rate-limited; retry in ~5\u00a0min.",
     );
   });
 
@@ -791,13 +791,23 @@ describe("errorCodeToI18nKey", () => {
   });
 
   it("maps every other provider failure to the generic copy", () => {
-    for (const code of [
-      "coach.provider.unavailable",
-      "coach.provider.empty",
-      "coach.stream",
-    ]) {
+    for (const code of ["coach.provider.unavailable", "coach.stream"]) {
       expect(errorCodeToI18nKey(code)).toBe("insights.coach.errorProvider");
     }
+  });
+
+  // #1404 — a provider that timed out, could not be reached or answered with
+  // nothing says so; a task bound to one provider has no fallback to hide it.
+  it("names a timeout, an unreachable provider and an empty reply", () => {
+    expect(errorCodeToI18nKey("coach.provider.timeout")).toBe(
+      "insights.coach.errorTimeout",
+    );
+    expect(errorCodeToI18nKey("coach.provider.unreachable")).toBe(
+      "insights.coach.errorUnreachable",
+    );
+    expect(errorCodeToI18nKey("coach.provider.empty")).toBe(
+      "insights.coach.errorEmptyReply",
+    );
   });
 
   // v1.18.6 — a "no provider configured anywhere" turn is a setup gap,

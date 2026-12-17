@@ -16,6 +16,9 @@ type CredentialStore = Pick<
   | "mcpOAuthConnection"
   | "clinicianShareLink"
   | "cycleCalendarFeed"
+  | "careCalendarFeed"
+  | "emergencyCardLink"
+  | "walletPass"
   | "stepUpElevation"
 >;
 
@@ -31,6 +34,7 @@ export function credentialRevocations(
 ): Prisma.PrismaPromise<unknown>[] {
   const now = new Date();
   return [
+    // Stays first: `destroyAllSessions` reads the web-session count from it.
     db.session.deleteMany({ where: { userId } }),
     db.apiToken.updateMany({
       where: { userId, revoked: false },
@@ -62,6 +66,26 @@ export function credentialRevocations(
     // record and the ones this account minted on a record it manages end here,
     // so a remediation never leaves a link it cannot see.
     db.cycleCalendarFeed.updateMany({
+      where: { OR: [{ userId }, { createdById: userId }], revokedAt: null },
+      data: { revokedAt: now },
+    }),
+    // The care calendar feed is the same kind of door for visits and dates
+    // coming due: the feeds on this record and the ones this account minted
+    // as the guardian of a managed profile.
+    db.careCalendarFeed.updateMany({
+      where: { OR: [{ userId }, { createdById: userId }], revokedAt: null },
+      data: { revokedAt: now },
+    }),
+    // An Apple Wallet pass carries such a link too (v1.50). The pass is
+    // stamped with the reason here and its link ends in the statement below;
+    // the void-push cron tells the devices that hold it.
+    db.walletPass.updateMany({
+      where: { OR: [{ userId }, { createdById: userId }], voidedAt: null },
+      data: { voidedAt: now, voidReason: "CREDENTIAL_RESET" },
+    }),
+    // The emergency card's QR link opens the card without signing in. A
+    // printed card goes dark with it; the owner prints a fresh one.
+    db.emergencyCardLink.updateMany({
       where: { OR: [{ userId }, { createdById: userId }], revokedAt: null },
       data: { revokedAt: now },
     }),

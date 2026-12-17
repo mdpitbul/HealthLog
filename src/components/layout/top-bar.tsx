@@ -1,15 +1,8 @@
 "use client";
 
-import {
-  ChevronDown,
-  LogIn,
-  LogOut,
-  Monitor,
-  Moon,
-  Shield,
-  Sun,
-} from "lucide-react";
+import { ChevronDown, LogIn, LogOut, Shield } from "lucide-react";
 import { CommandPaletteTrigger } from "@/components/command-palette/command-palette-trigger";
+import { AccountMenuRecordItems } from "@/components/layout/account-menu-record-items";
 import { AccountSwitcherMenuItems } from "@/components/layout/account-switcher-menu";
 import {
   isSettingsUtilityDestination,
@@ -28,7 +21,10 @@ import Link from "next/link";
 import { useAuth, useLogout } from "@/hooks/use-auth";
 import { accountName, nameInitials } from "@/lib/account-name";
 import { useRecordCapabilities } from "@/hooks/use-record-capabilities";
-import { useTheme } from "@/components/providers";
+import {
+  ThemeChoiceIcon,
+  ThemeMenuItems,
+} from "@/components/layout/theme-choice";
 import { useTranslations } from "@/lib/i18n/context";
 import {
   DropdownMenu,
@@ -62,19 +58,9 @@ export function TopBar() {
       : null,
   });
   const logout = useLogout();
-  const { theme, setTheme } = useTheme();
   const { t } = useTranslations();
   const avatarUrl = user?.avatarUrl ?? null;
   const isAdmin = user?.role === "ADMIN";
-
-  const themeIcon =
-    theme === "system" ? (
-      <Monitor className="h-4 w-4" />
-    ) : theme === "dark" ? (
-      <Moon className="h-4 w-4" />
-    ) : (
-      <Sun className="h-4 w-4" />
-    );
 
   return (
     <header
@@ -82,8 +68,12 @@ export function TopBar() {
       // Height + bottom border come from `SHELL_HEADER_BAND`, which the
       // sidebar logo band reads too, so the two borders draw one
       // continuous line. Never restate a height here.
+      // Opaque `bg-card`: nothing scrolls under the bar (it sits above
+      // `<main>`, not in it), and a translucent card over the page colour
+      // came out a shade lighter than the status-bar band above it and the
+      // rail's logo band beside it, both plain `--card`.
       className={cn(
-        "bg-card/80 border-border sticky top-0 z-40 flex items-center justify-between px-4 backdrop-blur-md md:px-6",
+        "bg-card border-border sticky top-0 z-40 flex items-center justify-between px-4 md:px-6",
         SHELL_HEADER_BAND,
       )}
       // The status-bar inset of the installed app is the shell's
@@ -171,6 +161,8 @@ export function TopBar() {
                   </DropdownMenuItem>
                 );
               })}
+              {/* The emergency card, the same slice the sidebar menu mounts. */}
+              <AccountMenuRecordItems />
               {!sharedRecord && isAdmin && (
                 <DropdownMenuItem asChild>
                   <Link href="/admin" className="cursor-pointer">
@@ -179,10 +171,9 @@ export function TopBar() {
                   </Link>
                 </DropdownMenuItem>
               )}
-              {/* v1.4.36 — About moved into the Admin Console
-                  (`/admin/about`). The dropdown entry was redundant
-                  for the small audience that still reaches it (admins
-                  only, on the order of once or twice a year). */}
+              {/* About is not a menu entry: the person's page is the last
+                  Settings row (`/settings/about`), the server's sits in the
+                  Admin console (`/admin/about`). */}
               <DropdownMenuSub>
                 {/* v1.22.1 — the shared sub-trigger ships `py-1.5` and no
                     min-height, while every sibling `DropdownMenuItem` carries
@@ -191,37 +182,11 @@ export function TopBar() {
                     unevenly spaced. Match the item height here (instance-level
                     override, so no other dropdown's sub-trigger is touched). */}
                 <DropdownMenuSubTrigger className="min-h-11 py-2">
-                  {themeIcon}
+                  <ThemeChoiceIcon />
                   <span className="ml-2">{t("nav.theme")}</span>
                 </DropdownMenuSubTrigger>
                 <DropdownMenuSubContent>
-                  <DropdownMenuItem onClick={() => setTheme("system")}>
-                    <Monitor className="mr-2 h-4 w-4" />
-                    {t("nav.themeSystem")}
-                    {theme === "system" && (
-                      <span className="text-primary ml-auto text-xs">
-                        &#10003;
-                      </span>
-                    )}
-                  </DropdownMenuItem>
-                  <DropdownMenuItem onClick={() => setTheme("dark")}>
-                    <Moon className="mr-2 h-4 w-4" />
-                    {t("nav.themeDark")}
-                    {theme === "dark" && (
-                      <span className="text-primary ml-auto text-xs">
-                        &#10003;
-                      </span>
-                    )}
-                  </DropdownMenuItem>
-                  <DropdownMenuItem onClick={() => setTheme("light")}>
-                    <Sun className="mr-2 h-4 w-4" />
-                    {t("nav.themeLight")}
-                    {theme === "light" && (
-                      <span className="text-primary ml-auto text-xs">
-                        &#10003;
-                      </span>
-                    )}
-                  </DropdownMenuItem>
+                  <ThemeMenuItems />
                 </DropdownMenuSubContent>
               </DropdownMenuSub>
               {/* v1.36.0 — the same switcher slice the desktop sidebar menu

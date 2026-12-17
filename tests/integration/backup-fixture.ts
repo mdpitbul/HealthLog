@@ -140,6 +140,9 @@ export async function seedEveryTwoEndedModel(
       measuredAt: AT("2026-07-02T06:30:00.000Z"),
       source: "APPLE_HEALTH",
       externalId: "round-trip-deleted-sample",
+      // The zone the reading was taken in (iOS #181) rides the round
+      // trip like every other column of the reading.
+      timeZone: "America/New_York",
       syncVersion: 4,
       deletedAt: AT(TOMBSTONE_DELETED_AT),
     },
@@ -200,6 +203,9 @@ export async function seedEveryTwoEndedModel(
       dose: "5 mg",
       // #1371 — the person's own note on the medication.
       noteEncrypted: encryptToBytes("before breakfast, with water"),
+      // #1430 — the leaflet link the person saved.
+      leafletUrl:
+        "https://medicinesdatabase.be/human-use/medicines/12345/leaflet",
       startsOn: AT("2026-06-10T00:00:00.000Z"),
       endsOn: AT("2026-06-16T00:00:00.000Z"),
       endedAt: AT("2026-06-16T09:30:00.000Z"),
@@ -342,7 +348,7 @@ export async function seedEveryTwoEndedModel(
       unitsTotal: "30",
       unitsRemaining: "21",
       firstUseAt: AT("2026-07-01T08:00:00.000Z"),
-      expiresAt: AT("2027-01-31T00:00:00.000Z"),
+      expiresAt: AT("2026-01-31T00:00:00.000Z"),
       manufacturer: "Fixture Pharma",
       doseStrength: "10 mg",
       notesEncrypted: encryptToBytes(INVENTORY_NOTE),
@@ -383,6 +389,7 @@ export async function seedEveryTwoEndedModel(
         doseValue: 5,
         doseUnit: "mg",
         noteEncrypted: encryptToBytes(DOSE_CHANGE_NOTE),
+        clientId: "device-step-1",
       },
       {
         medicationId: medication.id,
@@ -522,7 +529,7 @@ export async function seedEveryTwoEndedModel(
     data: { userId: OWNER_ID, name: "Ferritin", unit: "ng/mL" },
   });
   // Another spelling of the marker, and the ledger row of a marker that was
-  // merged into it: both ride the marker (D1223).
+  // merged into it: both ride the marker.
   await prisma.biomarkerAlias.create({
     data: {
       userId: OWNER_ID,
@@ -549,6 +556,28 @@ export async function seedEveryTwoEndedModel(
       value: 91,
       unit: "ng/mL",
       takenAt: AT("2026-06-30T09:00:00.000Z"),
+    },
+  });
+  // A Health Records reading the person deleted and the purge then removed:
+  // only the import ledger remembers it, and a restore that dropped the row
+  // would let the next Apple Health import write it again.
+  await prisma.labResultImportKey.create({
+    data: {
+      userId: OWNER_ID,
+      source: "APPLE_HEALTH",
+      externalId: "fhir:round-trip-deleted-result",
+      createdAt: AT("2026-07-04T09:00:00.000Z"),
+    },
+  });
+  // A FHIR Bundle resource already imported: without it in the file, the
+  // same Bundle imported after a restore would write its record again.
+  await prisma.fhirImportedResource.create({
+    data: {
+      userId: OWNER_ID,
+      resourceType: "Immunization",
+      resourceKey: "e".repeat(40),
+      recordId: "round-trip-vaccination",
+      createdAt: AT("2026-07-04T10:00:00.000Z"),
     },
   });
   // What the drug above is FOR, pinned to the analyte just created. The two
@@ -654,6 +683,85 @@ export async function seedEveryTwoEndedModel(
     },
   });
 
+  // The seizure diary: a type with its rescue plan on an as-needed
+  // medication, a timed seizure with a rescue dose that wrote an intake, an
+  // untyped suspected tally, and the record's own cluster rule.
+  const rescueMed = await prisma.medication.create({
+    data: {
+      userId: OWNER_ID,
+      name: "Buccal midazolam",
+      dose: "10 mg",
+      asNeeded: true,
+    },
+  });
+  const rescueIntake = await prisma.medicationIntakeEvent.create({
+    data: {
+      userId: OWNER_ID,
+      medicationId: rescueMed.id,
+      scheduledFor: AT("2026-06-22T07:06:00.000Z"),
+      takenAt: AT("2026-06-22T07:06:00.000Z"),
+    },
+  });
+  const seizureType = await prisma.seizureTypeProfile.create({
+    data: {
+      userId: OWNER_ID,
+      labelEncrypted: encryptToBytes("The big one"),
+      ilaeType: "FOCAL_TO_BILATERAL_TC",
+      usualDurationSec: 120,
+      rescuePlanEncrypted: encryptToBytes("Midazolam after 5 minutes"),
+      rescueMedicationId: rescueMed.id,
+      rescueDoseAmount: 10,
+      rescueDoseUnit: "mg",
+      rescueRoute: "BUCCAL",
+    },
+  });
+  await prisma.seizureEvent.create({
+    data: {
+      userId: OWNER_ID,
+      typeProfileId: seizureType.id,
+      onsetAt: AT("2026-06-22T07:00:00.000Z"),
+      durationSec: 420,
+      durationSource: "TIMED",
+      sleepState: "ASLEEP",
+      triggers: ["SLEEP_DEPRIVATION", "FEVER"],
+      postictal: ["SLEEP", "CONFUSION"],
+      postictalMinutes: 45,
+      injuries: ["TONGUE_BITE"],
+      emergency: "EMS_CALLED",
+      witnessed: true,
+      witnessRole: "PARENT",
+      witnessNoteEncrypted: encryptToBytes("eyes to the left first"),
+      noteEncrypted: encryptToBytes("woke from a nap"),
+      loggedByUserId: OWNER_ID,
+      rescueDoses: {
+        create: {
+          userId: OWNER_ID,
+          medicationId: rescueMed.id,
+          medicationName: "Buccal midazolam",
+          doseAmount: 10,
+          doseUnit: "mg",
+          route: "BUCCAL",
+          givenAt: AT("2026-06-22T07:06:00.000Z"),
+          givenBy: "PARENT",
+          effect: "STOPPED",
+          intakeEventId: rescueIntake.id,
+        },
+      },
+    },
+  });
+  await prisma.seizureEvent.create({
+    data: {
+      userId: OWNER_ID,
+      onsetAt: AT("2026-06-23T10:00:00.000Z"),
+      ilaeType: "ABSENCE_TYPICAL",
+      count: 6,
+      certainty: "SUSPECTED",
+    },
+  });
+  await prisma.seizureDiarySettings.create({
+    data: { userId: OWNER_ID, clusterCount: 3, clusterWindowHours: 12 },
+  });
+
   // v1.42 — two life events: a move known to the month, with a note, and a
   // period known to the day.
   await prisma.lifeEvent.create({
@@ -687,7 +795,9 @@ export async function seedEveryTwoEndedModel(
     data: {
       userId: OWNER_ID,
       kind: "SMOKING_STATUS",
-      valueEncrypted: encryptToBytes("never"),
+      // A value of the kind's closed set: a portable export carries only a
+      // value a reader of the fact accepts.
+      valueEncrypted: encryptToBytes("NEVER"),
       validFrom: AT("2026-01-01T00:00:00.000Z"),
     },
   });
@@ -770,13 +880,20 @@ export async function seedEveryTwoEndedModel(
         medication: "yes",
         sources: ["withings"],
         visit: "within-a-month",
-        units: { glucoseUnit: "mmol/L", unitPreference: "metric" },
+        units: {
+          glucoseUnit: "mmol/L",
+          unitPreference: "metric",
+          timezone: "Europe/Berlin",
+          medicineRegistry: "DE",
+        },
       },
       stepsJson: [
         { id: "who", status: "done" },
         { id: "areas", status: "done" },
         { id: "sources", status: "skipped" },
       ],
+      // 1.50 — the segments pinned on the answer to "who".
+      planJson: ["you", "sources", "reminders"],
       firstResultJson: {
         task: "connect-source",
         target: "withings",
@@ -821,6 +938,30 @@ export async function seedEveryTwoEndedModel(
       amount: 2100,
       unit: "ml",
       source: "MANUAL",
+    },
+  });
+  // Meal entries (#1116): one live meal and one tombstone, so a restore that
+  // dropped the deleted flag would bring the meal back.
+  await prisma.mealEntry.create({
+    data: {
+      userId: OWNER_ID,
+      occurredAt: AT("2026-07-01T12:30:00.000Z"),
+      nameEncrypted: encryptToBytes("Lentil soup"),
+      mealType: "lunch",
+      source: "APPLE_HEALTH",
+      externalId: "6f1c2d3e-0a1b-4c5d-8e9f-001122334455",
+      nutrients: { energy: 420, protein: 21.5 },
+    },
+  });
+  await prisma.mealEntry.create({
+    data: {
+      userId: OWNER_ID,
+      occurredAt: AT("2026-07-01T19:00:00.000Z"),
+      mealType: "dinner",
+      source: "HEALTH_CONNECT",
+      externalId: "hc:0d9e8f7a-1111-2222-3333-444455556666",
+      nutrients: { energy: 610 },
+      deletedAt: AT("2026-07-02T08:00:00.000Z"),
     },
   });
 
@@ -1079,6 +1220,25 @@ export async function seedEveryTwoEndedModel(
     },
   });
 
+  // A treatment series with every column set, naming the practice
+  // twice (ordered by, given by) and the condition, so the restore has to
+  // remap all three; the encounter below is one of its sessions.
+  const series = await prisma.treatmentSeries.create({
+    data: {
+      userId: OWNER_ID,
+      titleEncrypted: encryptToBytes("Physiotherapy, left knee"),
+      kind: "THERAPY",
+      plannedSessions: 6,
+      startsOn: new Date("2026-06-20T00:00:00.000Z"),
+      validUntil: new Date("2026-08-31T00:00:00.000Z"),
+      endedOn: new Date("2026-07-30T00:00:00.000Z"),
+      prescriberId: practitioner.id,
+      performerId: practitioner.id,
+      episodeId: episode.id,
+      noteEncrypted: encryptToBytes("bring a towel"),
+    },
+  });
+
   const encounter = await prisma.encounter.create({
     data: {
       userId: OWNER_ID,
@@ -1086,6 +1246,7 @@ export async function seedEveryTwoEndedModel(
       status: "DONE",
       kind: "ROUTINE",
       practitionerId: practitioner.id,
+      seriesId: series.id,
       reasonEncrypted: encryptToBytes("annual check"),
       outcomeEncrypted: encryptToBytes(
         "ferritin back in range, recheck in a year",
@@ -1158,6 +1319,27 @@ export async function seedEveryTwoEndedModel(
     data: {
       userId: OWNER_ID,
       vaccinationId: vaccination.id,
+      documentId: document.id,
+    },
+  });
+
+  // an imaging exam with every text field and its report filed.
+  const imagingExam = await prisma.imagingExam.create({
+    data: {
+      userId: OWNER_ID,
+      modality: "MRI",
+      performedAt: AT("2026-05-14T00:00:00.000Z"),
+      side: "LEFT",
+      bodyPartEncrypted: encryptToBytes("Knee"),
+      facilityEncrypted: encryptToBytes("Radiology on the hill"),
+      requestingDoctorEncrypted: encryptToBytes("the orthopaedic surgeon"),
+      conclusionEncrypted: encryptToBytes("small meniscus tear"),
+    },
+  });
+  await prisma.imagingExamDocumentLink.create({
+    data: {
+      userId: OWNER_ID,
+      examId: imagingExam.id,
       documentId: document.id,
     },
   });
@@ -1391,6 +1573,8 @@ export async function seedAdminSession(prisma: PrismaClient) {
  * it left with. An entry here whose column no longer exists fails the run.
  */
 export const COLUMN_EXCLUSIONS: Readonly<Record<string, string>> = {
+  "UserHealthProfile.aboutMeRevisedAt":
+    "the about-me lock token (migration 0554): a restore creates the row afresh and the token starts there, so no client holds a token nobody read",
   "MeasurementReminder.lastNotifiedAt":
     "operational repeat cursor, documented on the column as not in the backup: a restored reminder re-reminds at most once, on its next notify hour",
 };
@@ -1420,6 +1604,8 @@ export const FILL_OVERRIDES: Readonly<Record<string, unknown>> = {
   "Biomarker.contextEncrypted": () =>
     encryptContextToBytes("fasted, morning draw"),
   "MoodEntry.tags": JSON.stringify(["round-trip-tag"]),
+  // A closed set (SYMPTOM_BUILTIN_CODES); the restore keeps no other code.
+  "SymptomDefinition.code": "FEVER",
   // A closed set (ASSESSMENT_WORDINGS); the export carries nothing else.
   "MentalHealthAssessment.wording": "unvalidated_translation",
   "CorrelationPattern.qValue": 0.04,
@@ -1432,6 +1618,26 @@ export const FILL_OVERRIDES: Readonly<Record<string, unknown>> = {
     { length: 24 },
     (_, hour) => (hour < 6 ? -1 : 350),
   ),
+  // CHECK in migration 0517: text day keys are `YYYY-MM-DD`.
+  "MenstrualCycle.endDate": "2026-10-28",
+  "MenstrualCycle.periodEndDate": "2026-10-05",
+  "MenstrualCycle.ovulationDate": "2026-10-15",
+  // The sensitive-category envelope is one sealed JSON object; a value the
+  // export cannot parse travels as the unreadable marker.
+  "CycleDayLog.sensitiveEncrypted": () =>
+    encrypt(JSON.stringify({ sexualActivity: true })),
+  // The pregnancy state is one sealed envelope the store opens; a tag it
+  // cannot read would restore as no state (`pregnancy-store.ts`).
+  "CycleProfile.pregnancyEncrypted": () =>
+    encrypt(
+      JSON.stringify({
+        state: "POSTPARTUM",
+        startDate: "2025-03-02",
+        dueDate: "2025-12-07",
+        deliveryDate: "2025-11-23",
+        ownerDecided: true,
+      }),
+    ),
 };
 
 /**
@@ -1563,14 +1769,21 @@ export const USER_FILL_OVERRIDES: Readonly<Record<string, unknown>> = {
   "User.homeTimezone": "Asia/Tokyo",
   "User.unitPreference": "imperial",
   "User.glucoseUnit": "mmol/L",
+  "User.medicineRegistry": "GB",
+  "User.insuranceNumberCountry": "US",
   "User.insightsPrivacyMode": "raw",
   "User.aiProvider": "LOCAL",
-  "User.aiBaseUrl": "https://llm.example.com/v1",
+  "User.aiLocalBaseUrl": "https://llm.example.com/v1",
   "User.aiCompatBaseUrl": "https://gateway.example.com/v1",
   "User.thresholdsJson": { WEIGHT: { min: 60, max: 80 } },
   // The restore admits goal by goal against the goals schema, so the generic
   // `{ roundTrip }` blob would be refused as an unknown key, not carried.
   "User.activityGoalsJson": { workoutsPerWeek: 4, stepsPerMonth: 250_000 },
+  // Admitted code by code against the target schema, like the goals above.
+  "User.nutrientTargetsJson": {
+    protein: { value: 120, direction: "target" },
+    sugar: { value: 40, direction: "limit" },
+  },
   "User.globalExcludedInjectionSites": ["THIGH_LEFT"],
   "User.avatarBytes": () => {
     const bytes = new Uint8Array(new ArrayBuffer(AVATAR_PNG.byteLength));

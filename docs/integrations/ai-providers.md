@@ -69,11 +69,63 @@ Edit the order in `/settings/ai`. Disable an entry without removing
 it by toggling its switch — a malformed chain on disk falls back to
 the default rather than 500-ing.
 
+## Chains per task
+
+Next to the fallback chain an account can keep named chains
+(`User.aiNamedChains`, parsed by `parseNamedChains` in
+`src/lib/ai/named-chains.ts`) and attach any AI capability to one of
+them under Settings, AI, "Chains per task". A chain is an ordered list
+of provider entries; each entry is the provider with the key and model
+saved for it, so attaching a one-entry chain pins one model on one key
+to one task.
+
+- **Unattached capabilities keep today's rules.** They read the default
+  chain: the fallback chain, or a named chain marked default, in which
+  case its entries take the fallback chain's place. Document reads and
+  supplement labels still prefer a local entry, the lab scan still keeps
+  the chain's own order, the central Codex is still appended behind the
+  opt-in, and the picked gateway still answers when the chain resolves
+  empty. Nobody who leaves the screen alone sees a change.
+- **An attached capability uses exactly its chain.** Its entries, in
+  their order, and nothing else: no document reorder, no central Codex
+  appended (it serves only where the chain lists it, and then only behind
+  the same opt-in), no gateway fallback, and the runner's "last working
+  provider" memo neither reorders the chain nor learns from it.
+- **One entry is a binding.** If that provider has no credential, the
+  capability reports `no_provider` in the `ai` block on `/api/auth/me`
+  and refuses; if it fails at call time there is nothing to fall back to.
+  The Coach and the document chat then say why: the provider timed out,
+  could not be reached, or answered with nothing.
+- **Every call is logged with its chain.** Each AI call writes
+  `ai.chain.served` (info) or `ai.chain.failed` (warn, with the failure
+  kind) carrying `chain` (`main`, `default:<id>` or `pinned:<id>`, the
+  chain's id, never its name), `capability` and `provider`, so the app's
+  own log answers which chain and provider served a call. Its
+  `duration_ms` is the call's own. The `failure` field is the kind
+  (`timeout`, `refused`, `unreachable`, …); `code` is the operating
+  system's error code behind it, and stays empty when there is none, as
+  for HealthLog's own response timeout. A background job that ends in a
+  failure writes `ai.job.failed` beside it, with the job's own code (for
+  example `provider_timeout`) and how long the job ran.
+- **Guardrails apply per chain.** Entries resolve under the same
+  credential policy (a delegate gets nothing; a managed profile gets the
+  source its guardian chose: the operator's key, nothing, or one chain the
+  guardian lends from their own account, see
+  [Account sharing](../self-hosting/account-sharing.md)), consent is decided from the
+  attached chain's entries under the capability's own rule, and the
+  egress re-check at the wire runs as before.
+- **Deleting a chain** returns its capabilities to Default; if it was the
+  default, the fallback chain becomes the default again.
+
+The settings screen shows, for each entry, whether input stays on the
+machine (`local`) or leaves it (every other provider). The chains travel
+in the account-settings backup; keys never do.
+
 ## OpenAI setup
 
 1. Sign in at <https://platform.openai.com/api-keys>.
-2. **Create new secret key.** Scope: "Restricted → Model capabilities
-   → Write" is sufficient for HealthLog's use of the Responses /
+2. **Create new secret key.** Scope: "Restricted > Model capabilities >
+   Write" is sufficient for HealthLog's use of the Responses /
    Chat Completions APIs.
 3. Copy the `sk-…` key.
 4. In HealthLog, open `/settings/ai`. Set provider to **OpenAI**,
@@ -101,10 +153,9 @@ dollars per month. A lighter override drops this further.
    paste the key, optionally override the model.
 
 The default model is `claude-sonnet-4-6` (`src/lib/ai/provider.ts`).
-The Anthropic client refuses to forward an Anthropic key to a stale
-`aiBaseUrl` even if one is parked in the shared column — Anthropic
-has no per-tenant base URL the UI exposes; the SDK default is the
-only correct endpoint.
+Anthropic has no per-tenant base URL the UI exposes; the SDK default
+is the only endpoint an Anthropic key is sent to. The Local provider's
+base URL belongs to Local alone and is never read for Anthropic.
 
 **Cost expectation.** A current Sonnet runs at a higher per-token
 cost than a lightweight OpenAI model but produces noticeably stronger
@@ -139,6 +190,15 @@ vllm serve Qwen/Qwen2.5-14B-Instruct \
 Base URL `http://<vllm-host>:8000/v1`, API key `your-shared-secret`,
 model `Qwen/Qwen2.5-14B-Instruct`. The local-client encrypts the
 API key at rest like every other provider credential.
+
+The Local provider keeps its own base URL and model. Selecting and
+saving another provider leaves them in place, so a named chain that
+lists Local keeps working, and the Local card always shows what is
+saved for it. The main chain is different: its `local` entry serves
+only while Local is the selected provider (or none is selected), so
+picking a gateway or a cloud provider stops requests to the Local
+host there, and the chain editor shows Local as unavailable. **Test** on the AI settings page probes the provider
+whose card is on screen and says which one it tested.
 
 **Private endpoints.** Any user of the instance can type a base URL,
 so HealthLog refuses one on a private address unless the operator has
@@ -228,6 +288,38 @@ once; Azure refuses it, and the request goes out again with
 deployment until the container restarts. Any other gateway that
 refuses `max_tokens` the same way is handled the same way.
 
+**Google Gemini.** Google serves Gemini on the same wire, so it goes
+in as a gateway; there is no separate Gemini provider.
+
+- Base URL: `https://generativelanguage.googleapis.com/v1beta/openai`
+  (Google's compatibility layer,
+  <https://ai.google.dev/gemini-api/docs/openai>).
+- API key: create one in Google AI Studio (<https://aistudio.google.com/apikey>)
+  and paste it into the gateway's key field.
+- Model: the bare model name, such as `gemini-3.8-flash` or
+  `gemini-flash-latest`. The endpoint's model listing spells them
+  `models/gemini-3.8-flash`; both spellings name the same model, and
+  the provider health check treats them alike.
+- What the endpoint accepts: chat, `max_tokens` and `temperature`,
+  JSON mode (`response_format`), `reasoning_effort` (the Reasoning
+  setting on the gateway entry), tool calls for the Coach, and images
+  (lab photos) as `image_url` data URLs. It refuses the `seed` field
+  that the briefing, status and summary calls send; HealthLog asks
+  once more without it and remembers that for the endpoint until the
+  container restarts.
+- Data use: under Google's Gemini API terms
+  (<https://ai.google.dev/gemini-api/terms>), prompts and replies on a
+  paid (billing-enabled) project are not used to improve Google's
+  products. On the free tier they may be, and may be read by human
+  reviewers, except for users in the EEA, Switzerland and the UK, where
+  the paid-tier rules apply. For health data a key from a project with
+  billing turned on is the safer choice.
+- Cost: Google bills per input and output token, with thinking tokens
+  counted as output; see <https://ai.google.dev/gemini-api/docs/pricing>.
+  A higher Reasoning setting spends more output tokens per call. A
+  prepaid project that runs out of credit
+  answers HTTP 402, which the provider health card shows as such.
+
 **When the gateway refuses.** OpenRouter answers a refused generation
 with HTTP 200 and the reason inside the body, so every refusal used to
 reach the provider health card as an empty reply with no status. It now
@@ -249,6 +341,48 @@ custom base URL must additionally be allowed via
 `ADMIN_AI_BASE_URL_ALLOWLIST` in the container environment. Neither
 the user-level Local provider nor the gateway provider reads that
 variable — both are governed by the SSRF guard above.
+
+## Coach budget for self-hosted models
+
+The Coach's limits are sized for a hosted model with a large context window:
+a data snapshot of 14,000 characters in the prompt, and 165,000 tokens, 16
+tool rounds and 200 seconds for one answer. A small local model cannot read a
+snapshot that large; a 64k-context model on its own GPU can read far more.
+Settings > AI > **Coach budget for self-hosted models** sets each of the four
+values separately for the Local provider and for the OpenAI-compatible
+gateway. An empty field keeps the built-in value.
+
+| Field                      | Built-in | Range             | Applies to                                   |
+| -------------------------- | -------- | ----------------- | -------------------------------------------- |
+| Snapshot size (characters) | 14,000   | 4,000 to 120,000  | the snapshot path (a provider without tools) |
+| Tokens per answer          | 165,000  | 20,000 to 600,000 | the tool path                                |
+| Tool rounds per answer     | 16       | 2 to 24           | the tool path                                |
+| Seconds per answer         | 200      | 30 to 600         | the tool path                                |
+
+The Local provider has no tool calling, so its Coach reads the snapshot and
+only the snapshot size matters there. A gateway with tool calling reads its
+data through tools, round by round, and runs under the three per-answer
+limits. The response timeout above still bounds each single model call.
+
+Which budget a turn runs under:
+
+- The first provider of the chain sets the budget.
+- A smaller snapshot size on a later provider of the chain wins, because a
+  fallback has to fit the prompt it is handed.
+- A chain with the operator's shared provider as a fallback never gets a
+  snapshot larger than the built-in one, and a turn the operator's provider
+  serves first keeps the operator limits whatever is set. A person cannot
+  raise what somebody else pays for.
+
+The settings write refuses a value outside its range, and every turn clamps
+the stored value again, so a restored backup or a hand-edited row cannot push
+a turn past the ceiling. A turn that runs on a custom budget is visible in the
+logs as `insights.coach.budget.custom`, with the four values it used. The
+daily token budget still applies on top.
+
+Rough starting points: a 7-8B model with an 8k context window does well with
+6,000 to 8,000 snapshot characters; a 32k context takes the built-in 14,000
+comfortably; a 64k context can take 40,000 to 60,000.
 
 ## ChatGPT OAuth (Codex)
 
@@ -276,6 +410,14 @@ UI setup:
    on 401 and persists the new tokens transparently
    (`src/lib/ai/provider.ts`).
 
+Which models a sign-in can use comes from the account's own model list,
+read the way the Codex CLI reads it. That read names a Codex client
+version, and the provider leaves out models that need a newer client.
+HealthLog sends `0.170.0` by default. When a new Codex release brings
+models that need a newer version, set `CODEX_CLIENT_VERSION` (plain
+`x.y.z`, e.g. `0.172.0`) and restart; the cached list is read again on
+the next request. An invalid value is ignored with a warning in the log.
+
 Disconnect cleanly from `/settings/ai` — `POST /api/auth/codex/disconnect`
 clears the encrypted token columns. The wire-level protocol is
 documented in `docs/codex-protocol-spec.md` for anyone who wants to
@@ -289,7 +431,7 @@ subscription-based AI account for the whole instance — an
 operator-shared subscription provider that users without any
 personal AI setup can opt into.
 
-- **Admin side.** Under **Admin → AI** the operator runs the same
+- **Admin side.** Under **Admin > AI** the operator runs the same
   device-code OAuth flow as the per-user connection
   (`POST /api/admin/central-codex/device-start` +
   `device-poll`). The tokens land AES-256-GCM-encrypted in the
@@ -344,8 +486,10 @@ at a glance that their context stayed on the host.
 
 The document vault is local-first by default: an uploaded document is
 only read by an external AI provider when you tap a per-document AI
-action, and every text-layer PDF is indexed for search locally with no
-egress at all — **unless you opt into automatic AI reading in AI
+action, every text-layer PDF is indexed for search locally with no
+egress at all, and since 1.50 a scanned PDF or a photo is read by OCR on
+the server and a lab report's values are read by rule for the review
+([documents without AI](../using/documents-without-ai.md)) — **unless you opt into automatic AI reading in AI
 settings** (next section).
 
 ## Automatic document reading (opt-in)
@@ -438,7 +582,11 @@ the document-AI actions per user per hour. Read/index, extract,
 suggest and summarise share one bucket, and a slot is only consumed
 when a request actually reaches the provider — a request that fails
 during input preparation (unreadable file, exhausted daily budget,
-malformed body) hands its slot back. Raise it when users batch-read
+malformed body) hands its slot back. A request that reaches the
+provider keeps its slot even when the provider fails, times out or
+answers with nothing, so diagnosing a broken local model can use up the
+hour's slots; while you do, use **Test** under Settings > AI, which
+draws on its own allowance. Raise it when users batch-read
 many documents against a generous provider budget; lower it on a
 tight one. The 429 names the actual wait (the window is an hour) and
 carries the reset instant in `X-RateLimit-Reset`.
@@ -473,7 +621,8 @@ same for lab-report scans. The photo or PDF scan and the browser-OCR
 text scan share one bucket per user, and a scan that fails before the
 provider is called (malformed body, file too large or not an image or
 PDF, a PDF that cannot be rendered, exhausted daily budget) hands its
-slot back. Raise it when users scan a stack of reports at once; the
+slot back; a scan that reached the provider keeps it, failed or not.
+Raise it when users scan a stack of reports at once; the
 daily AI budget still bounds the cost.
 
 All four variables must also be listed in the compose

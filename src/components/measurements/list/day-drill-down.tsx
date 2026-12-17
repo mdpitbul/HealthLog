@@ -7,9 +7,8 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { QueryErrorRow } from "@/components/ui/query-error-row";
 import { useAuth } from "@/hooks/use-auth";
 import { apiGet } from "@/lib/api/api-fetch";
-import { formatDateTime } from "@/lib/format";
 import { formatDurationMinutes } from "@/lib/i18n/duration";
-import { useTranslations } from "@/lib/i18n/context";
+import { useFormatters, useTranslations } from "@/lib/i18n/context";
 import { queryKeys } from "@/lib/query-keys";
 
 import { sleepStageLabel, type Measurement } from "./list-model";
@@ -32,6 +31,7 @@ export function DayDrillDown({
   layout: "desktop" | "mobile";
 }) {
   const { t } = useTranslations();
+  const fmt = useFormatters();
   const { isAuthenticated } = useAuth();
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: queryKeys.measurementDrilldown(type, dayKey),
@@ -74,11 +74,7 @@ export function DayDrillDown({
   const rows = data?.measurements ?? [];
   if (rows.length === 0) {
     return (
-      <EmptyState
-        variant="plain"
-        size="compact"
-        title={t("measurements.emptyDescription")}
-      />
+      <EmptyState variant="plain" title={t("measurements.emptyDescription")} />
     );
   }
   // For SLEEP_DURATION the drill-down rows are stage segments;
@@ -95,7 +91,7 @@ export function DayDrillDown({
             <span className="text-muted-foreground tabular-nums">
               {isSleep
                 ? sleepStageLabel(s.sleepStage, t)
-                : formatDateTime(s.measuredAt)}
+                : fmt.dateTime(s.measuredAt)}
             </span>
             <span className="font-medium tabular-nums">
               {isSleep
@@ -117,7 +113,7 @@ export function DayDrillDown({
           <span className="text-muted-foreground tabular-nums">
             {isSleep
               ? sleepStageLabel(s.sleepStage, t)
-              : formatDateTime(s.measuredAt)}
+              : fmt.dateTime(s.measuredAt)}
           </span>
           <span className="font-medium tabular-nums">
             {isSleep ? formatDurationMinutes(s.value, t) : `${s.value} ${unit}`}
@@ -149,7 +145,7 @@ export function SleepNightCaption({ m }: { m: Measurement }) {
   if (parts.length === 0) return null;
   return (
     <span className="text-muted-foreground ml-2 text-xs font-normal">
-      {parts.join(" · ")}
+      {parts.join(", ")}
     </span>
   );
 }

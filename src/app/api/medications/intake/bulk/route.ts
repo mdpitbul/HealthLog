@@ -36,8 +36,7 @@
  * Response (always 200): processed / inserted / duplicates / skipped /
  * entries[] mirroring the measurements + workouts batch envelope.
  *
- * Locked contract — see `.planning/v15-ios-handoff/06-ios-responsibilities.md`
- * §"Cumulative metrics" sibling section for the SyncMode rationale.
+ * Locked contract with the iOS client.
  */
 import { auditLog } from "@/lib/auth/audit";
 import { NextRequest } from "next/server";
@@ -54,6 +53,7 @@ import {
   sanitiseZodIssues,
 } from "@/lib/api-response";
 import { withIdempotency } from "@/lib/idempotency";
+import { withIngestAdmission } from "@/lib/ingest/admission";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { HEALTHKIT_REQUEST_SYNC_TRIGGERS } from "@/lib/integrations/healthkit-type-sync";
 import {
@@ -141,7 +141,9 @@ const bulkPayloadSchema = z.object({
   syncTrigger: z.enum(HEALTHKIT_REQUEST_SYNC_TRIGGERS).optional(),
 });
 
-export const POST = apiHandler(withIdempotency<[NextRequest]>(postBulk));
+export const POST = apiHandler(
+  withIngestAdmission(withIdempotency<[NextRequest]>(postBulk)),
+);
 
 async function postBulk(request: NextRequest): Promise<Response> {
   // Metered by this route's own bulk bucket below, not the shared per-account

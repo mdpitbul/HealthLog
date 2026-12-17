@@ -11,7 +11,10 @@ const hookState = vi.hoisted(() => ({
 // These fixtures are the caller's own record, which is every kind; the
 // delegation cases are covered in
 // `src/components/__tests__/delegated-write-affordances.test.tsx`.
-vi.mock("@/hooks/use-record-capabilities", () => ({
+vi.mock("@/hooks/use-record-capabilities", async (importOriginal) => ({
+  holdsOwnerRights: (
+    await importOriginal<typeof import("@/hooks/use-record-capabilities")>()
+  ).holdsOwnerRights,
   useRecordCapabilities: () => ({
     inSharedRecord: false,
     canWrite: false,
@@ -49,6 +52,10 @@ vi.mock("react", async (importOriginal) => {
     },
   };
 });
+
+vi.mock("@/components/measurements/entry/use-entry-recall", () => ({
+  useRecentEntryTypes: () => [],
+}));
 
 vi.mock("@/lib/i18n/context", () => ({
   useTranslations: () => ({ t: (key: string) => key }),

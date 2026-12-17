@@ -29,6 +29,7 @@
  */
 import { ENVIRONMENT_FIELDS } from "@/lib/environment/fields";
 import type { ModuleKey } from "@/lib/modules/registry";
+import { ownValue } from "@/lib/own-key";
 
 /**
  * The surface families. The part of an id before the first `:`.
@@ -55,6 +56,12 @@ import type { ModuleKey } from "@/lib/modules/registry";
  *    readiness inventory leaves it out the same way.
  *  - `search`: a source the in-app record search reads, by its
  *    `SearchSourceKey`. A source whose owner is off is not read at all.
+ *  - `stall-source`: a source the SYNC_STALLED rule watches, by its
+ *    connection key. A source whose data reaches one module only goes
+ *    unmentioned while that module is off: the ask, the Today line and the
+ *    push all leave it out.
+ *  - `setup-task`: a row of a person's setup card, by its `PersonTaskId`.
+ *    A task whose owner is off is not offered at all.
  */
 export const SURFACE_KINDS = [
   "nav",
@@ -73,6 +80,8 @@ export const SURFACE_KINDS = [
   "day-section",
   "timeline-lane",
   "search",
+  "stall-source",
+  "setup-task",
 ] as const;
 
 export type SurfaceKind = (typeof SURFACE_KINDS)[number];
@@ -85,8 +94,10 @@ const STATIC_SURFACE_MODULE = {
   "nav:/cycle": "cycle",
   "nav:/medications": "medications",
   "nav:/labs": "labs",
+  "nav:/imaging": "imaging",
   "nav:/illness": "illness",
   "nav:/vaccinations": "vaccinations",
+  "nav:/seizures": "seizures",
   "nav:/documents": "inboundDocuments",
   "nav:/coach": "coach",
   "nav:/achievements": "achievements",
@@ -119,10 +130,6 @@ const STATIC_SURFACE_MODULE = {
 
   // ── Insights overview blocks ──
   "overview:cycle-summary": "cycle",
-  // The cycle ring rides the wellness-scores strip rather than being a
-  // section of its own; it follows the same key as the cycle summary, so the
-  // two cannot disagree.
-  "overview:cycle-ring": "cycle",
   // Breathing disturbances are measured overnight; the screening card is the
   // sleep module's.
   "overview:breathing": "sleep",
@@ -139,6 +146,7 @@ const STATIC_SURFACE_MODULE = {
   "capture:workout": "workouts",
   // v1.40 — an occurrence of a person-defined symptom rides the illness module.
   "capture:symptom": "illness",
+  "capture:seizure": "seizures",
   "capture:lifeEvent": "timeline",
 
   // ── Dashboard widgets ──
@@ -157,12 +165,16 @@ const STATIC_SURFACE_MODULE = {
   "widget:breathingDisturbances": "sleep",
   // The fluid-intake tile reads the nutrient store.
   "widget:waterIntake": "nutrients",
+  // The energy-intake tile reads the same store.
+  "widget:energyIntake": "nutrients",
 
   // ── Dashboard summary keys ──
   "summary:SLEEP_DURATION": "sleep",
   "summary:BLOOD_GLUCOSE": "glucose",
   // Blood ketones sit beside glucose: same meter, same module.
   "summary:BLOOD_KETONES": "glucose",
+  // Insulin doses belong with the glucose they are given against.
+  "summary:INSULIN_DELIVERY": "glucose",
   "summary:CARDIO_RECOVERY": "recovery",
   // The recovery module owns the resting_hr domain (`measurement-scope.ts`),
   // so the server gates the type on it; the form and the dashboard follow.
@@ -179,6 +191,7 @@ const STATIC_SURFACE_MODULE = {
   // Synthetic keys: derived from `NutrientIntakeDay` and `MoodEntry` rather
   // than a `MeasurementType`, riding the same gate.
   "summary:NUTRIENT_WATER": "nutrients",
+  "summary:NUTRIENT_ENERGY": "nutrients",
   "summary:MOOD_ENTRY": "mood",
 
   // ── Derived scores ──
@@ -240,6 +253,7 @@ const STATIC_SURFACE_MODULE = {
   // ambient movement like steps and carry no owner.
   "correlation:HYDRATION": "nutrients",
   "correlation:CAFFEINE": "nutrients",
+  "correlation:ENERGY_BALANCE": "nutrients",
   "correlation:NUTRIENT": "nutrients",
   "correlation:ALCOHOL": "mood",
   "correlation:WORKOUT_MINUTES": "workouts",
@@ -262,6 +276,7 @@ const STATIC_SURFACE_MODULE = {
   "day-section:illness": "illness",
   // Person-defined symptoms ride the illness module, as everywhere else.
   "day-section:symptoms": "illness",
+  "day-section:seizures": "seizures",
   "day-section:labs": "labs",
   "day-section:vaccinations": "vaccinations",
   "day-section:documents": "inboundDocuments",
@@ -280,6 +295,7 @@ const STATIC_SURFACE_MODULE = {
   "timeline-lane:medications": "medications",
   "timeline-lane:vaccinations": "vaccinations",
   "timeline-lane:labs": "labs",
+  "timeline-lane:seizures": "seizures",
   "timeline-lane:documents": "inboundDocuments",
   "timeline-lane:cycle": "cycle",
 
@@ -291,12 +307,21 @@ const STATIC_SURFACE_MODULE = {
   "search:vaccination": "vaccinations",
   "search:labAnalyte": "labs",
   "search:labNote": "labs",
+  "search:imaging": "imaging",
   "search:medication": "medications",
   "search:symptom": "illness",
   "search:symptomNote": "illness",
   "search:workout": "workouts",
   "search:moodNote": "mood",
   "search:illnessNote": "illness",
+
+  // ── Quiet sources (1.50) ──
+  // Nightscout brings glucose and nothing else; every other source feeds a
+  // core domain or several modules, so none of them has an owner here.
+  "stall-source:nightscout": "glucose",
+
+  // ── Setup tasks (1.50) ──
+  "setup-task:medication": "medications",
 } as const satisfies Record<string, ModuleKey>;
 
 /** A surface id the map declares literally. */
@@ -327,9 +352,7 @@ export type SurfaceModuleMap = Partial<Record<ModuleKey, boolean>>;
 
 /** The module that owns a surface, or `undefined` for an unowned one. */
 export function surfaceModule(surfaceId: string): ModuleKey | undefined {
-  return Object.prototype.hasOwnProperty.call(SURFACE_MODULE, surfaceId)
-    ? SURFACE_MODULE[surfaceId]
-    : undefined;
+  return ownValue(SURFACE_MODULE, surfaceId);
 }
 
 /**
@@ -358,11 +381,11 @@ export function surfaceModulesOfKind(
   kind: SurfaceKind,
 ): Partial<Record<string, ModuleKey>> {
   const prefix = `${kind}:`;
-  const out: Partial<Record<string, ModuleKey>> = {};
-  for (const [id, owner] of Object.entries(SURFACE_MODULE)) {
-    if (id.startsWith(prefix)) out[id.slice(prefix.length)] = owner;
-  }
-  return out;
+  return Object.fromEntries(
+    Object.entries(SURFACE_MODULE)
+      .filter(([id]) => id.startsWith(prefix))
+      .map(([id, owner]) => [id.slice(prefix.length), owner]),
+  );
 }
 
 /**

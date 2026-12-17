@@ -17,7 +17,7 @@
 # future change to one of the stages cannot pair them wrongly.
 
 # ── Stage 1: Dependencies ──────────────────────────────────
-FROM node:22-trixie-slim@sha256:be1e2a3dc2c4fd68cdfadad2a696a280e0d2749098bee509230174d72fb768c6 AS deps
+FROM node:22-trixie-slim@sha256:68c76cfad89921b927eae28ba21407475e29d0ce450afcdbe70c1532db042b64 AS deps
 RUN corepack enable && corepack prepare pnpm@11.15.1 --activate
 WORKDIR /app
 
@@ -29,7 +29,7 @@ COPY scripts/prepare.mjs scripts/prepare.mjs
 RUN pnpm install --frozen-lockfile --prod=false
 
 # ── Stage 2: Build ─────────────────────────────────────────
-FROM node:22-trixie-slim@sha256:be1e2a3dc2c4fd68cdfadad2a696a280e0d2749098bee509230174d72fb768c6 AS builder
+FROM node:22-trixie-slim@sha256:68c76cfad89921b927eae28ba21407475e29d0ce450afcdbe70c1532db042b64 AS builder
 RUN corepack enable && corepack prepare pnpm@11.15.1 --activate
 WORKDIR /app
 
@@ -56,6 +56,12 @@ ENV NEXT_PUBLIC_APP_VERSION=$NEXT_PUBLIC_APP_VERSION
 ARG NEXT_PUBLIC_APP_BUILD_SHA
 ENV NEXT_PUBLIC_APP_BUILD_SHA=$NEXT_PUBLIC_APP_BUILD_SHA
 
+# Which image line this is (release, edge, nightly), from the workflow that
+# builds it. Inlined at build time like the SHA; /api/version reports it as
+# `channel` (src/lib/admin/update-channel.ts). Unset means a release.
+ARG NEXT_PUBLIC_APP_CHANNEL
+ENV NEXT_PUBLIC_APP_CHANNEL=$NEXT_PUBLIC_APP_CHANNEL
+
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 
@@ -68,6 +74,18 @@ ENV NEXT_TELEMETRY_DISABLED=1
 # worker exceeds the default ~4 GiB old-space ceiling; the runner stage below
 # starts fresh and therefore does not inherit this setting.
 RUN NODE_OPTIONS=--max-old-space-size=8192 pnpm build
+
+# The licence and notice files of every package the application ships: the
+# production tree and the build packages whose files are in the output
+# (THIRD_PARTY_NOTICES.md). Written from this stage's install, so it lists the
+# platform builds of this architecture; a licence the policy refuses fails the
+# build. Every package the standalone trace copied is listed too: the tracer
+# can pick up a version outside the production closure (a module required
+# without being declared resolves through pnpm's hidden hoist). The runner
+# stage checks the finished filesystem against this file, and the release
+# pipeline checks the image's SBOM against it.
+RUN node scripts/third-party-notices.mjs --bundle-pnpm /app/THIRD_PARTY_LICENSES.txt \
+      --traced /app/.next/standalone
 
 # Record which pdfjs-dist the top-level dependency actually resolves to. pnpm
 # links a direct dependency at `node_modules/<name>`, so this reads the exact
@@ -87,6 +105,11 @@ RUN node -p "require('/app/node_modules/@napi-rs/canvas/package.json').version" 
 # stage can check the catalogs the image actually carries.
 RUN node scripts/verify-message-catalogs.mjs --dir messages \
       --config src/lib/i18n/config.ts --write /app/.message-locales
+# The OCR engine scanned documents are read with on the server, as a flat tree
+# of real files. It runs in the document reader's child process and starts its
+# WebAssembly core in a worker thread, so the standalone tracer sees none of
+# it; the runner copies this tree over the standalone `node_modules`.
+RUN node scripts/stage-ocr-runtime.mjs /app/.ocr-runtime
 
 # ── Stage 3: Migration CLI ─────────────────────────────────
 # Install the migration CLI, its config dependency, and a pinned launcher for
@@ -95,71 +118,97 @@ RUN node scripts/verify-message-catalogs.mjs --dir messages \
 # and the runner copies `/opt/prisma-cli` over, so npm never reaches the
 # runtime image.
 #
-# The `allowScripts` field is for npm 12 and later, which runs no dependency
-# install scripts unless package.json lists the package there. Three packages
-# here have one: `@prisma/engines` downloads the schema engine `migrate
-# deploy` runs, `prisma` checks its environment, and `esbuild` (under tsx)
-# checks its binary. The npm in this image still runs them without the field;
-# keeping it means a later npm major cannot drop the schema engine quietly.
-# Either way the runner asks for the engine file after the copy.
+# The install is `npm ci` against the committed `docker/prisma-cli/package.json`
+# and `package-lock.json`: every package in the tree arrives at the version and
+# integrity hash the lockfile records, and `npm ci` refuses to start when the
+# two files disagree. Bump a version there, regenerate the lockfile on this
+# base image (`npm install --package-lock-only --omit=dev` inside
+# `docker/prisma-cli`), and commit both. Dependabot watches that directory.
+# The CLI versions move with the app's `prisma` and `dotenv` entries in
+# `package.json`; `scripts/__tests__/release-workflows.test.ts` holds that.
+#
+# The `allowScripts` field in that package.json is for npm 12 and later,
+# which runs no dependency install scripts unless package.json lists the
+# package there. Three packages here have one: `@prisma/engines` downloads the
+# schema engine `migrate deploy` runs, `prisma` checks its environment, and
+# `esbuild` (under tsx) checks its binary. The npm in this image still runs
+# them without the field; keeping it means a later npm major cannot drop the
+# schema engine quietly. Either way the runner asks for the engine file after
+# the copy.
 #
 # This install belongs to npm, not pnpm, so the `overrides` block in
 # `pnpm-workspace.yaml` does not reach it: a package pinned there for the app
 # tree still arrives here at whatever version Prisma asks for. That is not
-# hypothetical. `prisma@7.8.0` resolves `@prisma/config@7.8.0`, which resolves
+# hypothetical. `prisma@7.8.0` resolved `@prisma/config@7.8.0`, which resolved
 # `deepmerge-ts@7.1.5`, and the image scan reported CVE-2026-40345 (HIGH,
 # stack exhaustion on recursive merges) against `/opt/prisma-cli` on a commit
-# whose dependency audit over the app tree was green. Two installs, two
-# override mechanisms, one of them set. `overrides` is npm's own mechanism and
-# `npm pkg set` writes it into the package.json that `npm init -y` just
-# created, before anything resolves.
-#
-# Measured by rebuilding this exact install both ways: without the field
-# `deepmerge-ts@7.1.5` lands, with it `8.0.1` lands and `prisma --version`
-# still reports 7.8.0. Keep the range in step with the entry in
-# `pnpm-workspace.yaml` — they are one decision applied to two package
-# managers, and a fix that lands in only one of them is the defect above.
-#
-# The same class recurred on 2026-09-02: the image scan reported
-# `@hono/node-server@1.19.11` (GHSA-frvp-7c67-39w9, CVE-2026-39406) and
-# `valibot@1.2.0` (CVE-2026-59952) under this path, both reached through
-# `prisma -> @prisma/dev`, while the app tree carried 1.19.17 and a pin the
-# npm install never reads. Rebuilding this install both ways confirms it:
-# without the two fields below npm resolves 1.19.11 and 1.2.0, with them it
-# resolves 1.19.17 and 1.4.2, and `prisma --version` still reports 7.8.0.
-FROM node:22-trixie-slim@sha256:be1e2a3dc2c4fd68cdfadad2a696a280e0d2749098bee509230174d72fb768c6 AS prisma-cli
-RUN mkdir -p /opt/prisma-cli && \
-    cd /opt/prisma-cli && \
-    npm init -y && \
-    npm pkg set 'overrides.deepmerge-ts=^8.0.0' && \
-    npm pkg set 'overrides.mysql2=^3.22.0' && \
-    npm pkg set 'overrides.@hono/node-server=^2.1.3' && \
-    npm pkg set 'overrides.valibot=^1.4.2' && \
-    npm pkg set 'allowScripts.@prisma/engines=true' 'allowScripts.prisma=true' 'allowScripts.esbuild=true' --json && \
-    npm install --omit=dev prisma@7.10.1 @prisma/engines@7.10.1 tsx@4.23.1 dotenv@18.0.9 --no-fund --no-audit
+# whose dependency audit over the app tree was green. The same class recurred
+# on 2026-09-02 with `@hono/node-server@1.19.11` (GHSA-frvp-7c67-39w9,
+# CVE-2026-39406) and `valibot@1.2.0` (CVE-2026-59952), both reached through
+# `prisma -> @prisma/dev`. So the stage's package.json carries its own
+# `overrides`, and each range there stays in step with the entry in
+# `pnpm-workspace.yaml`: they are one decision applied to two package
+# managers, and `dependency-override-lockstep-guard.test.ts` fails when they
+# part.
+FROM node:22-trixie-slim@sha256:68c76cfad89921b927eae28ba21407475e29d0ce450afcdbe70c1532db042b64 AS prisma-cli
+WORKDIR /opt/prisma-cli
+COPY docker/prisma-cli/package.json docker/prisma-cli/package-lock.json ./
+RUN npm ci --omit=dev --no-fund --no-audit
+# The licence and notice files of every package this install put in place,
+# in one file beside it (THIRD_PARTY_NOTICES.md). The script refuses a licence
+# the project's policy does not allow, and needs nothing but Node.
+COPY scripts/third-party-notices.mjs /tmp/third-party-notices.mjs
+RUN node /tmp/third-party-notices.mjs --bundle-npm /opt/prisma-cli \
+      --out /opt/prisma-cli/THIRD_PARTY_LICENSES.txt && \
+    rm /tmp/third-party-notices.mjs
 
 # ── Stage 4: PostgreSQL client ─────────────────────────────
-# pg_dump and pg_restore of the bundled database's major, taken from the
-# official PostgreSQL image (Debian trixie, the runner's own release; its
-# binaries are the PGDG builds) together with the libpq they link. Debian
-# trixie itself ships major 17. The PGDG apt package was the other route: it
-# brings Perl and Debian's version-picking wrapper scripts for two binaries
-# the app calls by name, and its repository drops a minor once the next one
-# is out, so a pinned package version stops installing. A digest-pinned
-# image stays buildable, and Dependabot proposes its next minor the way it
-# does for the bundled database. The libpq file is found through the loader
-# rather than by an architecture path, so the step is the same on amd64 and
-# arm64.
-FROM postgres:18.6-trixie@sha256:3a4264520e121176619f54ff867d12774bc81e95e7b84db58d63bccdb6144b81 AS pgclient
+# pg_dump and pg_restore of the newest PostgreSQL major this project
+# supports, taken from the official PostgreSQL image (Debian trixie, the
+# runner's own release; its binaries are the PGDG builds) together with the
+# libpq they link. Debian trixie itself ships major 17.
+#
+# The client leads the bundled database rather than matching it, because the
+# compatibility runs one way only: a client reads servers of its own major
+# and older and refuses a newer one outright ("aborting because of server
+# version mismatch"). Whatever major stands here is therefore the ceiling on
+# the server an install may run — the installs that bring their own database
+# included, which docs/ops/postgres-major-upgrade.md invites. A ceiling
+# below the current major takes those installs down at their next migration,
+# having stopped their nightly dumps unnoticed well before that. So: this
+# pin names the newest major the project supports, the bundled database in
+# docker-compose.yml is at or below it, and
+# src/__tests__/runtime-package-pins.test.ts holds that order.
+#
+# The PGDG apt package was the other route: it brings Perl and Debian's
+# version-picking wrapper scripts for two binaries the app calls by name,
+# and its repository drops a minor once the next one is out, so a pinned
+# package version stops installing. A digest-pinned image stays buildable,
+# and Dependabot proposes its next minor the way it does for the bundled
+# database. The libpq file is found through the loader rather than by an
+# architecture path, so the step is the same on amd64 and arm64.
+FROM postgres:19.0-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e AS pgclient
 RUN set -eu; \
     mkdir -p /out/bin /out/lib; \
-    cp /usr/lib/postgresql/18/bin/pg_dump /usr/lib/postgresql/18/bin/pg_restore /out/bin/; \
-    LIBPQ="$(ldd /usr/lib/postgresql/18/bin/pg_dump | awk '$1 == "libpq.so.5" { print $3 }')"; \
+    cp /usr/lib/postgresql/19/bin/pg_dump /usr/lib/postgresql/19/bin/pg_restore /out/bin/; \
+    LIBPQ="$(ldd /usr/lib/postgresql/19/bin/pg_dump | awk '$1 == "libpq.so.5" { print $3 }')"; \
     [ -n "$LIBPQ" ] || { echo "ERROR: pg_dump links no libpq.so.5"; exit 1; }; \
     cp -L "$LIBPQ" /out/lib/libpq.so.5
 
+# pg_dump and pg_restore of PostgreSQL 16, the oldest major an install may
+# run its own database on. The newer client reads a 16 server, but its
+# pg_restore opens the session with `SET transaction_timeout`, a setting 16
+# does not have, and the restore stops there (#1431). The dump and restore
+# code takes the oldest client whose major is not below the server's, so a
+# 16 server is dumped and restored by this one. It links the same libraries
+# as the newer client and uses that client's libpq.
+FROM postgres:16.16-trixie@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a AS pgclient16
+RUN set -eu; \
+    mkdir -p /out/bin; \
+    cp /usr/lib/postgresql/16/bin/pg_dump /usr/lib/postgresql/16/bin/pg_restore /out/bin/
+
 # ── Stage 5: Production runner ─────────────────────────────
-FROM node:22-trixie-slim@sha256:be1e2a3dc2c4fd68cdfadad2a696a280e0d2749098bee509230174d72fb768c6 AS runner
+FROM node:22-trixie-slim@sha256:68c76cfad89921b927eae28ba21407475e29d0ce450afcdbe70c1532db042b64 AS runner
 # The package managers the base ships (npm, npx, corepack, yarn) go first.
 # Nothing at runtime installs a package, and the bundled npm carried the only
 # HIGH findings with a fix the image scan reported. Removed in a later layer,
@@ -175,26 +224,43 @@ FROM node:22-trixie-slim@sha256:be1e2a3dc2c4fd68cdfadad2a696a280e0d2749098bee509
 # has not absorbed yet (the digest pin stays for build reproducibility;
 # security patches from the Debian archive override it deliberately —
 # CVE-2026-14456 in openssl was the first instance the container scan caught
-# between base-image rebuilds).
+# between base-image rebuilds). That only happens when the step runs. The
+# published builds reuse a layer cache, and the text of this RUN never
+# changes, so on its own BuildKit would serve the layer from the first build
+# and the upgrade would not run again until the base digest moved: a fix
+# Debian published in between stayed out of every image. The
+# OS_PACKAGES_REFRESH build-arg below closes that. The workflows that publish
+# an image (docker-publish.yml, edge-image.yml) pass a value unique to the
+# run, a changed build-arg invalidates the first RUN after its declaration,
+# and so this step fetches the current archive on every published build. The
+# runner instructions after it rebuild too; they are copies and checks, the
+# deps and builder stages keep their cache. A local build without the arg
+# behaves as before: it re-runs the step only when nothing is cached.
+# `src/__tests__/os-package-refresh-guard.test.ts` holds both ends.
 #
 # `pg_dump` and `pg_restore` serve the nightly database dump, the
 # pre-migration dump in the entrypoint and the `db-restore` service
-# (docs/ops/disaster-recovery.md). Major 18 matches the bundled database; a
-# client dumps servers of its own major and older, so it also serves an
-# install still on its own Postgres 16. The two binaries and their libpq come
+# (docs/ops/disaster-recovery.md). Major 19 is the newest major the project
+# supports; a client reads servers of its own major and older, so one client
+# serves the bundled database on 18, an install on its own Postgres 17,
+# and an install that has moved its own server to 19 — which an 18 client
+# refuses, taking that install down. A server on 16 gets the 16 client from
+# the `pgclient16` stage, because the newer pg_restore cannot restore into it. The two binaries and their libpq come
 # from the `pgclient` stage above; the Debian libraries libpq links
 # (Kerberos, LDAP, SASL) come from apt below, so the build-time upgrade and
 # the image scan see them. The copied binaries are outside dpkg: the scan
 # does not see them and `apt-get upgrade` does not patch them, so a
 # PostgreSQL client fix arrives by moving the `pgclient` pin.
-# `src/__tests__/runtime-package-pins.test.ts` holds that pin to the bundled
-# database's minor in docker-compose.yml.
+# `src/__tests__/runtime-package-pins.test.ts` keeps that pin at or above the
+# bundled database's major in docker-compose.yml.
 #
 # `ca-certificates` is the system trust store the OpenSSL-linked tools use
 # (the Prisma schema engine, libpq) for a TLS connection to the database.
 # `tar` and `gzip` for the GeoLite2 extraction and `sh` (dash) for the
 # entrypoint are part of the Debian base.
+ARG OS_PACKAGES_REFRESH
 RUN set -eux; \
+    echo "OS package refresh: ${OS_PACKAGES_REFRESH:-unset}"; \
     rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
       /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
       /usr/local/bin/yarn /usr/local/bin/yarnpkg /opt/yarn-v*; \
@@ -206,12 +272,17 @@ RUN set -eux; \
       ca-certificates tzdata libgssapi-krb5-2 libldap2 libsasl2-2; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /root/.npm /root/.cache
-COPY --from=pgclient /out/bin/ /usr/lib/postgresql/18/bin/
-COPY --from=pgclient /out/lib/libpq.so.5 /usr/lib/postgresql/18/lib/libpq.so.5
-RUN echo /usr/lib/postgresql/18/lib > /etc/ld.so.conf.d/postgresql-18.conf && \
+COPY --from=pgclient /out/bin/ /usr/lib/postgresql/19/bin/
+COPY --from=pgclient /out/lib/libpq.so.5 /usr/lib/postgresql/19/lib/libpq.so.5
+COPY --from=pgclient16 /out/bin/ /usr/lib/postgresql/16/bin/
+RUN echo /usr/lib/postgresql/19/lib > /etc/ld.so.conf.d/postgresql-19.conf && \
     ldconfig && \
-    ! ldd /usr/lib/postgresql/18/bin/pg_dump /usr/lib/postgresql/18/bin/pg_restore | grep -q "not found"
-ENV PATH=/usr/lib/postgresql/18/bin:$PATH
+    ! ldd /usr/lib/postgresql/19/bin/pg_dump /usr/lib/postgresql/19/bin/pg_restore \
+      /usr/lib/postgresql/16/bin/pg_dump /usr/lib/postgresql/16/bin/pg_restore | grep -q "not found"
+ENV PATH=/usr/lib/postgresql/19/bin:$PATH
+# The older clients beside the one on PATH (src/lib/database-backup/dump-core.mjs,
+# `installedClients`).
+ENV PG_CLIENT_BIN_DIRS=/usr/lib/postgresql/16/bin
 # The builder and the runner start from the same image, so the two agree
 # today. The check stays: it fails the build the day one of them moves to
 # another base or another Node major without the other.
@@ -254,6 +325,9 @@ ENV NEXT_PUBLIC_APP_VERSION=$NEXT_PUBLIC_APP_VERSION
 # deploy). Provided by docker-publish.yml alongside the version arg.
 ARG NEXT_PUBLIC_APP_BUILD_SHA
 ENV NEXT_PUBLIC_APP_BUILD_SHA=$NEXT_PUBLIC_APP_BUILD_SHA
+# The image line, as in the builder stage.
+ARG NEXT_PUBLIC_APP_CHANNEL
+ENV NEXT_PUBLIC_APP_CHANNEL=$NEXT_PUBLIC_APP_CHANNEL
 
 RUN groupadd --system --gid 1001 nodejs && \
     useradd --system --uid 1001 --gid nodejs --create-home --home-dir /home/nextjs \
@@ -270,6 +344,8 @@ RUN mkdir -p /var/lib/healthlog/backups && \
 
 # Copy built assets
 COPY --from=builder /app/public ./public
+# The project licence and the third-party notices travel with every copy.
+COPY --from=builder /app/LICENSE /app/THIRD_PARTY_NOTICES.md /app/THIRD_PARTY_LICENSES.txt ./
 # The server reads its message catalogs from here on first use, one locale at
 # a time (src/lib/i18n/server-catalogs.ts); they are not bundled.
 COPY --from=builder /app/messages ./messages
@@ -296,6 +372,11 @@ COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 # '/app/node_modules/pg/lib/index.js'" on both architectures. Declaring the
 # runtime requirement makes the two resolve to the same copy by construction.
 RUN node -e "require.resolve('pg-boss'); require.resolve('pg')"
+# The activity FIT decoder is external too, but Turbopack loads it as ES module
+# through a hashed alias under .next/node_modules rather than from the top
+# level, and the tracer copies only its ESM build. Assert exactly that path:
+# the alias exists and its entry imports.
+RUN node --input-type=module -e "import { readdirSync } from 'node:fs'; const d = readdirSync('/app/.next/node_modules').find((n) => n.startsWith('fit-file-parser-')); if (!d) throw new Error('fit-file-parser is missing from the standalone output'); const m = await import('/app/.next/node_modules/' + d + '/dist/fit-parser.js'); if (typeof m.default !== 'function') throw new Error('fit-file-parser has no default export');"
 
 # @napi-rs/canvas (document PDF rasterization): Next's file tracer copies the
 # native binary's package into the standalone tree but NOT the pnpm symlinks that
@@ -373,6 +454,15 @@ RUN set -e; \
     [ "$RESOLVED" = "$PDFJS_VERSION" ] || { echo "ERROR: hoisted pdfjs-dist is $RESOLVED, expected $PDFJS_VERSION"; exit 1; }; \
     echo "pdfjs-dist hoisted: $PDFJS_DIR (resolves as $RESOLVED)"
 
+# The OCR engine for scanned documents (`scripts/stage-ocr-runtime.mjs`), and
+# a start of it against the language data `public/tesseract/lang` carries:
+# the core file it picks and one file for every `@tesseract.js-data/*`
+# package in `package.json` (staged by `scripts/stage-tesseract-assets.mjs`)
+# have to be there and load, or the build fails instead of every scan
+# quietly staying unread.
+COPY --from=builder --chown=nextjs:nodejs /app/.ocr-runtime/ ./node_modules/
+RUN node --input-type=module -e "const { default: t } = await import('/app/node_modules/tesseract.js/src/index.js'); const { readdirSync, readFileSync } = await import('node:fs'); const langs = readdirSync('/app/public/tesseract/lang').filter((f) => f.endsWith('.traineddata.gz')).map((f) => f.slice(0, -'.traineddata.gz'.length)).sort(); const want = Object.keys(JSON.parse(readFileSync('/app/package.json', 'utf8')).devDependencies).filter((n) => n.startsWith('@tesseract.js-data/')).map((n) => n.slice('@tesseract.js-data/'.length)).sort(); if (want.length === 0 || want.join() !== langs.join()) throw new Error('language data ' + langs.join(',') + ' does not match package.json ' + want.join(',')); const w = await t.createWorker(langs, 1, { langPath: '/app/public/tesseract/lang', cacheMethod: 'none', gzip: true }); await w.terminate(); console.log('ocr engine loads with ' + langs.join('+'));"
+
 # Copy Prisma for migrations (schema, migration SQL, config, engines)
 COPY --from=builder /app/prisma ./prisma
 COPY --from=builder /app/prisma.config.ts ./prisma.config.ts
@@ -392,9 +482,11 @@ COPY --from=builder /app/src/generated ./src/generated
 # pending migration count, the second runs `migrate deploy` with its
 # lock-timeout retry. `db-dump.mjs` takes the dump before migrating, and
 # `db-restore.mjs` is the `db-restore` service; both share
-# `src/lib/database-backup/dump-core.mjs` with the app. The files are
-# root-owned, so the app user can run them but not edit them in place. The
-# directory around them stays the app user's.
+# `src/lib/database-backup/dump-core.mjs` with the app. `secret-files.mjs`
+# reads `<NAME>_FILE` secrets before anything else in the entrypoint, and
+# shares `src/lib/boot/secret-files.mjs` with the app and the scripts above.
+# The files are root-owned, so the app user can run them but not edit them in
+# place. The directory around them stays the app user's.
 COPY --from=builder /app/scripts/reset-password.mjs ./scripts/reset-password.mjs
 COPY --from=builder /app/scripts/pending-migrations.mjs ./scripts/pending-migrations.mjs
 COPY --from=builder /app/scripts/migrate-deploy.mjs ./scripts/migrate-deploy.mjs
@@ -404,7 +496,11 @@ COPY --from=builder /app/scripts/db-app-role.mjs ./scripts/db-app-role.mjs
 COPY --from=builder /app/src/lib/jobs/retired-measurement-indexes.mjs ./src/lib/jobs/retired-measurement-indexes.mjs
 COPY --from=builder /app/src/lib/database-backup/dump-core.mjs ./src/lib/database-backup/dump-core.mjs
 COPY --from=builder /app/src/lib/auth/argon2-params.mjs ./src/lib/auth/argon2-params.mjs
+COPY --from=builder /app/scripts/secret-files.mjs ./scripts/secret-files.mjs
+COPY --from=builder /app/src/lib/boot/secret-files.mjs ./src/lib/boot/secret-files.mjs
 COPY --from=builder /app/scripts/repair-intake-anomalies.ts ./scripts/repair-intake-anomalies.ts
+# The entrypoint's first step loads and, with no `_FILE` variable set, passes.
+RUN node scripts/secret-files.mjs check
 # Prove the reset CLI's imports resolve in this tree: with every import found
 # it stops at its own usage line; a missing module throws before reaching it.
 RUN node scripts/reset-password.mjs 2>&1 | grep -q "reset-password: usage:"
@@ -412,14 +508,16 @@ RUN node scripts/reset-password.mjs 2>&1 | grep -q "reset-password: usage:"
 RUN env -u DATABASE_URL node scripts/pending-migrations.mjs && \
     node --input-type=module -e "await import('pg')" && \
     node --input-type=module -e "await import('./scripts/migrate-deploy.mjs')"
-# The dump and restore scripts load, the client tools they run are the
-# major the bundled database runs, and the S3 client `db-restore --from-bucket`
+# The dump and restore scripts load, the client tools they run are the newest
+# major the project supports, and the S3 client `db-restore --from-bucket`
 # loads resolves from the shared module's place in the tree.
 RUN node scripts/db-dump.mjs 2>&1 | grep -q "db-dump: usage:" && \
     node --input-type=module -e "import { createRequire } from 'node:module'; createRequire('/app/src/lib/database-backup/dump-core.mjs').resolve('@aws-sdk/client-s3')" && \
     node scripts/db-restore.mjs 2>&1 | grep -q "db-restore: usage:" && \
-    pg_dump --version | grep -q "(PostgreSQL) 18\." && \
-    pg_restore --version | grep -q "(PostgreSQL) 18\."
+    pg_dump --version | grep -q "(PostgreSQL) 19\." && \
+    pg_restore --version | grep -q "(PostgreSQL) 19\." && \
+    /usr/lib/postgresql/16/bin/pg_dump --version | grep -q "(PostgreSQL) 16\." && \
+    /usr/lib/postgresql/16/bin/pg_restore --version | grep -q "(PostgreSQL) 16\."
 
 # The migration CLI from the `prisma-cli` stage. The Prisma config loads
 # dotenv from /app, so expose the isolated copy there. /opt/prisma-cli is
@@ -476,6 +574,16 @@ RUN printf '#!/bin/sh\nexec node /usr/local/lib/healthlog/wget-shim.mjs "$@"\n' 
     chmod 755 /usr/local/bin/wget && \
     wget 2>&1 | grep -q "health check shim" && \
     ! wget --no-verbose --tries=1 --spider http://127.0.0.1:9/api/health
+
+# Every npm package on the finished filesystem is in one of the two licence
+# bundles, found by the rule the SBOM scanner uses. The published image is
+# checked against its SBOM afterwards; this catches the same gap while the
+# image is built, so a pull request fails rather than the nightly.
+COPY --from=builder /app/scripts/third-party-notices.mjs /tmp/third-party-notices.mjs
+RUN node /tmp/third-party-notices.mjs --installed / \
+      --inventory /app/THIRD_PARTY_LICENSES.txt \
+      --inventory /opt/prisma-cli/THIRD_PARTY_LICENSES.txt && \
+    rm /tmp/third-party-notices.mjs
 
 # ISO-8601 build timestamp — /api/version returns it as `builtAt`.
 # Declared this late in the stage on purpose: the value differs on

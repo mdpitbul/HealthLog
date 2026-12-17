@@ -24,8 +24,8 @@ import {
 } from "@/hooks/use-coach-plans";
 import { useAiCapabilityAnswer } from "@/hooks/use-ai-capability";
 import { planMetricLabel } from "@/lib/ai/coach/plan-metric";
-import { useTranslations } from "@/lib/i18n/context";
-import { formatDateOrRelative } from "@/lib/format";
+import { formatDateOrRelative } from "@/lib/i18n/relative-time";
+import { useFormatters, useTranslations } from "@/lib/i18n/context";
 import { cn } from "@/lib/utils";
 
 /**
@@ -65,7 +65,7 @@ function groupOf(status: string): GroupId {
 }
 
 function CoachPlansBody({ readOnly }: { readOnly: boolean }) {
-  const { t } = useTranslations();
+  const [{ t }, fmt] = [useTranslations(), useFormatters()];
   const query = useCoachPlans({ filter: { scope: "all" } });
   const { setStatus, remove } = useCoachPlanMutations();
 
@@ -112,11 +112,11 @@ function CoachPlansBody({ readOnly }: { readOnly: boolean }) {
         <div className="text-muted-foreground flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
           <span>{planMetricLabel(plan.metric, t)}</span>
           <span>{t(`coach.plans.status.${plan.status}`)}</span>
-          <span>{formatDateOrRelative(plan.updatedAt, t)}</span>
+          <span>{formatDateOrRelative(plan.updatedAt, t, fmt)}</span>
           {plan.reviewDate ? (
             <span>
               {t("coach.plans.reviewPrefix", {
-                when: formatDateOrRelative(plan.reviewDate, t),
+                when: formatDateOrRelative(plan.reviewDate, t, fmt),
               })}
             </span>
           ) : null}
@@ -217,11 +217,7 @@ function CoachPlansBody({ readOnly }: { readOnly: boolean }) {
         title={
           <span data-slot="coach-plans-heading">{t("coach.plans.title")}</span>
         }
-        description={
-          readOnly
-            ? t("coach.plans.readOnlyNote")
-            : t("coach.plans.pageDescription")
-        }
+        info={readOnly ? t("coach.plans.readOnlyNote") : undefined}
         actions={
           <Button asChild variant="outline" size="sm">
             <Link
@@ -269,7 +265,7 @@ function CoachPlansBody({ readOnly }: { readOnly: boolean }) {
               data-group={group.id}
               className="flex flex-col gap-1.5"
             >
-              <h2 className="text-muted-foreground px-1 text-xs font-medium tracking-wide uppercase">
+              <h2 className="text-muted-foreground px-1 text-xs font-medium">
                 {t(group.labelKey)}
               </h2>
               <ul className="flex flex-col gap-2">{group.plans.map(row)}</ul>
@@ -296,7 +292,7 @@ export default function CoachPlansPage() {
       // mobile-only BottomNav band). The status-bar inset of an installed
       // app comes off as well, at every width: the shell takes it above
       // the top bar (`shell-safe-area`).
-      className="bg-background shell-desktop:h-[calc(100dvh-4rem-env(safe-area-inset-top,0px))] -mx-4 -mt-6 -mb-20 flex h-[calc(100dvh-8rem-env(safe-area-inset-top,0px)-env(safe-area-inset-bottom,0px))] min-h-[32rem] flex-col overflow-hidden md:-mx-6"
+      className="bg-background -mx-4 -mt-6 -mb-(--floating-action-clearance) flex h-[calc(100dvh-4rem-var(--safe-area-top)-var(--chrome-bottom))] min-h-[32rem] flex-col overflow-hidden md:-mx-6"
     >
       <CoachPlansBody readOnly={!coach.available} />
     </div>

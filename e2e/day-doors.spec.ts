@@ -36,6 +36,45 @@ const panel = (page: Page) => page.locator('[data-slot="day-panel"]');
 const isPhone = (testInfo: TestInfo) =>
   testInfo.project.name === "chromium-mobile";
 
+/**
+ * Keep the weight chart's overlay switches and range tab in this page.
+ *
+ * Both range tests, in both projects, run in parallel on the one day-doors
+ * account, and every switch or tab sends the chart's whole prefs object. A
+ * sibling's write built from an older read put a switch back to off after
+ * this test had turned it on, and the refetch then showed it off. The PUT is
+ * answered here and the layout GET carries what this page saved, so no test
+ * writes the shared row and none reads another's.
+ */
+async function keepOverlayPrefsInPage(page: Page) {
+  const saved = new Map<string, unknown>();
+  await page.route("**/api/dashboard/chart-overlay-prefs", async (route) => {
+    if (route.request().method() !== "PUT") return route.fallback();
+    const body = route.request().postDataJSON() as {
+      chartKey: string;
+      prefs: unknown;
+    };
+    saved.set(body.chartKey, body.prefs);
+    await route.fulfill({ json: { data: { saved: true }, error: null } });
+  });
+  await page.route("**/api/dashboard/widgets", async (route) => {
+    if (route.request().method() !== "GET" || saved.size === 0) {
+      return route.fallback();
+    }
+    const response = await route.fetch();
+    const body = (await response.json()) as {
+      data: { chartOverlayPrefs?: Record<string, unknown> } | null;
+    };
+    if (body.data) {
+      body.data.chartOverlayPrefs = {
+        ...(body.data.chartOverlayPrefs ?? {}),
+        ...Object.fromEntries(saved),
+      };
+    }
+    await route.fulfill({ response, json: body });
+  });
+}
+
 /** Open the day of the point at 80 % across a day-linked plot. */
 async function openFromPlot(page: Page, plot: Locator, testInfo: TestInfo) {
   await plot.scrollIntoViewIfNeeded();
@@ -49,6 +88,10 @@ async function openFromPlot(page: Page, plot: Locator, testInfo: TestInfo) {
     await expect(open).toBeVisible();
     // A tap alone never opens a sheet: a point is a small target.
     await expect(panel(page)).toHaveCount(0);
+    // The floating Coach button steps aside while the action is on screen,
+    // so it cannot sit on top of it.
+    const fab = page.locator('[data-slot="coach-fab"]');
+    if (await fab.count()) await expect(fab).toHaveCSS("opacity", "0");
     // The button is a calm, full 44 px row. The tooltip re-renders while the
     // tap settles, so the measurement retries instead of reading a box from
     // a node that has just been replaced.
@@ -229,7 +272,7 @@ test.describe("the dashboard and the list of all values", () => {
     await mockDay(page, { index: "full" });
   });
 
-  test("a dashboard chart opens its day; the today hero offers none", async ({
+  test("a dashboard chart opens its day; the asks and scores offer none", async ({
     page,
   }, testInfo) => {
     if (!isPhone(testInfo)) {
@@ -238,7 +281,7 @@ test.describe("the dashboard and the list of all values", () => {
     await page.goto("/");
     await expect(
       page.locator(
-        '[data-slot^="today-hero"] [data-slot="day-link"], [data-slot^="today-hero"] [data-day-links="true"]',
+        '[data-slot^="today-"] [data-slot="day-link"], [data-slot^="today-"] [data-day-links="true"]',
       ),
     ).toHaveCount(0);
     const plot = page
@@ -258,6 +301,64 @@ test.describe("the dashboard and the list of all values", () => {
     await expect(panel(page)).toHaveCount(0);
     await expect(page).toHaveURL(/\/$/);
   });
+
+  // The trend line and the 7-day average over the daily points (30 days),
+  // and the week points of the 90-day tab, each of which opens the newest
+  // day in it with a reading.
+  for (const [range, bucket] of [
+    ["30", "day"],
+    ["90", "week"],
+  ] as const) {
+    test(`the weight chart opens a day with the trend and the average on: ${range} days`, async ({
+      page,
+    }, testInfo) => {
+      if (!isPhone(testInfo)) {
+        await page.setViewportSize({ width: 1440, height: 900 });
+      }
+      await keepOverlayPrefsInPage(page);
+      await page.goto("/");
+      // The weight chart's card: the nearest box around its plot that also
+      // holds its overlay controls.
+      const card = page
+        .locator('[data-slot="chart-plot"]')
+        .locator(
+          'xpath=ancestor::*[.//*[@data-slot="chart-overlay-controls-trigger"]][1]',
+        )
+        .filter({ hasText: "Weight" })
+        .first();
+      const plot = card.locator('[data-slot="chart-plot"]');
+      await expect(plot).toBeVisible({ timeout: 20_000 });
+      await card
+        .locator('[data-slot="chart-overlay-controls-trigger"]')
+        .click();
+      for (const slot of [
+        "chart-overlay-toggle-trend-arrow",
+        "chart-overlay-toggle-trend-indicator",
+      ]) {
+        const toggle = page.locator(`[data-slot="${slot}"]`);
+        if ((await toggle.getAttribute("aria-checked")) !== "true") {
+          // Portalled into the body and possibly below the fold; see
+          // `chart-overlay-controls.spec.ts`.
+          await toggle.dispatchEvent("click");
+        }
+        await expect(toggle).toHaveAttribute("aria-checked", "true");
+      }
+      await page.keyboard.press("Escape");
+      await expect(
+        page.locator('[data-slot="chart-overlay-controls-content"]'),
+      ).toHaveCount(0);
+      await card
+        .locator(`[data-slot="chart-range-tab"][data-value="${range}"]`)
+        .click();
+      await expect(plot).toHaveAttribute("data-bucket", bucket);
+      // The row of day dots stays on the daily grain.
+      await expect(card.locator('[data-slot="day-rug"]')).toHaveCount(
+        bucket === "day" ? 1 : 0,
+      );
+      await openFromPlot(page, plot, testInfo);
+      await expect(page.locator('[data-slot="day-focus"]')).toBeVisible();
+    });
+  }
 
   test("a date in a metric's list of all values opens its day", async ({
     page,

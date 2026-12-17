@@ -12,10 +12,11 @@
  * priority ladder — so two sources' timelines never overlay. A view over the
  * existing per-stage `SLEEP_DURATION` rows; no schema, no new type.
  *
- * `reconstructed` (per session) is true when the winning source has no
- * per-stage onset timestamps and the server synthesised a contiguous timeline
- * (WHOOP) — the client renders the hypnogram but labels it an approximate
- * layout. A real-series source (Apple Health / Withings / Fitbit) is false.
+ * `reconstructed` (per session) is true when the winning writer's spans hold
+ * stage totals with no measured order — stamped on one instant (Garmin, Oura's
+ * fallback) or laid back to back at ingest (WHOOP, Polar). It is read from the
+ * spans' shape (`hasStageTimeline`), so a new totals-only source is caught
+ * without a list. Clients show the totals instead of a timeline.
  *
  * `date` omitted → the most recent night with a main sleep, however old; a
  * run of nap-only days since is stepped over (each stays reachable by its
@@ -24,6 +25,20 @@
  * Only the stage rows within a day and a half of the night are read, as the
  * list's drill-down reads them (`readNightSessions`), so any past night is
  * answered and a long history never reaches the heap.
+ *
+ * `overlays` (#1419) carries the night metrics the timeline can draw as lines
+ * over the stages: pulse, HRV, breathing rate, SpO2, skin and room
+ * temperature, each a series bucketed over the session or one value a night,
+ * from one source per metric (`sleep/night-overlays.ts`). It is null when
+ * there is no main night, and on a night of stage totals that no other
+ * writer recorded the order of, which has no timeline to lay a line on.
+ *
+ * `timeline` (per session) carries that order for a `reconstructed` night:
+ * the spans of another writer of the same sleep that recorded when it was
+ * asleep and awake, with that writer's source. WHOOP knows a night only as
+ * totals, while the WHOOP app writes the night's asleep and awake times to
+ * Apple Health, so such a night is drawn from those, labelled as theirs, and
+ * its totals stay WHOOP's.
  *
  * Auth: cookie session OR Bearer token (`requireAuth`). Soft-delete-filtered.
  */
@@ -38,6 +53,7 @@ import {
 import { annotate } from "@/lib/logging/context";
 import {
   pickMainNightAndNaps,
+  type SleepSegment,
   type SleepSession,
 } from "@/lib/analytics/sleep-night";
 import {
@@ -48,6 +64,10 @@ import { loadUserSourcePriority } from "@/lib/rollups/measurement-read";
 import { resolveUserTimezone } from "@/lib/tz/resolver";
 import { requireModuleEnabled } from "@/lib/modules/gate";
 import { isCalendarDateKey } from "@/lib/tz/date-only";
+import {
+  readNightOverlays,
+  visibleOverlayTypes,
+} from "@/lib/sleep/night-overlays";
 
 const querySchema = z.object({
   // Optional wake-day key; when omitted the latest night is returned.
@@ -58,9 +78,21 @@ const querySchema = z.object({
     .optional(),
 });
 
+function serializeSegment(seg: SleepSegment) {
+  return {
+    stage: seg.stage,
+    start: seg.start.toISOString(),
+    end: seg.end.toISOString(),
+    minutes: Math.round(seg.minutes),
+  };
+}
+
 function serializeSession(s: SleepSession) {
   return {
     night: s.night,
+    // iOS #181 — the zone the night is read in when its rows carry one
+    // that is not the profile zone (a night slept abroad); null otherwise.
+    timeZone: s.timeZone,
     source: s.source,
     start: s.start.toISOString(),
     end: s.end.toISOString(),
@@ -72,9 +104,9 @@ function serializeSession(s: SleepSession) {
     inBedMinutes: s.inBedMinutes === null ? null : Math.round(s.inBedMinutes),
     awakeMinutes: s.awakeMinutes === null ? null : Math.round(s.awakeMinutes),
     awakenings: s.awakenings,
-    // iOS #18 — `reconstructed` is true when the source has no per-stage onset
-    // timestamps and the server synthesised a contiguous timeline (WHOOP). iOS
-    // labels the hypnogram as an approximate layout; it never recomputes.
+    // iOS #18 — `reconstructed` is true when the night carries stage totals
+    // without a measured order (`hasStageTimeline`). iOS draws the totals
+    // instead of a timeline; it never recomputes.
     reconstructed: s.reconstructed,
     // iOS #18 — round the per-stage map too; the underlying totals sum
     // second-precision segments and otherwise serialise as e.g. 88.4999.
@@ -84,12 +116,20 @@ function serializeSession(s: SleepSession) {
         Math.round(minutes),
       ]),
     ),
-    segments: s.segments.map((seg) => ({
-      stage: seg.stage,
-      start: seg.start.toISOString(),
-      end: seg.end.toISOString(),
-      minutes: Math.round(seg.minutes),
-    })),
+    segments: s.segments.map(serializeSegment),
+    // A `reconstructed` night's order as another writer of the same sleep
+    // recorded it, named by that writer's source. The totals above stay the
+    // winner's; the two are never mixed.
+    timeline: s.timeline
+      ? {
+          source: s.timeline.source,
+          deviceType: s.timeline.deviceType,
+          start: s.timeline.start.toISOString(),
+          end: s.timeline.end.toISOString(),
+          awakenings: s.timeline.awakenings,
+          segments: s.timeline.segments.map(serializeSegment),
+        }
+      : null,
     // Additive, observational: two writer buckets reported clearly
     // different asleep totals for this session. Never changes the served
     // totals above — the UI only marks the number with a discreet hint.
@@ -143,12 +183,37 @@ export const GET = apiHandler(async (request: NextRequest) => {
       )
     : { main: null, naps: [] };
 
+  // The lines lie over whichever timeline is drawn: the night's own, or the
+  // order another writer recorded for a night of stage totals.
+  const drawn =
+    main && !main.reconstructed
+      ? main
+      : main?.timeline
+        ? { ...main, ...main.timeline }
+        : null;
+  const overlays =
+    main && drawn
+      ? await readNightOverlays({
+          userId: user.id,
+          session: {
+            night: main.night,
+            source: drawn.source,
+            start: drawn.start,
+            end: drawn.end,
+            timeZone: main.timeZone ?? tz,
+          },
+          priorityJson,
+          visibleTypes: await visibleOverlayTypes(user.id),
+        })
+      : null;
+
   annotate({
     action: { name: "sleep.night" },
     meta: {
       night: targetDay ?? null,
       has_main: main != null,
       nap_count: naps.length,
+      overlay_kinds: overlays?.metrics.map((m) => m.kind).join(",") ?? null,
     },
   });
 
@@ -157,5 +222,6 @@ export const GET = apiHandler(async (request: NextRequest) => {
     night: targetDay ?? null,
     main: main ? serializeSession(main) : null,
     naps: naps.map(serializeSession),
+    overlays,
   });
 });

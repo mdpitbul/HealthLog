@@ -1,9 +1,18 @@
 import { prisma } from "@/lib/db";
+import { loadPushContext } from "@/lib/push-relay/route-device";
 import { apiHandler, requireAdmin } from "@/lib/api-handler";
 import { annotate } from "@/lib/logging/context";
 import { apiSuccess } from "@/lib/api-response";
 import { decrypt } from "@/lib/crypto";
 import type { ChannelType } from "@/lib/notifications/types";
+import { STARTABLE_MEDICATION_WHERE } from "@/lib/push-relay/activity-slot";
+import {
+  DIAGNOSTIC_DEVICE_SELECT,
+  diagnosticDevice,
+  diagnosticPushAttempt,
+  type DiagnosticDevice,
+  type DiagnosticPushAttempt,
+} from "@/lib/push-relay/diagnostics";
 
 export const dynamic = "force-dynamic";
 
@@ -38,18 +47,11 @@ export const dynamic = "force-dynamic";
  *
  * Security: admin-only (cookie auth, never Bearer). The route never
  * returns the full APNs token — only an 8-char hex prefix + 8-char
- * suffix so the operator can correlate with iOS-side diagnostics.
+ * suffix so the operator can correlate with iOS-side diagnostics. The
+ * device and attempt shapes and the mask come from
+ * `src/lib/push-relay/diagnostics.ts`, which the device's own read
+ * (`GET /api/devices/me/push-diagnostics`) shares.
  */
-
-interface DiagnosticDevice {
-  id: string;
-  platform: string;
-  hasApnsToken: boolean;
-  apnsTokenPrefix: string | null;
-  apnsTokenSuffix: string | null;
-  apnsEnvironment: string | null;
-  lastSeenAt: string;
-}
 
 interface DiagnosticChannel {
   type: ChannelType | string;
@@ -57,40 +59,10 @@ interface DiagnosticChannel {
   configPresent: boolean;
 }
 
-interface DiagnosticPushAttempt {
-  recordUserId: string;
-  recipientUserId: string;
-  eventType: string;
-  channel: string;
-  result: string;
-  reason: string | null;
-  at: string;
-}
-
 interface DiagnosticPayload {
   devices: DiagnosticDevice[];
   notificationChannels: DiagnosticChannel[];
   recentPushAttempts: DiagnosticPushAttempt[];
-}
-
-/**
- * Map an APNs hex token to its 8-char prefix + 8-char suffix. APNs
- * device tokens are 64-char hex strings; we surface 8 + 8 = 16 chars
- * total (25 % of the token), which is enough for the operator to
- * cross-check against an iOS-side log line without disclosing the
- * delivery target. Tokens shorter than 16 chars are treated as opaque
- * (prefix / suffix both null) — that shape never appears in
- * production, but defensive against partial inserts during testing.
- */
-function maskApnsToken(token: string | null): {
-  prefix: string | null;
-  suffix: string | null;
-} {
-  if (!token || token.length < 16) return { prefix: null, suffix: null };
-  return {
-    prefix: token.slice(0, 8),
-    suffix: token.slice(-8),
-  };
 }
 
 /**
@@ -155,56 +127,59 @@ export const GET = apiHandler(async () => {
   const { user } = await requireAdmin();
   annotate({ action: { name: "admin.notifications.diagnostic" } });
 
-  const [devices, channels, pushAttempts] = await Promise.all([
-    prisma.device.findMany({
-      where: { userId: user.id },
-      select: {
-        id: true,
-        platform: true,
-        apnsToken: true,
-        apnsEnvironment: true,
-        lastSeen: true,
-      },
-      orderBy: { lastSeen: "desc" },
-    }),
-    prisma.notificationChannel.findMany({
-      where: { userId: user.id },
-      select: { type: true, enabled: true, config: true },
-    }),
-    // Trailing delivery attempts for the calling account as recipient. The
-    // recipient index keeps the bounded diagnostic read independent of the
-    // account's lifetime notification volume.
-    prisma.pushAttempt.findMany({
-      where: {
-        recipientUserId: user.id,
-      },
-      orderBy: { createdAt: "desc" },
-      take: 20,
-      select: {
-        userId: true,
-        recordUserId: true,
-        recipientUserId: true,
-        eventType: true,
-        channel: true,
-        result: true,
-        reason: true,
-        createdAt: true,
-      },
-    }),
-  ]);
+  const [devices, channels, pushAttempts, liveActivityMeds] = await Promise.all(
+    [
+      prisma.device.findMany({
+        where: { userId: user.id },
+        select: DIAGNOSTIC_DEVICE_SELECT,
+        orderBy: { lastSeen: "desc" },
+      }),
+      prisma.notificationChannel.findMany({
+        where: { userId: user.id },
+        select: { type: true, enabled: true, config: true },
+      }),
+      // Trailing delivery attempts for the calling account as recipient. The
+      // recipient index keeps the bounded diagnostic read independent of the
+      // account's lifetime notification volume.
+      prisma.pushAttempt.findMany({
+        where: {
+          recipientUserId: user.id,
+        },
+        orderBy: { createdAt: "desc" },
+        take: 20,
+        select: {
+          userId: true,
+          recordUserId: true,
+          recipientUserId: true,
+          eventType: true,
+          channel: true,
+          result: true,
+          reason: true,
+          createdAt: true,
+        },
+      }),
+      // Whether any medication wants a Live Activity, the question behind each
+      // device's `liveActivityStart`.
+      prisma.medication.count({
+        where: { userId: user.id, ...STARTABLE_MEDICATION_WHERE },
+      }),
+    ],
+  );
 
-  const diagnosticDevices: DiagnosticDevice[] = devices.map((d) => {
-    const { prefix, suffix } = maskApnsToken(d.apnsToken);
-    return {
-      id: d.id,
-      platform: d.platform,
-      hasApnsToken: d.apnsToken !== null && d.apnsToken !== "",
-      apnsTokenPrefix: prefix,
-      apnsTokenSuffix: suffix,
-      apnsEnvironment: d.apnsEnvironment,
-      lastSeenAt: d.lastSeen.toISOString(),
-    };
-  });
+  const now = new Date();
+  // The relay context the Live Activity pass reads, so `liveActivityStart`
+  // answers by the pass's own rule; read only when the question arises.
+  const push =
+    liveActivityMeds > 0 && devices.some((d) => d.platform === "ios")
+      ? await loadPushContext()
+      : null;
+  const diagnosticDevices: DiagnosticDevice[] = devices.map((d) =>
+    diagnosticDevice(d, {
+      liveActivityWanted: liveActivityMeds > 0,
+      push,
+      now,
+    }),
+  );
 
   const diagnosticChannels: DiagnosticChannel[] = channels.map((c) => ({
     type: c.type,
@@ -212,19 +187,10 @@ export const GET = apiHandler(async () => {
     configPresent: isChannelConfigPresent(c.type, c.config),
   }));
 
-  // v1.4.49 — backed by the `push_attempts` table. Map `createdAt`
-  // → `at` ISO string so the response shape matches the
-  // `DiagnosticPushAttempt` interface above (the existing consumer
-  // contract uses `at`, not `createdAt`).
-  const recentPushAttempts: DiagnosticPushAttempt[] = pushAttempts.map((a) => ({
-    recordUserId: a.recordUserId ?? a.userId,
-    recipientUserId: a.recipientUserId ?? a.userId,
-    eventType: a.eventType,
-    channel: a.channel,
-    result: a.result,
-    reason: a.reason,
-    at: a.createdAt.toISOString(),
-  }));
+  // Backed by the `push_attempts` table; `createdAt` reads `at`.
+  const recentPushAttempts: DiagnosticPushAttempt[] = pushAttempts.map(
+    diagnosticPushAttempt,
+  );
 
   const payload: DiagnosticPayload = {
     devices: diagnosticDevices,

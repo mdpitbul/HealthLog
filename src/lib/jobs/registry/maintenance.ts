@@ -49,11 +49,6 @@ import {
   DATA_BACKUP_SEND_OPTIONS,
 } from "@/lib/jobs/data-backup-policy";
 import {
-  DATABASE_BACKUP_CRON,
-  DATABASE_BACKUP_QUEUE,
-  DATABASE_BACKUP_SEND_OPTIONS,
-} from "@/lib/jobs/database-backup-queue";
-import {
   DAWARICH_SYNC_CRON,
   DAWARICH_SYNC_QUEUE,
 } from "@/lib/jobs/dawarich-sync-queue";
@@ -175,6 +170,7 @@ import {
   PR_DETECTION_EXPIRE_SECONDS,
   PR_DETECTION_FALLBACK_CRON,
   PR_DETECTION_QUEUE,
+  PR_DETECTION_QUEUE_POLICY,
   type PrDetectionPayload,
 } from "@/lib/jobs/pr-detection";
 import { PULSE_DAY_MEAN_QUEUE } from "@/lib/jobs/pulse-day-mean";
@@ -199,10 +195,13 @@ import {
 import {
   INTAKE_SLOT_DEDUP_CONCURRENCY,
   INTAKE_SLOT_DEDUP_QUEUE,
-} from "@/lib/medications/intake-slot-dedup";
+} from "@/lib/jobs/intake-slot-dedup-queue";
 
 import { MAINTENANCE_DISCOVERY } from "./maintenance-discovery";
+import { MAINTENANCE_FILE_IMPORT_JOBS } from "./maintenance-file-imports";
 import { MAINTENANCE_REPAIR_JOBS } from "./maintenance-repairs";
+import { MAINTENANCE_DATABASE_BACKUP_JOBS } from "./maintenance-database-backup";
+import { MAINTENANCE_RETENTION_JOBS } from "./maintenance-retention";
 import {
   defineJob,
   type JobDefinition,
@@ -315,16 +314,7 @@ const jobs: readonly JobDefinition[] = [
     lane: true,
     load: async () => (await backups()).handleDataBackup,
   }),
-  // The whole-database dump: the copy that rebuilds a lost server. Locked, so
-  // a retry that starts while a run is still dumping waits its turn.
-  defineJob({
-    queue: DATABASE_BACKUP_QUEUE,
-    cron: DATABASE_BACKUP_CRON,
-    scheduleOptions: DATABASE_BACKUP_SEND_OPTIONS,
-    work: { localConcurrency: 1 },
-    lock: () => WHOLE_PASS,
-    load: async () => (await backups()).handleDatabaseBackup,
-  }),
+  ...MAINTENANCE_DATABASE_BACKUP_JOBS,
   prune(
     RATE_LIMIT_CLEANUP_QUEUE,
     RATE_LIMIT_CLEANUP_CRON,
@@ -432,11 +422,10 @@ const jobs: readonly JobDefinition[] = [
     async () => (await ops()).handleTlsPinMonitor,
     { retry: "default" },
   ),
-  // An ingest job is one account; the fallback rescan every 30 minutes walks
-  // every account, one run at a time.
   defineJob({
     queue: PR_DETECTION_QUEUE,
     cron: PR_DETECTION_FALLBACK_CRON,
+    policy: PR_DETECTION_QUEUE_POLICY,
     scheduleOptions: { expireInSeconds: PR_DETECTION_EXPIRE_SECONDS },
     work: { localConcurrency: PR_DETECTION_CONCURRENCY },
     lock: (job: Job<PrDetectionPayload>) => {
@@ -498,6 +487,7 @@ const jobs: readonly JobDefinition[] = [
       (await import("@/lib/jobs/health-connect-import-worker"))
         .handleHealthConnectImport,
   }),
+  ...MAINTENANCE_FILE_IMPORT_JOBS,
   // A run that stops early sends its own follow-up while still active, which
   // `exclusive` would swallow. Serial: each batch holds an account against a
   // concurrent restore.
@@ -526,6 +516,7 @@ const jobs: readonly JobDefinition[] = [
         .handleMeasurementFoldRepair,
   }),
   ...MAINTENANCE_REPAIR_JOBS,
+  ...MAINTENANCE_RETENTION_JOBS,
   // The nightly check vacuums when dead rows pile up; the same singleton key
   // as the operator's run, so the two collapse.
   defineJob({

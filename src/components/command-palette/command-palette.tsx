@@ -28,6 +28,7 @@ import { useIsMobile } from "@/hooks/use-is-mobile";
 import { useModuleToggle } from "@/hooks/use-module-toggle";
 import {
   EMPTY_STATE_ACTIONS,
+  tasksBeforeSwitches,
   type PaletteEntry,
   type PaletteGroup,
 } from "@/components/command-palette/build-index";
@@ -37,6 +38,7 @@ import { scrollToAnchorWhenReady } from "@/lib/dom/scroll-to-anchor";
 import { useCoachLaunch } from "@/lib/insights/coach-launch-context";
 import { useTranslations } from "@/lib/i18n/context";
 import type { SearchHit } from "@/lib/search/contract";
+import { webHref } from "@/lib/links/hrefs";
 import { cn } from "@/lib/utils";
 
 import { setCommandPaletteOpen, useCommandPaletteOpen } from "./palette-store";
@@ -102,7 +104,7 @@ export function arrangeResults(
       { group: "actions" as const, entries: actions },
     ].filter((section) => section.entries.length > 0);
   }
-  const ranked = rankEntries(query, index);
+  const ranked = tasksBeforeSwitches(rankEntries(query, index));
   // Groups appear in the order of their best hit, so the best match is
   // always the first option.
   const order: PaletteGroup[] = [];
@@ -141,7 +143,7 @@ export default function CommandPalette() {
           showCloseButton={false}
           data-slot="command-palette"
           data-variant="sheet"
-          className="h-dvh max-h-dvh gap-0 rounded-none p-0 pt-[env(safe-area-inset-top,0px)]"
+          className="h-dvh max-h-dvh gap-0 rounded-none p-0 pt-(--safe-area-top)"
         >
           <SheetTitle className="sr-only">{title}</SheetTitle>
           <SheetDescription className="sr-only">{description}</SheetDescription>
@@ -173,7 +175,7 @@ export function PaletteBody({ isMobile }: { isMobile: boolean }) {
   const today = useTodayKey();
   const coachLaunch = useCoachLaunch();
   const index = usePaletteIndex();
-  const toggle = useModuleToggle();
+  const toggle = useModuleToggle({ undoable: true });
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
   const [recentIds] = useState(() => readRecent(user?.id));
@@ -213,7 +215,7 @@ export function PaletteBody({ isMobile }: { isMobile: boolean }) {
   function run(entry: PaletteEntry) {
     const target = entry.run;
     if (target.kind === "module") {
-      // A switch: flip it where it is, and stay.
+      // A switch: flip it where it is, and stay (its receipt has an Undo).
       toggle.mutate({ key: target.module, enabled: !target.enabled });
       return;
     }
@@ -251,7 +253,7 @@ export function PaletteBody({ isMobile }: { isMobile: boolean }) {
 
   function openRecord(path: string) {
     setCommandPaletteOpen(false);
-    router.push(path);
+    router.push(webHref(path));
   }
 
   function runAt(index: number) {
@@ -373,7 +375,7 @@ export function PaletteBody({ isMobile }: { isMobile: boolean }) {
               >
                 <div
                   id={headingId}
-                  className="text-muted-foreground px-3 pt-3 pb-1 text-xs font-medium tracking-wide uppercase"
+                  className="text-muted-foreground px-3 pt-3 pb-1 text-xs font-medium"
                 >
                   {t(`palette.groups.${section.group}`)}
                 </div>
@@ -548,7 +550,7 @@ function RecordSection({
     >
       <div
         id={headingId}
-        className="text-muted-foreground px-3 pt-3 pb-1 text-xs font-medium tracking-wide uppercase"
+        className="text-muted-foreground px-3 pt-3 pb-1 text-xs font-medium"
       >
         {t("palette.groups.records")}
       </div>

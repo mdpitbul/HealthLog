@@ -25,7 +25,7 @@
  * A reboot mid-pass re-runs delete + re-sync from scratch — the re-sync upserts
  * are key-stable, so the result converges.
  *
- * Modelled on `whoop-backfill.ts` / `fitbit/jobs/backfill.ts`. The queue name MUST
+ * Modelled on `whoop-backfill.ts`. The queue name MUST
  * be registered in `allQueues` in `src/lib/jobs/reminder-worker.ts` or pg-boss
  * never provisions it and the boot enqueue silently never drains (the v1.4.37
  * dead-queue class).
@@ -35,12 +35,17 @@ import { prisma } from "@/lib/db";
 import { annotate } from "@/lib/logging/context";
 import { getGlobalBoss } from "@/lib/jobs/boss-instance";
 import { integrationBackfillSourceOptions } from "@/lib/jobs/integration-backfill-admission";
+import { stampSyncReset } from "@/lib/sync/reset";
 import { syncUserWhoop } from "@/lib/whoop/sync";
 import {
   SLEEP_BACKFILL_DAYS,
   syncUserSleep as syncWithingsSleep,
 } from "@/lib/withings/sync-sleep";
 import { recomputeUserRollups } from "@/lib/rollups/measurement-rollups";
+import {
+  backfillIncomplete,
+  withPageWalkLedger,
+} from "@/lib/integrations/page-walk";
 import { SLEEP_TIMELINE_BACKFILL_QUEUE } from "./sleep-timeline-backfill-queue";
 
 export type SleepTimelineProvider = "WHOOP" | "WITHINGS";
@@ -71,15 +76,19 @@ export async function runSleepTimelineBackfillForUser(
     ({ count: deleted } = await prisma.measurement.deleteMany({
       where: { userId, type: "SLEEP_DURATION", source: provider },
     }));
-    // `syncUserWhoop` now returns a verdict; gate the completion marker on a
-    // clean run so a partial re-sync (dead token, write failure) throws for a
-    // pg-boss retry instead of freezing the timeline gap under a stamped
-    // marker — the same discipline the WHOOP/Fitbit backfills use.
-    const result = await syncUserWhoop(userId, { fullSync: true });
+    // `syncUserWhoop` returns a verdict; gate the completion marker on a
+    // clean run so a partial re-sync (dead token, write failure) throws, with
+    // the collection's error as the cause for the drain's outage backoff
+    // (`integration-backfill-retry.ts`), instead of freezing the timeline gap
+    // under a stamped marker — the same discipline the WHOOP backfill uses.
+    const { result, failure } = await withPageWalkLedger(() =>
+      syncUserWhoop(userId, { fullSync: true }),
+    );
     imported = result.imported;
     if (result.failed) {
-      throw new Error(
+      throw backfillIncomplete(
         `sleep-timeline backfill incomplete for user ${userId} (whoop) — marker not stamped`,
+        failure,
       );
     }
     await prisma.whoopConnection.update({
@@ -118,6 +127,11 @@ export async function runSleepTimelineBackfillForUser(
       data: { sleepTimelineBackfillAt: new Date() },
     });
   }
+
+  // The delete is a hard delete with no tombstone, and the re-sync writes the
+  // nights back under new row ids. A paired client that mirrored the old rows
+  // could not learn of their removal from the feed, so the pass resets it.
+  if (deleted > 0) await stampSyncReset(prisma, userId);
 
   annotate({
     action: {

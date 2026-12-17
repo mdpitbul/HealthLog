@@ -10,10 +10,10 @@
  *
  * 1. **Wrong denominator (v1.4.14).** The legacy code divided
  *    `inTarget / sysData.length`, but readings are only countable when
- *    a matching diastolic exists within 5 minutes. v1.4.15 A4 fixed the
+ *    a matching diastolic exists within 5 minutes. v1.4.15 fixed the
  *    denominator to count only paired readings.
  *
- * 2. **Wrong target semantics (v1.4.15 -> v1.4.16 A2 regression).** The
+ * 2. **Wrong target semantics (v1.4.15 -> v1.4.16 regression).** The
  *    v1.4.15 fix kept the original "within narrow goal band" semantics:
  *    `sys >= sysLow && sys <= sysHigh && dia >= diaLow && dia <= diaHigh`.
  *    With ESH 2023 narrow targets (Sys 120-129, Dia 70-79 for under-65)
@@ -49,6 +49,11 @@ import type { BpTargets } from "./bp-targets";
 export interface BpReading {
   measuredAt: Date;
   value: number;
+  /**
+   * The reading's own zone, when it has one: the same-day fallback compares
+   * the local days the readings were taken on (`reading-zone.ts`).
+   */
+  timeZone?: string | null;
 }
 
 /**
@@ -60,7 +65,8 @@ export interface BpReading {
 export const SYS_HYPOTENSION_FLOOR = 90;
 export const DIA_HYPOTENSION_FLOOR = 50;
 
-import { DEFAULT_TIMEZONE, userDayKey } from "@/lib/tz/resolver";
+import { DEFAULT_TIMEZONE } from "@/lib/tz/resolver";
+import { readingDayKey } from "@/lib/tz/reading-zone";
 
 /**
  * Pair a systolic reading with its closest diastolic by absolute time
@@ -122,7 +128,7 @@ export function isBpReadingInTarget(
  *      session.
  *   3. Otherwise accept the pair if both share the same calendar day IN
  *      THE USER'S OWN TZ (handles imports rounded to the hour or to
- *      noon). v1.30.3 (QA F7) — this used to hardcode the Berlin day
+ *      noon). v1.30.3 — this used to hardcode the Berlin day
  *      regardless of the caller's actual user, rejecting legitimate
  *      same-local-day pairs for a non-Berlin user whose two readings
  *      straddle Berlin midnight but not their own (e.g. 23:50/00:10
@@ -158,7 +164,8 @@ export function computeBpInTargetPct(
     const sameSession = match.deltaMs <= SAME_SESSION_MS;
     const sameLocalDay =
       !sameSession &&
-      userDayKey(sys.measuredAt, tz) === userDayKey(match.dia.measuredAt, tz);
+      readingDayKey(sys.measuredAt, sys.timeZone, tz) ===
+        readingDayKey(match.dia.measuredAt, match.dia.timeZone, tz);
 
     if (!sameSession && !sameLocalDay) continue;
 
@@ -198,7 +205,8 @@ export function collectBpPairs(
     const sameSession = match.deltaMs <= SAME_SESSION_MS;
     const sameLocalDay =
       !sameSession &&
-      userDayKey(sys.measuredAt, tz) === userDayKey(match.dia.measuredAt, tz);
+      readingDayKey(sys.measuredAt, sys.timeZone, tz) ===
+        readingDayKey(match.dia.measuredAt, match.dia.timeZone, tz);
     if (!sameSession && !sameLocalDay) continue;
     out.push({ at: sys.measuredAt, sys: sys.value, dia: match.dia.value });
   }
@@ -206,7 +214,7 @@ export function collectBpPairs(
 }
 
 /**
- * v1.4.18 A1 → v1.4.19 A1 — windowed in-target shares for the dashboard
+ * v1.4.18 → v1.4.19 — windowed in-target shares for the dashboard
  * tile.
  *
  * The "BD im Zielbereich" tile renders three numbers:
@@ -219,17 +227,17 @@ export function collectBpPairs(
  *  - Up to v1.4.17 only the 30-day figure was computed; the tile showed
  *    `avg7={null}, avg30={null}` so `7T: —, 30T: —` rendered the dash
  *    fallback even when paired readings existed.
- *  - v1.4.18 A1 wired `avg7` + `avg30` from `computeBpInTargetWindows`,
+ *  - v1.4.18 wired `avg7` + `avg30` from `computeBpInTargetWindows`,
  *    BUT the analytics route also routed the **headline**
  *    (`bpInTargetPct`) through `windows.last30Days?.pct` — i.e. the
  *    headline was a literal copy of `bpInTargetPct30d`. For a long history
  *    (572 paired readings over four years, recent 30 days = 50 %, all-time
  *    ≈ 11 %) the tile rendered `50 %` headline, `7T: 50, 30T: 50` and
  *    looked algorithmically pinned to 50/50/50. That was hypothesis-1
- *    from the v1.4.19 A1 brief: "the 7T/30T branches reuse the all-time
+ *    from the v1.4.19 brief: "the 7T/30T branches reuse the all-time
  *    percentage" — actually the *other* direction (the all-time headline
  *    reused the 30-day value).
- *  - v1.4.19 A1 surfaces a third `allTime` window so the headline gets
+ *  - v1.4.19 surfaces a third `allTime` window so the headline gets
  *    the genuinely-different aggregate. Callers must use `allTime` for
  *    the headline now; the test suite pins this contract.
  *

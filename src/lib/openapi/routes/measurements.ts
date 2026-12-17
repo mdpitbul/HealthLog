@@ -21,6 +21,7 @@ import {
   MODULE_DISABLED_DESCRIPTION,
   createMeasurementSchema,
   dataEnvelope,
+  deletedInHealthLogResponse,
   errorEnvelope,
   idempotencyKeyParameter,
   idempotentWrite,
@@ -32,6 +33,7 @@ import {
   stdResponses,
 } from "./shared";
 import { isoDateTime } from "@/lib/validations/datetime";
+import { NIGHT_OVERLAY_KINDS } from "@/lib/sleep/night-overlay-kinds";
 
 const batchEntrySchema = z
   .object({
@@ -87,7 +89,14 @@ const batchEntrySchema = z
       .max(20)
       .optional()
       .describe(
-        "v1.10.0 — `HKCategoryValue` codepoint for an EVENT-class category sample (irregular-rhythm, high/low-HR, walking-steadiness, breathing-disturbance). Carries the device's own classification verdict / severity, which the server resolves to a stored `rhythmClassification`. HealthLog stores ONLY the device's result — it never re-classifies. Ignored for non-event identifiers.",
+        "v1.10.0 — `HKCategoryValue` codepoint for an EVENT-class category sample (irregular-rhythm, high/low-HR, walking-steadiness, breathing-disturbance, hypertension, low cardio fitness). Carries the device's own classification verdict / severity, which the server resolves to a stored `rhythmClassification`. HealthLog stores ONLY the device's result — it never re-classifies. Since v1.48.2 it is also the stored value of the two category states, `HKCategoryTypeIdentifierMenopausalState` (1 menopause, 2 perimenopause, 3 none) and `HKCategoryTypeIdentifierBleedingAfterMenopause` (1 unspecified, 2 light, 3 medium, 4 heavy, 5 none): for those `value` is ignored, an entry without `categoryValue` is skipped `unmappable_identifier`, and a codepoint outside the list is skipped `value_out_of_range`. Ignored for every other identifier. Fields this schema does not name (`insulinDeliveryReason`, `metadata`) are ignored, never refused.",
+      ),
+    assessmentAnswers: z
+      .array(z.number().finite())
+      .max(12)
+      .optional()
+      .describe(
+        "Only for `HKScoredAssessmentTypeIdentifierPHQ9` (9 answers) and `HKScoredAssessmentTypeIdentifierGAD7` (7 answers): the per-item answers, each 0–3, in the order the instrument asks them. `value` carries the total (PHQ-9 0–27, GAD-7 0–21), `startDate` the time it was taken, `externalId` the `HKSample.uuid`. A scored assessment is written to the screener history (`GET /api/mental-health/assessments`), with `source = APPLE_HEALTH`, and its total reaches the PHQ9_SCORE / GAD7_SCORE trend through the same server-computed row an in-app check-in writes; it is never stored as a measurement of its own. With the answers the server scores them and refuses the entry (`invalid_assessment_answers`) when their sum is not `value` or one is out of range, and a non-zero PHQ-9 item 9 sets `item9Flagged`; without them the administration is score only and its detail read reports `itemsUnavailable: true`. Other per-entry refusals: `module_disabled` (the mental-health module is off), `unsupported_source` (a `MANUAL` entry or a bridge token), `value_out_of_range`, `implausible_timestamp`. A re-sent sample, or one whose administration was deleted, answers `duplicate`. Ignored for every other identifier.",
       ),
     externalId: z
       .string()
@@ -102,6 +111,11 @@ const batchEntrySchema = z
           "The id MUST be stable across app restarts. An object description or memory address (`<Class: 0x…>`, `0x12ab34cd`) is a new value on every launch, so it can never match its own earlier row; such an entry is `skipped` with reason `unstable_external_id` while the rest of the batch still lands.",
       ),
     externalSourceVersion: z.string().min(1).max(120).optional(),
+    computedAt: isoDateTime()
+      .optional()
+      .describe(
+        "Since v1.49.0, on a `stats:` entry: when the client computed this day total. A write of the same row carrying an earlier `computedAt` than the stored row's is refused, `skipped` with reason `stale`, so an out-of-order replay never replaces a newer total; an equal or later one writes. Without it the entry overwrites as before and the stored row forgets its time, so the next entry that states one writes. Ignored on every other entry.",
+      ),
     // v1.8.6 — optional per-entry source tag. Defaults to
     // `APPLE_HEALTH` server-side when omitted, so legacy clients are
     // unchanged. Restricted to the `{APPLE_HEALTH, MANUAL}` subset of
@@ -121,6 +135,14 @@ const batchEntrySchema = z
       .optional()
       .describe(
         "Device class mapped from `HKDevice.model`. Used by the analytics aggregator to break ties when the same source contributed multiple devices for the same day. Omit (or send null) on legacy clients — the server treats it as `unknown` and the picker falls through.",
+      ),
+    timeZone: z
+      .string()
+      .min(1)
+      .max(64)
+      .optional()
+      .describe(
+        "IANA time zone the sample was taken in (`HKMetadataKeyTimeZone`, e.g. `America/New_York`). The local day and wall clock of the reading are read in this zone: a night slept abroad files under that zone's wake day, the day view and the daily charts count the reading on that zone's day. Omit it to keep the profile zone (`timezone` on `/api/auth/me`), which is also what every row stored without one means. A name the server cannot read (not a valid IANA name, or one its database does not know) is stored as null and the entry is still written. Not part of any dedup key; a `stats:` re-post updates it. Rollup buckets are UTC days and do not read it.",
       ),
   })
   .meta({ id: "AppleHealthBatchEntry" });
@@ -153,13 +175,13 @@ const batchEntryResult = z
     status: z
       .enum(["inserted", "updated", "duplicate", "skipped", "failed"])
       .describe(
-        "`inserted`/`duplicate` — the row landed (advance the cursor). `updated` — a `stats:` aggregate overwrote an existing row. `skipped` — validation no-op; see `reason`. `failed` — retryable database failure that must not advance the entry cursor; the response is marked `Cache-Control: no-store`.",
+        "`inserted`/`duplicate` — the row landed (advance the cursor). `updated` — a `stats:` aggregate overwrote an existing row. `skipped` — validation no-op; see `reason`. `failed` — retryable database failure that must not advance the entry cursor; the response is not replayed for its `Idempotency-Key`.",
       ),
     reason: z
       .string()
       .optional()
       .describe(
-        "Why a row was `skipped` or a `duplicate`. `folded_window` (since v1.42): a raw sample of a dense or mean type whose local day lies before the fold boundary and whose hour or day a live `stats:` row of the same source already covers. Nothing to retry; treat it like any duplicate. `hour_bucket_misaligned`, `hour_bucket_unsupported_type`, `hour_bucket_too_old` (since v1.43): an hourly `stats:<HK>:<YYYY-MM-DD>T<HH>` row the server refused, see `externalId`; permanent for the row as sent.",
+        "Why a row was `skipped` or a `duplicate`. On a `skipped`: `deleted_in_healthlog` (since v1.49.0), an immutable sample whose `(type, source, externalId)` names a row the person deleted in HealthLog (web, app or MCP); it stays deleted and nothing is written. Final: drop the entry. A sample the phone reported deleted through `DELETE /api/measurements/by-external-ids` is the other case: posted again, it is back in Apple Health, and the deleted row is written again in place (`updated`). A `stats:` aggregate is a day's total, not a sample, and a re-post writes it again either way. `stale` (since v1.49.0, on a `skipped`): a `stats:` entry whose `computedAt` is earlier than the one the stored row was written with; the newer total stays. Final: drop the entry. `superseded_in_batch`: a later entry of the same batch carries the same `stats:` id. `folded_window` (since v1.42): a raw sample of a dense or mean type whose local day lies before the fold boundary and whose hour or day a live `stats:` row of the same source already covers. Nothing to retry; treat it like any duplicate. `hour_bucket_misaligned`, `hour_bucket_unsupported_type`, `hour_bucket_too_old` (since v1.43): an hourly `stats:<HK>:<YYYY-MM-DD>T<HH>` row the server refused, see `externalId`; permanent for the row as sent.",
       ),
     convertedValue: z
       .number()
@@ -320,6 +342,13 @@ export const measurementResource = z
       .nullable()
       .optional()
       .describe("`watch | band | ring | phone | scale | other | unknown`."),
+    timeZone: z
+      .string()
+      .nullable()
+      .optional()
+      .describe(
+        "IANA zone the reading was taken in, when its writer sent one; null means the profile zone. The reading's local day is read in it.",
+      ),
     syncVersion: z
       .number()
       .int()
@@ -350,7 +379,7 @@ export const measurementResource = z
       .nullable()
       .optional()
       .describe(
-        "The main night's own time asleep in minutes; null on a day of naps alone. On a sleep row `value` is the day's total, the main night plus its naps.",
+        "The main night's own time asleep in minutes; null on a day of naps alone. On a sleep row `value` is the night: this figure, or on a day of naps alone the naps' total. A nap is never added to a night's `value`; the naps are in `napCount` and `napAsleepMinutes`.",
       ),
     napCount: z
       .number()
@@ -499,7 +528,18 @@ const sleepSegmentResource = z.object({
 });
 
 const sleepSessionResource = z.object({
-  night: z.string().describe("Wake-day key (YYYY-MM-DD)."),
+  night: z
+    .string()
+    .describe(
+      "Wake-day key (YYYY-MM-DD), in `timeZone` when set, else in the profile zone.",
+    ),
+  timeZone: z
+    .string()
+    .nullable()
+    .optional()
+    .describe(
+      "The zone the night is read in when its last stage row carries one other than the profile zone (a night slept abroad); null otherwise. Render the night's clock times in it.",
+    ),
   source: measurementSourceEnum.nullable(),
   start: isoDateTime(),
   end: isoDateTime(),
@@ -510,7 +550,7 @@ const sleepSessionResource = z.object({
   reconstructed: z
     .boolean()
     .describe(
-      "True when the source has no per-stage onset timestamps and the server synthesised a contiguous timeline in a fixed physiological order (WHOOP). The client renders the hypnogram but labels it an approximate layout and never recomputes. False for real-series sources (Apple Health / Withings / Fitbit).",
+      "True when the night carries stage totals without a measured order: every stage stamped on one instant (a daily sleep summary, as Garmin and Oura's fallback deliver it) or laid back to back in a fixed order at ingest (WHOOP, Polar). Decided from the shape of the spans, not from the source. Show the stage totals instead of a timeline, and do not recompute it; `awakenings` is 0 for such a night. False when the segments are a measured timeline.",
     ),
   stages: z
     .partialRecord(sleepStageEnum, z.number().int().nonnegative())
@@ -518,6 +558,20 @@ const sleepSessionResource = z.object({
       "Minutes per stage. Only the stages the night recorded are present; an absent stage is not zero minutes, it was not measured.",
     ),
   segments: z.array(sleepSegmentResource),
+  timeline: z
+    .object({
+      source: measurementSourceEnum.nullable(),
+      deviceType: z.string().nullable(),
+      start: isoDateTime(),
+      end: isoDateTime(),
+      awakenings: z.number().int().nonnegative(),
+      segments: z.array(sleepSegmentResource),
+    })
+    .nullable()
+    .optional()
+    .describe(
+      "On a `reconstructed` night, the order another writer of the same sleep recorded, such as the asleep and awake times the WHOOP app writes to Apple Health for a night WHOOP itself sends only as totals. Draw these segments in place of `segments`, over `start`…`end`, and name `source` as the timeline's source; the totals, `source` and score of the night stay the winner's. Null when the night is measured (its `segments` are the timeline) or no other writer recorded an order.",
+    ),
   sourceDiscrepancy: z
     .object({
       deltaMinutes: z
@@ -543,11 +597,68 @@ const sleepSessionResource = z.object({
     ),
 });
 
+const sleepNightOverlayMetric = z
+  .object({
+    kind: z
+      .enum(NIGHT_OVERLAY_KINDS)
+      .describe(
+        "The metric. `hrv` is SDNN or RMSSD and `skinTemperature` an absolute wrist reading or a deviation from baseline; `type` says which.",
+      ),
+    type: measurementTypeEnum,
+    unit: z.string().describe("Canonical unit token of `type`."),
+    source: measurementSourceEnum,
+    points: z
+      .array(
+        z.object({
+          at: isoDateTime().describe(
+            "Bucket start. Every metric of the night shares the grid that starts at `from`.",
+          ),
+          value: z.number().describe("Mean of the bucket's readings."),
+          min: z.number(),
+          max: z.number(),
+        }),
+      )
+      .describe(
+        "The series, ascending, one point per bucket that holds a reading; a missing bucket is a gap, not a zero. Empty when the night holds one value only.",
+      ),
+    nightValue: z
+      .number()
+      .nullable()
+      .describe(
+        "The night's one value (a nightly average from Garmin, Oura or WHOOP, or a single sample) when there is no series. Show it as a number, never as a line.",
+      ),
+    summary: z
+      .object({ min: z.number(), max: z.number(), avg: z.number() })
+      .nullable()
+      .describe("Over the readings inside the session. Null without a series."),
+  })
+  .meta({ id: "SleepNightOverlayMetric" });
+
+const sleepNightOverlays = z
+  .object({
+    from: isoDateTime().describe(
+      "Grid origin: the session start less 15 minutes.",
+    ),
+    to: isoDateTime().describe("Grid end: the session end plus 15 minutes."),
+    bucketMinutes: z.number().int().positive(),
+    metrics: z
+      .array(sleepNightOverlayMetric)
+      .describe(
+        "One entry per metric the night holds, in a fixed order; a metric without readings that night is absent. One source per metric: the source that recorded the night when it holds the metric, else the user's source ladder for the type.",
+      ),
+  })
+  .meta({ id: "SleepNightOverlays" });
+
 const sleepNightResponse = z
   .object({
     night: z.string().nullable(),
     main: sleepSessionResource.nullable(),
     naps: z.array(sleepSessionResource),
+    overlays: sleepNightOverlays
+      .nullable()
+      .describe(
+        "Night metrics to draw as lines over the main night's timeline (#1419), resolved and bucketed server-side; draw them as given. On a `reconstructed` night with a `timeline` they lie over that timeline. Null when there is no main night, or when the main night is `reconstructed` without a `timeline` (stage totals have no timeline to lay a line on).",
+      ),
   })
   .meta({
     id: "SleepNightResource",
@@ -572,13 +683,15 @@ const sleepDebtResource = z.object({
     .int()
     .nonnegative()
     .describe(
-      "Outstanding sleep-debt balance over the window, in minutes, after caps. A night below need adds its shortfall; a night above need pays the balance down (floored at 0).",
+      "Outstanding sleep-debt balance over the window, in minutes, after caps. A night below need adds its shortfall; a night above need pays the balance down (floored at 0). With a device `source`, the device's own sleep debt instead.",
     ),
   needMinutes: z
     .number()
     .int()
     .nonnegative()
-    .describe("Age-based sleep need (minutes) used for the per-night deficit."),
+    .describe(
+      "Age-based sleep need (minutes) used for the per-night deficit. With a device `source`, the device's own sleep need from the same record.",
+    ),
   nightsCounted: z.number().int().nonnegative(),
   windowNights: z
     .number()
@@ -593,7 +706,7 @@ const sleepDebtResource = z.object({
       "Nights still needed before the debt is asserted (0 when ready).",
     ),
   source: measurementSourceEnum.describe(
-    "v1.25.0 — the active source the debt is resolved FROM, picked off the user's `sleepDebt` source ladder. `COMPUTED` is HealthLog's own rolling-balance estimate (the only producer today); a provider value would be a device-native debt. Clients explain the figure when it is `COMPUTED`.",
+    "The source the debt figure comes from, picked off the user's `sleepDebt` source ladder. `COMPUTED` is HealthLog's own rolling balance; clients explain the figure when it is `COMPUTED`. A device (`WHOOP`) means the figure is the device's own from its last sleep record, no older than 36 hours: `state` is `ready`, `debtMinutes` and `needMinutes` are the device's, and `nightsCounted` and `windowNights` are 1, so a client names the device in place of a window of nights.",
   ),
 });
 
@@ -701,7 +814,16 @@ const seriesKindEnum = z.enum([
 ]);
 
 const seriesQuerySchema = z.object({
-  kind: seriesKindEnum,
+  kind: seriesKindEnum
+    .optional()
+    .describe("One series. Send either `kind` or `kinds`."),
+  kinds: z
+    .string()
+    .optional()
+    .describe(
+      "Several series over the same window, comma-separated, at most 8, each once, e.g. `bloodPressure,pulse,weight`. The answer is `{ series: [...] }` in the order asked. Send either `kind` or `kinds`; feature key `measurements.series-kinds`.",
+    )
+    .meta({ example: "bloodPressure,pulse,weight" }),
   days: z.coerce
     .number()
     .int()
@@ -803,6 +925,49 @@ const seriesResponse = z
     id: "MeasurementsSeriesResponse",
     description:
       "iOS-friendly per-kind time series: one point per reading (or per reconstructed night for `sleep`), an explicit `unit` token, and a summary `stats` block. Sample-dense kinds (`pulse`, `glucose`, `heartRateVariability`, `oxygenSaturation`) are bucketed server-side: beyond 90 days per local day, and within 90 days per local hour when the window holds more than 10 000 readings (a continuous glucose sensor, a watch or ring recording every minute; a cuff, a fingerstick meter or a few readings a night stay raw). A bucket carries the mean as `value` and otherwise has the shape of a reading of its kind; a `pulse` bucket also carries its range as `valueMin` / `valueMax`, and a `glucose` bucket is converted to the user's unit like a raw reading. `stats` is always computed over the underlying readings, never over the buckets. `glucoseKetoneIndex` (#1367) is derived at read time, never stored: one point per ketone reading above zero that has a glucose reading at the same instant or, failing that, the nearest one within 15 minutes either side; value = glucose (mmol/L, from mg/dL by 18.0182) / ketones (mmol/L), one decimal. Draw it as given; do not recompute it.",
+  });
+
+const seriesKindsResponse = z
+  .object({
+    series: z
+      .array(seriesResponse)
+      .describe(
+        "One answer per requested kind, in the order asked, each the shape of the single-kind answer.",
+      ),
+  })
+  .meta({
+    id: "MeasurementsSeriesKindsResponse",
+    description:
+      "`?kinds=` answer: several series over one window from one request. The account lookups and the dense-window count are read once for all kinds.",
+    example: {
+      series: [
+        {
+          kind: "weight",
+          unit: "kg",
+          points: [
+            {
+              id: "cm0example0000000000000001",
+              at: "2026-11-20T06:45:00.000Z",
+              value: 80.4,
+              secondary: null,
+            },
+          ],
+          stats: { mean: 80.4, min: 80.4, max: 80.4, stdDev: 0, count: 1 },
+          direction: null,
+          change: null,
+          referenceLines: [],
+        },
+        {
+          kind: "vo2Max",
+          unit: "mL/(kg·min)",
+          points: [],
+          stats: { mean: 0, min: 0, max: 0, stdDev: 0, count: 0 },
+          direction: null,
+          change: null,
+          referenceLines: [],
+        },
+      ],
+    },
   });
 
 // ── Batched daily series (v1.18.6 dashboard fetch coalescing) ────────
@@ -998,11 +1163,12 @@ export const measurementPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       responses: {
         ...recordRefusal(),
         "200": {
-          description: "Resolved series.",
+          description:
+            "Resolved series: the single shape for `kind`, `{ series: [...] }` for `kinds`.",
           content: {
             "application/json": {
               schema: dataEnvelope(
-                seriesResponse,
+                z.union([seriesResponse, seriesKindsResponse]),
                 "GetMeasurementsSeriesResponse",
               ),
             },
@@ -1048,7 +1214,7 @@ export const measurementPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       summary: "Create one measurement (or a small array)",
       description:
         "Single ingest. The body may also be a bare ARRAY of the same objects — the mode the iOS client uses for a combined blood-pressure + pulse or dual-value glucose write — in which case `data` is the array of created rows in request order. Use `/api/measurements/batch` for Apple Health upload streams.\n\n" +
-        "Sleep stages by name (since v1.39.1): an object with `type: SLEEP_DURATION`, a `sleepStage` of `IN_BED`, `ASLEEP`, `AWAKE`, `CORE`, `DEEP` or `REM`, and the segment as `startDate` + `endDate` or as `measuredAt` (its end) + `value` (minutes). It is stored and deduplicated exactly as the batch route stores a HealthKit sleep sample, so a bridge can send stages without the HealthKit codepoints. See `NamedSleepStageEntry`.\n\n" +
+        "Sleep stages by name (since v1.39.1): an object with `type: SLEEP_DURATION`, a `sleepStage` of `IN_BED`, `ASLEEP`, `AWAKE`, `CORE`, `DEEP` or `REM`, and the segment as `startDate` + `endDate` or as `measuredAt` (its end) + `value` (minutes). It is stored and deduplicated exactly as the batch route stores a HealthKit sleep sample, so a bridge can send stages without the HealthKit codepoints. A segment whose `externalId` names one the person deleted in HealthLog answers 410 (`measurement.deleted_in_healthlog`) and stays deleted. See `NamedSleepStageEntry`.\n\n" +
         "Also reachable with a narrow `measurements:write` Bearer, which is the supported way to push readings from a scale, a watch bridge or a home-automation rule. That credential is confined to its owner's own record — a request carrying the account selector is refused 403 before any sharing grant is read, however the record is actually shared — and it may not attribute a source at all: rows it writes carry `source: EXTERNAL`, resolved from the credential, so a bridged reading stays distinguishable from a hand-typed one. A body naming ANY source, `MANUAL` included, is refused 422 (`measurement.create.source_not_permitted`). The GET on this same path, and the PUT and DELETE beside it, name no scope and so refuse it — though the rows themselves stay editable by their owner, unlike a connected provider's.",
       parameters: [idempotencyKeyParameter],
       requestBody: {
@@ -1107,6 +1273,7 @@ export const measurementPaths: NonNullable<ZodOpenApiObject["paths"]> = {
             "A measurement with this data already exists — the `(userId, type, source, externalId)` dedup index rejected the write. Never for a named sleep-stage body, which answers a re-post with 200 instead.",
           content: { "application/json": { schema: errorEnvelope } },
         },
+        ...deletedInHealthLogResponse("measurement.deleted_in_healthlog"),
         // After the spread: `stdResponses` carries a generic 422 that would
         // otherwise overwrite this one.
         ...stdResponses,
@@ -1150,7 +1317,7 @@ export const measurementPaths: NonNullable<ZodOpenApiObject["paths"]> = {
       tags: ["Measurements"],
       summary: "Update a measurement",
       description:
-        "Edits a manually entered row. Rows owned by a connected source are refused with 409 `measurement.update.server_owned_source`; a timestamp collision with an existing row is refused with 409 `measurement.duplicate_timestamp`.",
+        "Edits a row. A value change on a row owned by a connected source is refused with 409 `measurement.update.server_owned_source`; a timestamp collision with an existing row is refused with 409 `measurement.duplicate_timestamp`. `glucoseContext` corrects the meal context of a `BLOOD_GLUCOSE` reading from any source, and `null` clears it; sent for any other type it is refused with 422 `measurement.update.glucose_context_not_glucose`.",
       requestParams: { path: z.object({ id: z.string() }) },
       requestBody: {
         required: true,

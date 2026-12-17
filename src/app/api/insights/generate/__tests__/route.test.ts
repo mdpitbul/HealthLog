@@ -1,7 +1,7 @@
 /**
  * Provider-error mapping for /api/insights/generate.
  *
- * v1.4.6 T5 fixed the parse-error path (502 → 422 to keep Cloudflare's
+ * v1.4.6 fixed the parse-error path (502 → 422 to keep Cloudflare's
  * HTML-error rewrite from breaking `await res.json()`). The provider-
  * error path still propagated upstream errors (e.g. `OpenAI request
  * failed (401)` for an invalid admin key) to the apiHandler's generic
@@ -132,7 +132,7 @@ vi.mock("@/lib/logging/context", () => ({
   getEvent: vi.fn(() => undefined),
 }));
 
-// The briefing's illness/cycle context (v1.18.11 P5) is module-gated and
+// The briefing's illness/cycle context is module-gated and
 // server-authoritative with its own gate tests; these cases exercise the
 // provider/cache path, so stub it to no context to keep the route isolated
 // from the cycle/illness DB queries.
@@ -318,8 +318,10 @@ describe("POST /api/insights/generate — a provider the health ledger benched",
       httpStatus: 401,
     });
     makeProviderThatThrows(err);
-    const [{ instance: provider }] =
-      await vi.mocked(resolveProviderChain)("u-1");
+    const [{ instance: provider }] = await vi.mocked(resolveProviderChain)(
+      "u-1",
+      null,
+    );
     const body = JSON.stringify({ force: true });
     const request = new NextRequest("http://localhost/api/insights/generate", {
       method: "POST",
@@ -931,6 +933,34 @@ describe("GET /api/insights/generate — read-only advisor read", () => {
     expect(body.data.revalidating).toBe(true);
   });
 
+  it("starts no warm on a settle poll (?warm=0), even on a stale cache", async () => {
+    // The poll that settles a regenerate the client stopped waiting for:
+    // the inline generation is still running, so a warm beside it would be
+    // a second model run on the same briefing.
+    const stale = new Date(Date.now() - 48 * 60 * 60 * 1000);
+    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce({
+      insightsCachedAt: stale,
+      insightsCachedTextEncrypted: sealInsightsCachedText(
+        JSON.stringify({ dailyBriefing: null }),
+      ),
+      locale: "en",
+    } as unknown as Awaited<ReturnType<typeof prisma.user.findUnique>>);
+
+    const res = await (GET as unknown as (req: Request) => Promise<Response>)(
+      new Request("http://localhost/api/insights/generate?warm=0"),
+    );
+    expect(res.status).toBe(200);
+    expect(enqueueForceWarm).not.toHaveBeenCalled();
+    expect(resolveProviderChain).not.toHaveBeenCalled();
+    const body = (await res.json()) as {
+      data: { revalidating: boolean; cachedAt: string | null };
+    };
+    // It started nothing, so it does not claim a warm is in flight; the
+    // stale payload still comes back for the settle to compare.
+    expect(body.data.revalidating).toBe(false);
+    expect(body.data.cachedAt).toBe(stale.toISOString());
+  });
+
   // `resolveServerLocale` is mocked to "en" in this suite, so the reader is
   // an English session throughout; the cache tag is what varies.
   it("does NOT serve a fresh cache tagged with another language; warms in the reader's", async () => {
@@ -1015,6 +1045,48 @@ describe("GET /api/insights/generate — read-only advisor read", () => {
     expect(body.data.insights.dailyBriefing).toBeNull();
     expect(body.data.revalidating).toBe(true);
     expect(enqueueForceWarm).toHaveBeenCalledTimes(1);
+  });
+
+  // A block written before the commit gate, or by an older build, that the
+  // shared reader rejects: stamped a minute ago, generated today, in the
+  // reader's language. It is not a briefing the card can show, so the read
+  // must ask for a warm rather than call it fresh.
+  it.each([
+    [
+      "a briefing the card cannot render",
+      JSON.stringify({
+        dailyBriefing: { paragraph: "Today.", keyFindings: "not a list" },
+        briefingGeneratedAt: new Date().toISOString(),
+      }),
+    ],
+    [
+      "a briefing missing from today's text",
+      JSON.stringify({
+        changed: "today, but no briefing",
+        briefingGeneratedAt: new Date().toISOString(),
+      }),
+    ],
+    ["cached text that does not parse", "{not json"],
+  ])("does not call %s fresh, and asks for a warm", async (_label, text) => {
+    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce({
+      insightsCachedAt: new Date(Date.now() - 60_000),
+      insightsCachedTextEncrypted: sealInsightsCachedText(text),
+      insightsCachedLocale: "en",
+      locale: "en",
+      timezone: "UTC",
+    } as unknown as Awaited<ReturnType<typeof prisma.user.findUnique>>);
+
+    const res = await (GET as unknown as (req: Request) => Promise<Response>)(
+      new Request("http://localhost/api/insights/generate"),
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { data: { revalidating: boolean } };
+    expect(body.data.revalidating).toBe(true);
+    expect(enqueueForceWarm).toHaveBeenCalledWith({
+      userId: "u-1",
+      locale: "en",
+    });
+    expect(resolveProviderChain).not.toHaveBeenCalled();
   });
 
   it("serves today's signals with deltas at display precision", async () => {

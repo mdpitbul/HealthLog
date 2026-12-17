@@ -64,6 +64,13 @@ const webVitalsBodySchema = z
         "back-forward",
         "back-forward-cache",
         "prerender",
+        // A page restored from a discarded tab or a soft navigation back.
+        "restore",
+        // web-vitals 6 (bundled with Next) reports a same-document route
+        // change as its own navigation where the browser exposes the
+        // soft-navigation API (current Chromium and Edge). Refusing it
+        // dropped every beacon after the first route change.
+        "soft-navigation",
       ])
       .optional(),
   })

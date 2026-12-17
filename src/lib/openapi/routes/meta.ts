@@ -6,6 +6,8 @@
  * Schemas come from `src/lib/validations/*` where shared with the
  * runtime request parsing, so the wire contract stays single-source.
  */
+import { UPDATE_CHANNELS } from "@/lib/admin/update-channel";
+import { SERVER_FEATURES, SERVER_FEATURE_DOCS } from "@/lib/server-features";
 import { z } from "zod/v4";
 import type { ZodOpenApiObject } from "zod-openapi";
 import { dataEnvelope, errorEnvelope, stdResponses } from "./shared";
@@ -225,6 +227,11 @@ const versionResponse = z
     builtAt: isoDateTime()
       .nullable()
       .describe("ISO-8601 build timestamp. Null for a local dev run."),
+    channel: z
+      .enum(UPDATE_CHANNELS)
+      .describe(
+        "The image line the build came from, resolved by the server: `release` (`:latest` and the version tags), `edge` (every push to main, `:edge`), `nightly` (the newest release branch, `:nightly`, not for production) or `development` (no commit SHA, a local run). Render it; do not derive it from `version`.",
+      ),
     license: z.string(),
     repository: z.url(),
     changelog: z.url(),
@@ -238,6 +245,11 @@ const versionResponse = z
       .string()
       .describe(
         "Host of the online geolocation provider the fallback would use, so an operator surface names the real one instead of assuming the default.",
+      ),
+    features: z
+      .array(z.enum(SERVER_FEATURES))
+      .describe(
+        `The server behaviours a client may rely on, by key; check for a key rather than compare versions. A key is listed only once its behaviour has fully shipped, and is never renamed. ${SERVER_FEATURES.map((key) => `\`${key}\`: ${SERVER_FEATURE_DOCS[key]}`).join(" ")}`,
       ),
   })
   .meta({

@@ -1,6 +1,5 @@
 /**
- * The one declaration of what a backup contains, and what it deliberately does
- * not.
+ * The one declaration of what a backup contains, and what it leaves out.
  *
  * The wipe plan next door ({@link ../data-wipe/wipe-plan}) answers the mirror
  * question and got the same treatment for the same reason: a list that was
@@ -14,8 +13,7 @@
  * The wipe may lean on the database: deleting a `Medication` cascades to its
  * schedules, dose changes and inventory events, so the wipe plan never has to
  * name them. **A restore has no cascade.** Every child has to be carried
- * explicitly and re-inserted explicitly, so sixteen models the wipe plan never
- * needed to mention are decisions here.
+ * and re-inserted explicitly: sixteen models the wipe never names are here.
  *
  * ── The three verdicts ──────────────────────────────────────────────────────
  *
@@ -47,9 +45,7 @@
  *                 provider handshake state that is meaningless on another
  *                 host, ledgers whose value is that they were written here.
  *
- * Every entry carries its reason in prose. "Obvious" is not a reason: the
- * whole class of defect here is someone deciding something was obvious and
- * nobody being able to check afterwards.
+ * Every entry carries its reason in prose. "Obvious" is not a reason.
  */
 
 /** A model whose absence from a restore would lose something the account owns. */
@@ -57,16 +53,14 @@ export const BACKED_UP_MODELS = [
   // ── Measurements ──────────────────────────────────────────────────────────
   "Measurement",
   // Not derived, despite looking it. The hourly shape of a cumulative day is
-  // folded out of the per-sample rows in the same transaction that deletes
-  // them, so past the 36-hour grace window there is nothing left to rebuild it
-  // from. A restore without it silently resets the same-time baseline to
-  // "still learning" for two weeks.
+  // folded out of the per-sample rows in the transaction that deletes them, so
+  // past the 36-hour grace window nothing is left to rebuild it from; without
+  // it a restore resets the same-time baseline to "still learning" for weeks.
   "IntradayCumulativeProfile",
 
   // ── Medications, and everything hanging off one ───────────────────────────
-  // The parent alone restores a drug list with no schedule, no history and no
-  // stock — a shape the app renders without complaint, which is why this was
-  // easy to miss.
+  // The parent alone restores a drug list with no schedule, history or stock,
+  // a shape the app renders without complaint, which is why it was missed.
   "Medication",
   "MedicationSchedule",
   "MedicationScheduleRevision",
@@ -101,6 +95,8 @@ export const BACKED_UP_MODELS = [
   // ── Clinical record ───────────────────────────────────────────────────────
   "MentalHealthAssessment",
   "LabResult",
+  "LabResultImportKey", // Deleted Health Records readings: `labs-backup.ts`.
+  "FhirImportedResource", // FHIR Bundle import ledger: `fhir-import-ledger-backup.ts`.
   "Biomarker",
   "Allergy",
   "FamilyHistoryEntry",
@@ -111,6 +107,14 @@ export const BACKED_UP_MODELS = [
   // else holds either; a restore without them loses the history outright.
   "SymptomDefinition",
   "SymptomEvent",
+  // The seizure diary (#1368); nothing else holds any of it.
+  "SeizureTypeProfile",
+  "SeizureEvent",
+  "SeizureRescueDose",
+  "SeizureDiarySettings",
+  // Imaging exams (#1672) and the links filing their documents.
+  "ImagingExam",
+  "ImagingExamDocumentLink",
   // v1.42 — the person's life events, the timeline's anchors. Written by the
   // person and held nowhere else.
   "LifeEvent",
@@ -148,6 +152,7 @@ export const BACKED_UP_MODELS = [
   "WorkoutRoute",
   "WorkoutSamples",
   "NutrientIntakeDay",
+  "MealEntry",
   "PersonalRecord",
   "UserAchievement",
 
@@ -163,6 +168,7 @@ export const BACKED_UP_MODELS = [
 
   // ── Visits ────────────────────────────────────────────────────────────────
   "Practitioner",
+  "TreatmentSeries",
   "Encounter",
   "EncounterDocumentLink",
   "EncounterLabLink",
@@ -266,6 +272,8 @@ export const BACKUP_WRITER_FILES: readonly string[] = [
   // relation-shaped proof would be attributed to whichever one a matcher found
   // first — the `symptomLinks` confusion, avoided by construction.
   "src/lib/export/visits-backup.ts",
+  // Treatment series, the visits section's second half, same arrangement.
+  "src/lib/export/treatment-series-backup.ts",
   // The immunization log and its document link, same arrangement for the same
   // reason: `documentLinks` is a field name on three models now, so each of
   // these reads through its OWN delegate here.
@@ -304,6 +312,11 @@ export const BACKUP_WRITER_FILES: readonly string[] = [
   "src/lib/export/symptoms-backup.ts",
   // The person's life events, both ends beside each other (v1.42).
   "src/lib/export/life-events-backup.ts",
+  "src/lib/export/fhir-import-ledger-backup.ts",
+  // The seizure diary; the doses ride inside their seizure both ways.
+  "src/lib/export/seizures-backup.ts",
+  // Imaging exams and their document links, both ends beside each other.
+  "src/lib/export/imaging-backup.ts",
   // The five relation links that close the relation matrix (v1.43), both
   // ends beside each other, each through its OWN delegate.
   "src/lib/export/relation-links-backup.ts",
@@ -324,6 +337,8 @@ export const BACKUP_RESTORE_FILES: readonly string[] = [
   "src/lib/export/measurements-restore.ts",
   "src/lib/export/medications-restore.ts",
   "src/lib/export/mood-restore.ts",
+  // The visits' three link tables, written after the encounters.
+  "src/lib/export/visit-links-restore.ts",
   ...BACKUP_WRITER_FILES.filter(
     (file) => !WRITER_FILES_WITHOUT_RESTORE.has(file),
   ),
@@ -365,6 +380,8 @@ export const TWO_ENDED_MODELS = [
   "MoodEntryTagLink",
   "MoodTag",
   "LabResult",
+  "LabResultImportKey",
+  "FhirImportedResource",
   "Biomarker",
   "Allergy",
   "FamilyHistoryEntry",
@@ -373,6 +390,12 @@ export const TWO_ENDED_MODELS = [
   "IllnessSymptomLink",
   "SymptomDefinition",
   "SymptomEvent",
+  "SeizureTypeProfile",
+  "SeizureEvent",
+  "SeizureRescueDose",
+  "SeizureDiarySettings",
+  "ImagingExam",
+  "ImagingExamDocumentLink",
   "LifeEvent",
   "UserHealthProfile",
   "HealthProfileFactRevision",
@@ -387,6 +410,7 @@ export const TWO_ENDED_MODELS = [
   "HealthScoreRecord",
   "Workout",
   "NutrientIntakeDay",
+  "MealEntry",
   "InboundDocument",
   // Visits travel both ways from the release that introduces them. A
   // COVERAGE_PENDING neighbour already says what the alternative costs — the
@@ -394,6 +418,7 @@ export const TWO_ENDED_MODELS = [
   // pending would return visits and documents with nothing between them — the
   // same loss, one layer deeper — so the links land carried rather than owed.
   "Practitioner",
+  "TreatmentSeries",
   "Encounter",
   "EncounterDocumentLink",
   "EncounterLabLink",
@@ -631,64 +656,12 @@ export const STRUCTURALLY_UNATTRIBUTABLE: Readonly<Record<string, string>> = {
 };
 
 /**
- * Backed-up models that do NOT travel yet, each with what an account loses
- * until it does.
- *
- * This is a debt register, not a design. Every line is a restore that comes
- * back short without saying so, which is the failure mode the whole file
- * exists to make visible. The reasons say what goes missing rather than
- * "not yet", so the next person can order the work by what it costs a person
- * rather than by what is cheapest to write.
- */
-export const COVERAGE_PENDING: Readonly<Record<string, string>> = {
-  // v1.43 — the new tables are declared here with the schema and move to
-  // TWO_ENDED_MODELS when their section writer and restore branch land.
-  WorkoutRoute:
-    "GPS traces. Deliberately absent from the payload today and DISCLOSED as absent in the file's own manifest, which is why this is a documented exclusion rather than a silent one — but it is still a loss for a self-hoster with no other copy.",
-  WorkoutSamples:
-    "Per-sample heart-rate and pace series behind a workout summary. Same disclosed-exclusion status as the routes above, same cost.",
-};
-
-/**
- * Recomputable from backed-up rows. The reason names what rebuilds it, so a
- * future reader can check the claim rather than trust it.
- */
-export const DERIVED_MODELS: Readonly<Record<string, string>> = {
-  MeasurementRollup:
-    "A per-day, per-metric reconstruction of `Measurement`. The boot-time rollup backfill rebuilds it for an account that has none.",
-  MoodEntryRollup:
-    "A per-day reconstruction of `MoodEntry`, rebuilt by the same rollup tier that rebuilds the measurement one.",
-  MoodPrediction:
-    "What the account's own past days imply about a day, fitted from `MoodEntry` + `MoodContext` and the linked modules. The nightly `mood-prognosis-refresh` job rebuilds it after a restore, and rebuilding it is better than carrying it: a restored row would state a forecast made by a model version that may no longer exist, against data the restore has just moved.",
-  CyclePrediction:
-    "A forecast derived from `MenstrualCycle` history; regenerated on the next cycle read.",
-  StrainTrimpCache:
-    "A cache of a pure function over `Workout` and heart-rate samples.",
-  WorkoutInsight:
-    "Generated narrative over `Workout`; regenerates on demand. Carrying it would restore an interpretation of data rather than the data.",
-  WorkoutInsightGenerationClaim:
-    "A concurrency claim and the daily-cap ledger for the generator above. It outlives a deleted workout for at most a week and means nothing on another instance or day.",
-  InsightNarrative:
-    "Generated prose over measurements. Same reasoning as WorkoutInsight — the record restores, the essay about it does not.",
-  InsightStatusCache:
-    "Regenerable cache: the per-metric status notes a model wrote over measurements, rewritten by the nightly run. Same reasoning as InsightNarrative.",
-  DocumentContentIndex:
-    "A search index over `InboundDocument` text; rebuilt by the indexer.",
-  DocumentThumbnail:
-    "Rendered from the stored document bytes on demand. Those bytes travel in a disaster-recovery payload, so the picture rebuilds itself on first view; a portable export carries metadata only, and there the thumbnail has nothing to rebuild from — but neither does the document, so nothing is lost that the export did not already disclose.",
-  DocumentThumbnailFailure:
-    "Why a document's preview could not be rendered on this host, kept so the boot backfill stops retrying it. The receiving host renders the restored document itself, and its own failure, if any, writes the row again; carrying this one would stop a host whose renderer can draw the page from ever trying.",
-  ArrivalReaction:
-    "Derived from what changed since the last visit; recomputed per visit.",
-  DismissedPriorityItem:
-    "A per-item dismissal of a recomputed priority list. The list regenerates; a stale dismissal would suppress an item the new list means to raise.",
-};
-
-/**
  * Deliberately excluded, with the reason. These are the entries most likely to
  * be argued with later, so each says what it would cost to include.
  */
 export const NOT_IN_BACKUP_MODELS: Readonly<Record<string, string>> = {
+  SeizureClusterAlert:
+    "Which seizure clusters already sent their notification; a restore holds no news to send.",
   // Provider credentials and handshake state.
   WithingsConnection:
     "An OAuth grant bound to this deployment's client registration. Restored elsewhere it is a dead token that makes the integration look connected while it silently fails — the exact shape of defect this release is about.",
@@ -701,9 +674,9 @@ export const NOT_IN_BACKUP_MODELS: Readonly<Record<string, string>> = {
   WhoopConnectTicket:
     "A single-use ticket that binds one connect attempt to one browser; spent or expired long before a restore.",
   FitbitConnection:
-    "An OAuth grant bound to this deployment's client registration; on another host it is a dead token that reads as connected.",
+    "The removed Fitbit integration's grant, emptied by migration 0503 and kept one release for rollback safety; it holds no row to back up.",
   FitbitOAuthState:
-    "A CSRF nonce for a handshake that is valid for minutes and is already over by the time any backup is read.",
+    "The removed Fitbit integration's handshake ledger, emptied by migration 0503 and kept one release for rollback safety; it holds no row to back up.",
   GoogleHealthConnection:
     "An OAuth grant bound to this deployment's client registration; on another host it is a dead token that reads as connected.",
   GoogleHealthOAuthState:
@@ -770,12 +743,16 @@ export const NOT_IN_BACKUP_MODELS: Readonly<Record<string, string>> = {
     "That this host's one-time fold repair has recomputed the account's hourly and daily means, which lets the compaction-tombstone purge delete the tombstones the repair reads. It describes this database, not the file: a restore of a file exported before the repair ran writes back the means and tombstones of that moment, so the restore removes the row and the repair runs again before anything is purged.",
   BackupPassAttempt:
     "When this host's backup passes last started and finished this account, kept so a pass the process died under is taken last next time and named on the backups page. It describes this deployment's own runs, so restoring it elsewhere would report an interrupted run that host never had, or hide one it did.",
+  AiJobFailure:
+    "Why this host's latest background AI work of one kind stopped for the account (a provider down, a chain with nowhere to go), kept until the next success. It describes this deployment's own runs and providers, so restoring it elsewhere would report a failure that host never had.",
   DocumentAiRun:
     "A ticket for one background read (a document read with AI, a lab scan), deleted an hour after it finishes. The document and the committed rows travel; the ticket does not, and a restored run would point at a worker job that does not exist on the receiving host.",
   DocumentSourceAlias:
     "Further import source keys that were answered with an already stored document because the bytes matched. The next import run writes the same alias again the moment it meets the same bytes, so a restore loses nothing a re-run does not rebuild. A deleted document's aliases travel as import-ledger entries (`DocumentImportKey`), which is what they mean once the document is gone.",
   ImportJob:
     "A job record pointing at an uploaded file that the backup does not carry, so restoring it would resurrect a task with nothing to work on.",
+  HealthConnectRemoteSource:
+    "A sealed WebDAV credential to another system, and a fetch schedule of this host. Restored elsewhere the credential would start reading a folder on a host the person never set up; they enter it again.",
   HealthKitTypeSync:
     "When each HealthKit type last arrived on this host and how. Diagnostic state the next sync rebuilds; restored elsewhere it would claim deliveries that host never received.",
   ManagedProfileHandover:
@@ -794,6 +771,14 @@ export const NOT_IN_BACKUP_MODELS: Readonly<Record<string, string>> = {
     "A live URL handed to a practice. Restoring it would resurrect a link the account may have revoked deliberately — and it points at a host that may not be this one.",
   CycleCalendarFeed:
     "A live calendar-feed URL (#1350): a credential a calendar provider polls, stored only as its hash. Restoring it would bring back a link the owner may have revoked or rotated, and it names a host that may not be this one. After a restore the owner turns the subscription on again and re-adds the new link.",
+  CareCalendarFeed:
+    "A live calendar-feed URL for visits and dates coming due: a credential a calendar provider polls, stored only as its hash. Excluded for the cycle feed's reason: restoring it would bring back a link the owner may have revoked, naming a host that may not be this one. After a restore the owner turns the subscription on again.",
+  EmergencyCardLink:
+    "The emergency card's QR links (v1.49): a credential printed on a card, stored only as its hash, and from v1.50 the link of an Apple Wallet pass, whose raw token is stored sealed so the pass can draw its QR code again. Restoring either would bring back a link the owner may have revoked, and a backup must never carry a credential that opens the card. After a restore the owner makes a new link and prints the card again, and adds the pass again.",
+  WalletPass:
+    "An Apple Wallet pass of the emergency card (v1.50): a credential like the card's link, whose QR code is its own link. Restoring it would bring back a pass the owner may have withdrawn, pointing at a host that may not be this one, and its link is not carried either. After a restore the owner adds the pass to Wallet again.",
+  WalletPassRegistration:
+    "A device that asked Apple Wallet for updates of a pass, with the device's push token. It belongs to a pass that is not carried, and the token addresses a phone on behalf of this host only.",
   ClinicianShareLinkDocument:
     "Names which documents a share link exposed. Without the link it grants nothing, and with it, it would re-expose files through a URL the account may have revoked.",
 
@@ -808,31 +793,8 @@ export const NOT_IN_BACKUP_MODELS: Readonly<Record<string, string>> = {
     "Feedback on generated recommendations that are themselves DERIVED. Restoring the feedback without the item it judged leaves an orphan.",
 };
 
-/**
- * Tables created with raw SQL at runtime rather than declared in the schema.
- * Every check above walks `schema.prisma`, so a table outside it is invisible
- * to all of them — which is how the medication category went missing from
- * every backup until v1.39.4. The guard beside this file finds each
- * `CREATE TABLE IF NOT EXISTS` in the source and demands a verdict here, or a
- * schema model mapped to the same name.
- *
- * Empty since v1.40: the one such table, `medication_categories`, is the
- * `MedicationCategoryAssignment` model now and judged with the others.
- */
-export const RAW_SQL_TABLES: Readonly<
-  Record<string, { verdict: "BACKED_UP" | "NOT_IN_BACKUP"; reason: string }>
-> = {};
-
-/** Auth material: not user data, and excluded from the wipe for the same reason. */
-export const AUTH_MODELS_OUT_OF_SCOPE: readonly string[] = [
-  "Session",
-  "RefreshToken",
-  "Passkey",
-  "WebauthnMfaCredential",
-  "MfaRecoveryCode",
-  "MfaChallenge",
-  "AuthChallenge",
-  "TrustedDevice",
-  "OidcNativeHandoff",
-  "InviteRedemption",
-];
+export {
+  AUTH_MODELS_OUT_OF_SCOPE,
+  COVERAGE_PENDING,
+  RAW_SQL_TABLES,
+} from "./backup-auth-models";

@@ -43,7 +43,12 @@ vi.mock("@/hooks/use-auth", () => ({
   }),
 }));
 
-import { DashboardHeader, greetingLine } from "../dashboard-header";
+// The picker's quick rows read the person's recent types through a query.
+vi.mock("@/components/measurements/entry/use-entry-recall", () => ({
+  useRecentEntryTypes: () => [],
+}));
+
+import { DashboardHeader } from "../dashboard-header";
 import {
   CAPTURE_KIND_ORDER,
   visibleCaptureKinds,
@@ -64,79 +69,18 @@ function renderSSR(node: React.ReactElement, locale: "en" | "de" = "de") {
   );
 }
 
-describe("greetingLine", () => {
-  const now = Date.parse("2026-10-29T09:00:00Z");
-  const base = { greeting: "Hello", nowMs: now };
-
-  it("welcomes an account in its first day, without a 'back'", () => {
-    expect(
-      greetingLine({
-        ...base,
-        known: true,
-        name: "tester",
-        createdAt: "2026-10-29T08:50:00Z",
-      }),
-    ).toEqual({
-      key: "dashboard.welcomeNewWithName",
-      values: { name: "tester" },
-    });
-    expect(
-      greetingLine({
-        ...base,
-        known: true,
-        name: null,
-        createdAt: "2026-10-28T10:00:00Z",
-      }).key,
-    ).toBe("dashboard.welcomeNew");
-  });
-
-  it("welcomes back an account older than a day", () => {
-    expect(
-      greetingLine({
-        ...base,
-        known: true,
-        name: "tester",
-        createdAt: "2026-10-20T08:00:00Z",
-      }),
-    ).toEqual({
-      key: "dashboard.welcomeBackWithName",
-      values: { greeting: "Hello", name: "tester" },
-    });
-  });
-
-  it("welcomes back when an older server does not say when the account began", () => {
-    expect(
-      greetingLine({ ...base, known: true, name: null, createdAt: undefined })
-        .key,
-    ).toBe("dashboard.welcomeBack");
-  });
-
-  it("says only the greeting while the account is not known", () => {
-    expect(
-      greetingLine({
-        ...base,
-        known: false,
-        name: "tester",
-        createdAt: "2026-10-29T08:50:00Z",
-      }),
-    ).toEqual({ key: "dashboard.greetingOnly", values: { greeting: "Hello" } });
-  });
-});
-
-describe("<DashboardHeader> — greeting", () => {
-  it("renders the greeting line under the title", () => {
+describe("<DashboardHeader> — title and add", () => {
+  it("has no line under the title: a greeting said nothing", () => {
     const html = renderSSR(<DashboardHeader onQuickEntry={() => undefined} />);
-    expect(html).toContain('data-slot="dashboard-header-greeting"');
-    // SSR pass: the time-of-day greeting alone. Nothing says "welcome
-    // back" before the client knows the account is not new.
-    expect(html).toContain("Hallo.");
-    expect(html).not.toContain("willkommen zurück");
-    // Reserved line box keeps the header height stable through the
-    // post-hydration personalisation swap.
-    expect(html).toMatch(/data-slot="dashboard-header-greeting"[^>]*>/);
-    expect(html).toContain("min-h-5");
-    // The title itself stays.
+    expect(html).not.toContain("dashboard-header-greeting");
     expect(html).toContain("Dashboard");
+  });
+
+  it("adds through the dropdown on a wide screen only; the phone has the bar's plus", () => {
+    const html = renderSSR(<DashboardHeader onQuickEntry={() => undefined} />);
+    expect(html).not.toContain("dashboard-quick-add-capture");
+    expect(html).toMatch(/data-tour-id="dashboard-quick-add"[^>]*/);
+    expect(html).toContain("shell-mobile:hidden");
   });
 
   // The dashboard is the app's landing surface
@@ -160,7 +104,7 @@ describe("<DashboardHeader> — quick-add menu", () => {
 
     expect(html).toContain("Log measurement");
     expect(html).toContain("Log mood");
-    expect(html).toContain("Log medication intake");
+    expect(html).toContain("Log intake");
     // Water logging was removed from the app; the dashboard quick-add offers
     // no water entry.
     expect(html).not.toContain("Log water");
@@ -196,16 +140,16 @@ describe("<DashboardHeader> — every entry follows its module, as the capture p
       "en",
     );
     expect(html).not.toContain("Log mood");
-    expect(html).toContain("Log medication intake");
+    expect(html).toContain("Log intake");
   });
 
-  it("withholds Log medication intake when the medications module is off", () => {
+  it("withholds Log intake when the medications module is off", () => {
     modulesRef.value = { medications: false };
     const html = renderSSR(
       <DashboardHeader onQuickEntry={() => undefined} />,
       "en",
     );
-    expect(html).not.toContain("Log medication intake");
+    expect(html).not.toContain("Log intake");
     expect(html).toContain("Log mood");
   });
 
@@ -219,6 +163,7 @@ describe("<DashboardHeader> — every entry follows its module, as the capture p
       { mood: false, medications: false, workouts: false, illness: false },
       { timeline: false },
       { timeline: true },
+      { seizures: true },
     ];
     for (const modules of cases) {
       modulesRef.value = modules;
@@ -233,9 +178,10 @@ describe("<DashboardHeader> — every entry follows its module, as the capture p
       );
       const label = {
         measurement: "Log measurement",
-        medication: "Log medication intake",
+        medication: "Log intake",
         mood: "Log mood",
         symptom: "Log symptom",
+        seizure: "Log seizure",
         workout: "Log workout",
         lifeEvent: "Log life event",
       } as const;

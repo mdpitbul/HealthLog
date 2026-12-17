@@ -1,10 +1,12 @@
 "use client";
 
+import Link from "next/link";
 import { useRecordCapabilities } from "@/hooks/use-record-capabilities";
 import { useCallback, useId, useMemo, useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { FlaskConical } from "lucide-react";
 
+import { ActionPair } from "@/components/ui/action-pair";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { EmptyState } from "@/components/ui/empty-state";
@@ -19,11 +21,13 @@ import {
   type ModuleListView,
 } from "@/lib/module-list-prefs";
 
+import { labReadingDay } from "@/lib/labs/reading-day";
+
 import { LabFilterRail } from "./lab-filter-rail";
 import {
   buildMarkerCategoryMap,
   filterMarkerRows,
-  labReadingDayKey,
+  labListFiltersToSearch,
   sortMarkerRows,
 } from "./lab-list-filters";
 import { useLabListFilters } from "./use-lab-list-filters";
@@ -37,12 +41,14 @@ import {
 import {
   LabCard,
   LabListRow,
+  LabListSearchContext,
   LIST_GRID_CLASS,
   LIST_SUBGRID_CLASS,
   toMarkerRows,
   type MarkerRow,
 } from "./lab-list-rows";
 import type { LabOverviewCategoryDto, LabOverviewResponse } from "./types";
+import { LAB_SOURCE_LABEL_KEYS } from "@/lib/i18n/source-labels";
 
 type GroupsOpen = ReturnType<typeof useGroupsOpen>;
 
@@ -150,12 +156,9 @@ function CardGrid({
 }) {
   return (
     <ul
-      className={cn(
-        "grid list-none gap-4 p-0",
-        // A lone lab spans the full row rather than orphaning half of it;
-        // two or more fall into the two-up grid.
-        rows.length > 1 && "sm:grid-cols-2",
-      )}
+      // Two-up from `sm`; every card keeps its column width, a lone one too
+      // (`card-grid-2`, globals.css).
+      className="card-grid-2 grid list-none gap-4 p-0"
     >
       {rows.map((row) => (
         <LabCard key={row.key} row={row} underCategory={underCategory} />
@@ -231,10 +234,23 @@ function LabListEmpty({
     <EmptyState
       icon={<FlaskConical className="size-6" />}
       title={t("labs.emptyTitle")}
-      description={t("labs.emptyDescription")}
       action={
-        onAddFirst && canAddLab ? (
-          <Button onClick={onAddFirst}>{t("labs.addFirst")}</Button>
+        canAddLab ? (
+          // Results also arrive in bulk: Apple Health's Health Records and a
+          // lab CSV both import from Settings › Import, the first card there.
+          <ActionPair>
+            <Button asChild variant="outline">
+              <Link
+                href="/settings/export#import-apple-health"
+                data-slot="labs-empty-import-link"
+              >
+                {t("labs.importAction")}
+              </Link>
+            </Button>
+            {onAddFirst ? (
+              <Button onClick={onAddFirst}>{t("labs.addFirst")}</Button>
+            ) : null}
+          </ActionPair>
         ) : undefined
       }
     />
@@ -247,7 +263,6 @@ function LabListNoMatches({ onReset }: { onReset: () => void }) {
     <EmptyState
       icon={<FlaskConical className="size-6" />}
       title={t("labs.filter.noMatchesTitle")}
-      description={t("labs.filter.noMatchesDescription")}
       action={
         <Button variant="outline" onClick={onReset}>
           {t("dataList.resetFilters")}
@@ -310,6 +325,22 @@ function LabListContent({
   );
 }
 
+/**
+ * Asked for categories, but every value sits in one: say so rather than
+ * ignore the choice without a word.
+ */
+function SingleCategoryNote() {
+  const { t } = useTranslations();
+  return (
+    <p
+      className="text-muted-foreground text-sm"
+      data-slot="labs-groups-single-category"
+    >
+      {t("labs.groups.singleCategory")}
+    </p>
+  );
+}
+
 export function LabList({
   onAddFirst,
   onEmptyChange,
@@ -321,7 +352,7 @@ export function LabList({
   const { t, locale } = useTranslations();
   const { canWriteDomain } = useRecordCapabilities();
   const canAddLab = canWriteDomain("labs");
-  const { prefs } = useModuleListPrefs("labs");
+  const { prefs, setGroupBy } = useModuleListPrefs("labs");
   const displayTz = useDisplayTimezone();
 
   // v1.22 — a short, factual line under each marker heading describing what the
@@ -343,6 +374,7 @@ export function LabList({
     searchInputRef,
     setStatusFilter,
     setCategoryFilter,
+    setSourceFilter,
     setFromDay,
     setToDay,
     resetFilters,
@@ -369,6 +401,7 @@ export function LabList({
     (effectiveFilters.q && effectiveFilters.q.trim() !== "") ||
     (effectiveFilters.status && effectiveFilters.status !== "ALL") ||
     (effectiveFilters.category && effectiveFilters.category !== "ALL") ||
+    (effectiveFilters.source && effectiveFilters.source !== "ALL") ||
     effectiveFilters.fromDay ||
     effectiveFilters.toDay,
   );
@@ -387,6 +420,15 @@ export function LabList({
     }
   }, [categories, filters.category, setCategoryFilter]);
 
+  // The sources the newest readings carry, in the vocabulary's order, for the
+  // rail's source pill.
+  const sources = useMemo(() => {
+    const present = new Set(rawRows.map((row) => row.latest.source));
+    return Object.keys(LAB_SOURCE_LABEL_KEYS).filter((source) =>
+      present.has(source),
+    );
+  }, [rawRows]);
+
   const categoryMap = useMemo(
     () => buildMarkerCategoryMap(categories),
     [categories],
@@ -398,7 +440,7 @@ export function LabList({
   );
 
   const dayKeyOf = useCallback(
-    (takenAt: string) => labReadingDayKey(takenAt, displayTz),
+    (takenAt: string) => labReadingDay(takenAt, displayTz),
     [displayTz],
   );
 
@@ -413,8 +455,11 @@ export function LabList({
   );
 
   // Categories only when the person asked for them and the server says they
-  // add something; otherwise the flat list it always was.
-  const grouped = prefs.groupBy === "category" && data?.grouped === true;
+  // add something; otherwise the flat list it always was. The server groups
+  // from two categories on, one of them not "other" (`categoriseOverview`),
+  // so a single category, or only "other", stays flat and says why below.
+  const wantsGroups = prefs.groupBy === "category";
+  const grouped = wantsGroups && data?.grouped === true;
   const groups = useMemo(
     () => (grouped && categories ? groupMarkerRows(rows, categories) : null),
     [grouped, categories, rows],
@@ -453,12 +498,19 @@ export function LabList({
       searchInputRef={searchInputRef}
       onStatusChange={setStatusFilter}
       onCategoryChange={setCategoryFilter}
+      onSourceChange={setSourceFilter}
       onFromDayChange={setFromDay}
       onToDayChange={setToDay}
       onResetFilters={resetFilters}
       isFiltered={effectiveIsFiltered}
       categories={categories}
+      sources={sources}
       total={rows.length}
+      grouping={
+        data?.grouped === true || wantsGroups
+          ? { value: prefs.groupBy, onChange: setGroupBy }
+          : undefined
+      }
     />
   );
 
@@ -474,13 +526,18 @@ export function LabList({
   return (
     <div className="space-y-6">
       {filterRail}
-      <LabListContent
-        view={prefs.view}
-        rows={rows}
-        groups={groups}
-        groupsOpen={groupsOpen}
-        isFiltered={effectiveIsFiltered}
-      />
+      {wantsGroups && data?.grouped === false && <SingleCategoryNote />}
+      <LabListSearchContext.Provider
+        value={labListFiltersToSearch(effectiveFilters)}
+      >
+        <LabListContent
+          view={prefs.view}
+          rows={rows}
+          groups={groups}
+          groupsOpen={groupsOpen}
+          isFiltered={effectiveIsFiltered}
+        />
+      </LabListSearchContext.Provider>
     </div>
   );
 }

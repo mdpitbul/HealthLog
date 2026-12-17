@@ -15,14 +15,13 @@ import { visitNotes } from "@/lib/encounters/visit-notes";
  *     belongs to and a second derivation could disagree with it; a
  *     screener's `takenAt` is cut in its own `tz` the same way;
  *   - **a calendar date** (`@db.Date` medication and course bounds, a
- *     document's stated date stored at noon UTC): compared as a date key,
- *     never through a zone.
+ *     document's noon-UTC date): compared as a date key, never through a zone.
  *
  * Free text is decrypted here for the caller that resolved the record and
- * nowhere else. A value that cannot be decrypted is `null` with a warning on
- * the request's event, never the ciphertext and never a blank that looks
- * like "no note".
+ * nowhere else; a value that cannot be decrypted is `null` with a warning on
+ * the request's event, never the ciphertext. Seizures: `./seizures-part.ts`.
  */
+import { seizuresPart } from "@/lib/day/seizures-part";
 import { decryptFromBytes } from "@/lib/ai/coach/bytes-codec";
 import type {
   DayEvent,
@@ -35,8 +34,9 @@ import { formatRecordedNumber } from "@/lib/format/recorded-number";
 import { SCREENER_INSTRUMENTS } from "@/lib/validations/mental-health";
 import { listTargetsBySource } from "@/lib/links/link-service";
 import { getEvent } from "@/lib/logging/context";
+import { readTakenIntakeEvents } from "@/lib/day/taken-intakes";
+import { pauseEraSpan } from "@/lib/medications/medication-active";
 import { lastDayCovered } from "@/lib/life-events/dates";
-import { TRACKED_INTAKE_EVENT_WHERE } from "@/lib/medications/intake-tracking";
 import { phaseForDate } from "@/lib/cycle/engine-adapter";
 import { LUTEAL_DEFAULT } from "@/lib/cycle/types";
 import { resolveCycleDay } from "@/lib/cycle/verdict";
@@ -47,7 +47,14 @@ import {
   dayKeyAsUtcMidnight,
 } from "@/lib/tz/date-only";
 import { daysBetweenDateKeys, shiftDateKey, userDayKey } from "@/lib/tz/format";
-import { visitPath } from "@/lib/encounters/visit-links";
+import { CARE_WIRE_PATH, visitPath } from "@/lib/encounters/visit-links";
+import {
+  dayHref,
+  labHref,
+  moodDayHref,
+  pageHref,
+  recordHref,
+} from "@/lib/links/hrefs";
 import {
   canonicalWorkoutsInRange,
   readWorkoutsAroundRange,
@@ -191,26 +198,12 @@ async function medicationsPart(frame: DayFrame): Promise<SectionPart> {
           medicationId: true,
           pausedAt: true,
           resumedAt: true,
-          medication: { select: { name: true } },
+          medication: { select: { name: true, endsOn: true, endedAt: true } },
         },
       }),
-      prisma.medicationIntakeEvent.findMany({
-        where: {
-          userId,
-          deletedAt: null,
-          skipped: false,
-          takenAt: { gte: frame.dayStart, lt: frame.dayEnd },
-          ...TRACKED_INTAKE_EVENT_WHERE,
-        },
-        select: {
-          id: true,
-          medicationId: true,
-          takenAt: true,
-          doseTaken: true,
-          medication: { select: { name: true, dose: true } },
-        },
-        orderBy: [{ takenAt: "asc" }, { id: "asc" }],
-      }),
+      readTakenIntakeEvents(userId, [
+        { from: frame.dayStart, to: frame.dayEnd },
+      ]),
       prisma.medicationDoseChange.findMany({
         where: {
           medication: { userId },
@@ -277,7 +270,7 @@ async function medicationsPart(frame: DayFrame): Promise<SectionPart> {
       dateKeyOrNull(med.endsOn) ??
       (med.active ? null : userDayKey(med.updatedAt, frame.tz));
     if (shownFrom > day || (until !== null && until < day)) continue;
-    const href = `/medications/${med.id}`;
+    const href = recordHref("medication", med.id);
     takeRunning(
       med.id,
       running(frame, {
@@ -321,7 +314,7 @@ async function medicationsPart(frame: DayFrame): Promise<SectionPart> {
   for (const course of courses) {
     const since = dateOnlyKey(course.startsOn);
     const until = dateKeyOrNull(course.endsOn);
-    const href = `/medications/${course.medicationId}`;
+    const href = recordHref("medication", course.medicationId);
     takeRunning(
       course.medicationId,
       running(frame, {
@@ -361,11 +354,10 @@ async function medicationsPart(frame: DayFrame): Promise<SectionPart> {
     }
   }
   for (const pause of pauses) {
-    const since = userDayKey(pause.pausedAt, frame.tz);
-    const until = pause.resumedAt
-      ? userDayKey(pause.resumedAt, frame.tz)
-      : null;
-    const href = `/medications/${pause.medicationId}`;
+    const span = pauseEraSpan(pause, frame.tz);
+    if (span === null || (span.end !== null && span.end < day)) continue;
+    const { start: since, end: until } = span;
+    const href = recordHref("medication", pause.medicationId);
     takeRunning(
       pause.medicationId,
       running(frame, {
@@ -408,19 +400,7 @@ async function medicationsPart(frame: DayFrame): Promise<SectionPart> {
       );
     }
   }
-  for (const intake of intakes) {
-    out.events.push(
-      event({
-        at: intake.takenAt ? intake.takenAt.toISOString() : null,
-        kind: "intake",
-        section: "medications",
-        id: intake.id,
-        title: intake.medication.name,
-        meta: intake.doseTaken ?? intake.medication.dose,
-        href: `/medications/${intake.medicationId}/history`,
-      }),
-    );
-  }
+  out.events.push(...intakes);
   for (const change of doseChanges) {
     let note: string | null = null;
     if (change.noteEncrypted && change.noteEncrypted.byteLength > 0) {
@@ -437,7 +417,7 @@ async function medicationsPart(frame: DayFrame): Promise<SectionPart> {
         title: change.medication.name,
         meta: `${change.doseValue} ${change.doseUnit}`,
         note,
-        href: `/medications/${change.medicationId}/history`,
+        href: recordHref("medicationHistory", change.medicationId),
       }),
     );
   }
@@ -480,7 +460,7 @@ async function illnessPart(frame: DayFrame): Promise<SectionPart> {
   ]);
   const out: SectionPart = { running: [], events: [] };
   for (const episode of episodes) {
-    const href = `/illness/${episode.id}`;
+    const href = recordHref("illness", episode.id);
     out.running.push(
       running(frame, {
         kind: "illness",
@@ -531,7 +511,7 @@ async function illnessPart(frame: DayFrame): Promise<SectionPart> {
         meta:
           log.functionalImpact === null ? null : String(log.functionalImpact),
         note: openText(log.noteEncrypted, "illness day log note"),
-        href: `/illness/${log.episodeId}`,
+        href: recordHref("illness", log.episodeId),
       }),
     );
   }
@@ -542,6 +522,7 @@ async function symptomsPart(frame: DayFrame): Promise<SectionPart> {
   const rows = await prisma.symptomEvent.findMany({
     where: {
       userId: frame.userId,
+      deletedAt: null,
       occurredAt: { gte: frame.dayStart, lt: frame.dayEnd },
     },
     select: {
@@ -570,8 +551,8 @@ async function symptomsPart(frame: DayFrame): Promise<SectionPart> {
         note: openText(row.noteEncrypted, "symptom note"),
         href:
           row.episodeId && row.episode && row.episode.deletedAt === null
-            ? `/illness/${row.episodeId}`
-            : "/illness",
+            ? recordHref("illness", row.episodeId)
+            : pageHref("illness"),
       }),
     ),
   };
@@ -598,7 +579,7 @@ async function allergiesPart(frame: DayFrame): Promise<SectionPart> {
         id: row.id,
         title: row.substance,
         meta: row.severity,
-        href: "/profile",
+        href: pageHref("profile"),
       }),
     ),
   };
@@ -691,7 +672,7 @@ async function vaccinationsPart(frame: DayFrame): Promise<SectionPart> {
         meta: row.doseNumber === null ? null : String(row.doseNumber),
         note: openText(row.noteEncrypted, "vaccination note"),
         docs: docs.get(row.id) ?? [],
-        href: `/vaccinations?dose=${row.id}`,
+        href: recordHref("vaccination", row.id),
       }),
     ),
   };
@@ -735,7 +716,7 @@ async function labsPart(frame: DayFrame): Promise<SectionPart> {
               `${formatRecordedNumber(row.value, (v, digits) => v.toFixed(digits), row.sourceValue)} ${labUnitText(row.unit)}`.trim()
             : (row.valueText ?? null),
         note: openText(row.noteEncrypted, "lab note"),
-        href: row.biomarkerId ? `/labs/${row.biomarkerId}` : "/labs",
+        href: labHref(row),
       }),
     ),
   };
@@ -765,7 +746,7 @@ async function checkupsPart(frame: DayFrame): Promise<SectionPart> {
         section: "checkups",
         id: row.id,
         title: row.reminder.label,
-        href: "/checkups",
+        href: CARE_WIRE_PATH,
       }),
     ),
   };
@@ -805,7 +786,7 @@ async function documentsPart(frame: DayFrame): Promise<SectionPart> {
           id: row.id,
           title: row.title ?? row.filename ?? "",
           meta: row.kind,
-          href: `/documents?doc=${row.id}`,
+          href: recordHref("document", row.id),
         }),
       ),
   };
@@ -865,7 +846,7 @@ async function moodPart(frame: DayFrame): Promise<SectionPart> {
           row.noteEncrypted && row.noteEncrypted.byteLength > 0
             ? openText(row.noteEncrypted, "mood note")
             : row.note,
-        href: `/mood?from=${frame.day}&to=${frame.day}`,
+        href: moodDayHref(frame.day),
       }),
     ),
   };
@@ -907,7 +888,7 @@ async function assessmentsPart(frame: DayFrame): Promise<SectionPart> {
           id: row.id,
           title: row.instrument,
           meta: `${row.totalScore} ${row.severityBand}`,
-          href: "/mental-wellbeing",
+          href: recordHref("assessment", row.id),
         }),
       ),
   };
@@ -947,7 +928,7 @@ async function workoutsPart(frame: DayFrame): Promise<SectionPart> {
         id: row.id,
         title: row.sportType,
         meta: `${Math.round(row.durationSec / 60)} min`,
-        href: `/insights/workouts/${row.id}`,
+        href: recordHref("workout", row.id),
       }),
     ),
   };
@@ -1043,7 +1024,7 @@ async function cyclePart(frame: DayFrame): Promise<SectionPart> {
           until === null
             ? null
             : daysBetweenDateKeys(current.startDate, until) + 1,
-        href: "/cycle",
+        href: pageHref("cycle"),
       });
     }
   }
@@ -1058,7 +1039,7 @@ async function cyclePart(frame: DayFrame): Promise<SectionPart> {
         id: log.id,
         title: "cycle",
         meta: log.flow,
-        href: "/cycle",
+        href: pageHref("cycle"),
       }),
     ),
   };
@@ -1124,7 +1105,7 @@ async function lifeEventsPart(frame: DayFrame): Promise<SectionPart> {
   const out: SectionPart = { running: [], events: [] };
   for (const row of rows) {
     const title = openText(row.titleEncrypted, "life event title") ?? "";
-    const href = `/timeline?day=${frame.day}`;
+    const href = dayHref("timeline", frame.day);
     const end =
       row.endDate === null ? null : lastDayCovered(row.endDate, row.precision);
     if (end !== null && end >= frame.day) {
@@ -1166,6 +1147,7 @@ export const RECORD_SECTION_READERS: Readonly<
   medications: medicationsPart,
   illness: illnessPart,
   symptoms: symptomsPart,
+  seizures: seizuresPart,
   allergies: allergiesPart,
   labs: labsPart,
   visits: visitsPart,

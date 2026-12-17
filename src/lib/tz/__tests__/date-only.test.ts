@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   ageInYears,
-  dateOfBirthForStorage,
   dateOfBirthKey,
   isNoonUtcAnchor,
   dateOnlyAtNoonUtc,
@@ -91,33 +90,6 @@ describe("date of birth", () => {
     );
   });
 
-  it("stores a typed date and an iOS instant as the same calendar date", () => {
-    const noon = "2012-05-14T12:00:00.000Z";
-    expect(dateOfBirthForStorage("2012-05-14", WEST)?.toISOString()).toBe(noon);
-    expect(
-      dateOfBirthForStorage("2012-05-15T06:00:00.000Z", WEST)?.toISOString(),
-    ).toBe(noon);
-    expect(
-      dateOfBirthForStorage("2012-05-13T20:30:00+00:00", EAST)?.toISOString(),
-    ).toBe(noon);
-  });
-
-  it("keeps a stored value that comes back unchanged", () => {
-    for (const echoed of [
-      "2012-05-14T00:00:00.000Z",
-      "2012-05-14T12:00:00.000Z",
-    ]) {
-      expect(dateOfBirthForStorage(echoed, WEST)?.toISOString()).toBe(
-        "2012-05-14T12:00:00.000Z",
-      );
-    }
-  });
-
-  it("stores nothing for a string that names no date", () => {
-    expect(dateOfBirthForStorage("2012-02-30", WEST)).toBeNull();
-    expect(dateOfBirthForStorage("not a date", WEST)).toBeNull();
-  });
-
   it("counts the age from the birthday on the owner's calendar", () => {
     const iosEntry = new Date("2012-05-13T20:30:00.000Z"); // 14 May in EAST
     expect(
@@ -142,6 +114,27 @@ describe("date of birth", () => {
         new Date("2026-05-14T10:00:00.000Z"),
       ),
     ).toBe(14);
+  });
+
+  it("turns the birthday over at the owner's midnight, not UTC's", () => {
+    const dob = new Date("1981-06-15T12:00:00.000Z");
+    // 23:30 on 14 June UTC is already 15 June in Berlin.
+    const lateUtc = new Date("2026-06-14T23:30:00.000Z");
+    expect(ageInYears(dob, "Europe/Berlin", lateUtc)).toBe(45);
+    expect(ageInYears(dob, "UTC", lateUtc)).toBe(44);
+    // 01:00 on 15 June UTC is still 14 June in Los Angeles.
+    const earlyUtc = new Date("2026-06-15T01:00:00.000Z");
+    expect(ageInYears(dob, "America/Los_Angeles", earlyUtc)).toBe(44);
+  });
+
+  it("answers null for a date it cannot read or an impossible age", () => {
+    const now = new Date("2026-06-15T12:00:00.000Z");
+    expect(ageInYears(null, "UTC", now)).toBeNull();
+    expect(ageInYears(undefined, "UTC", now)).toBeNull();
+    expect(ageInYears("not a date", "UTC", now)).toBeNull();
+    expect(ageInYears("2030-01-01", "UTC", now)).toBeNull();
+    expect(ageInYears("1850-01-01", "UTC", now)).toBeNull();
+    expect(ageInYears("1980-06-01", "UTC", now)).toBe(46);
   });
 });
 

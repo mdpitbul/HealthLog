@@ -11,8 +11,8 @@
  *
  * Lead-architect note: this is the first step toward a single
  * `metrics.json` manifest the entire ecosystem derives from. Today this
- * module covers list-UI; phase P5 will subsume it into a cross-repo
- * manifest.
+ * module covers list-UI; a later cross-repo manifest is meant to
+ * subsume it.
  */
 import {
   Scale,
@@ -36,6 +36,8 @@ import {
   Sun,
   PersonStanding,
   Waves,
+  Bike,
+  Zap,
   type LucideIcon,
 } from "lucide-react";
 
@@ -61,7 +63,7 @@ export const MEASUREMENT_TYPE_LABEL_KEYS: Record<string, string> = {
   WALKING_RUNNING_DISTANCE: "measurements.typeWalkingRunningDistance",
   VO2_MAX: "measurements.typeVo2Max",
   BODY_TEMPERATURE: "measurements.typeBodyTemperature",
-  // ── v1.4.25 W5d Withings full coverage ──
+  // ── v1.4.25 Withings full coverage ──
   FAT_FREE_MASS: "measurements.typeFatFreeMass",
   FAT_MASS: "measurements.typeFatMass",
   MUSCLE_MASS: "measurements.typeMuscleMass",
@@ -69,7 +71,7 @@ export const MEASUREMENT_TYPE_LABEL_KEYS: Record<string, string> = {
   PULSE_WAVE_VELOCITY: "measurements.typePulseWaveVelocity",
   VASCULAR_AGE: "measurements.typeVascularAge",
   VISCERAL_FAT: "measurements.typeVisceralFat",
-  // ── v1.4.25 W8d Apple Health server-prep ──
+  // ── v1.4.25 Apple Health server-prep ──
   AUDIO_EXPOSURE_ENV: "measurements.typeAudioExposureEnv",
   AUDIO_EXPOSURE_HEADPHONE: "measurements.typeAudioExposureHeadphone",
   TIME_IN_DAYLIGHT: "measurements.typeTimeInDaylight",
@@ -98,6 +100,28 @@ export const MEASUREMENT_TYPE_LABEL_KEYS: Record<string, string> = {
   IRREGULAR_RHYTHM_NOTIFICATION: "measurements.typeIrregularRhythmNotification",
   HIGH_HEART_RATE_EVENT: "measurements.typeHighHeartRateEvent",
   LOW_HEART_RATE_EVENT: "measurements.typeLowHeartRateEvent",
+  HYPERTENSION_EVENT: "measurements.typeHypertensionEvent",
+  LOW_CARDIO_FITNESS_EVENT: "measurements.typeLowCardioFitnessEvent",
+  MENOPAUSAL_STATE: "measurements.typeMenopausalState",
+  BLEEDING_AFTER_MENOPAUSE: "measurements.typeBleedingAfterMenopause",
+  INSULIN_DELIVERY: "measurements.typeInsulinDelivery",
+  INHALER_USAGE: "measurements.typeInhalerUsage",
+  FEV1: "measurements.typeFev1",
+  FVC: "measurements.typeFvc",
+  PEAK_EXPIRATORY_FLOW: "measurements.typePeakExpiratoryFlow",
+  WORKOUT_EFFORT_SCORE: "measurements.typeWorkoutEffortScore",
+  ESTIMATED_WORKOUT_EFFORT_SCORE:
+    "measurements.typeEstimatedWorkoutEffortScore",
+  PHYSICAL_EFFORT: "measurements.typePhysicalEffort",
+  // Apple sport quantities (#1415).
+  CYCLING_DISTANCE: "measurements.typeCyclingDistance",
+  ROWING_DISTANCE: "measurements.typeRowingDistance",
+  ROWING_SPEED: "measurements.typeRowingSpeed",
+  RUNNING_SPEED: "measurements.typeRunningSpeed",
+  RUNNING_POWER: "measurements.typeRunningPower",
+  RUNNING_GROUND_CONTACT_TIME: "measurements.typeRunningGroundContactTime",
+  RUNNING_VERTICAL_OSCILLATION: "measurements.typeRunningVerticalOscillation",
+  RUNNING_STRIDE_LENGTH: "measurements.typeRunningStrideLength",
   WALKING_STEADINESS_EVENT: "measurements.typeWalkingSteadinessEvent",
   BREATHING_DISTURBANCE_EVENT: "measurements.typeBreathingDisturbanceEvent",
   // ── v1.10.0 — computed scores (WX-C) ──
@@ -112,6 +136,7 @@ export const MEASUREMENT_TYPE_LABEL_KEYS: Record<string, string> = {
   SLEEP_EFFICIENCY: "measurements.typeSleepEfficiency",
   SLEEP_CONSISTENCY: "measurements.typeSleepConsistency",
   SLEEP_NEED: "measurements.typeSleepNeed",
+  SLEEP_DEBT: "measurements.typeSleepDebt",
   ENERGY_EXPENDITURE_KJ: "measurements.typeEnergyExpenditureKj",
   // ── v1.12.8 — WHOOP cycle + sleep coverage completion ──
   AVERAGE_HEART_RATE: "measurements.typeAverageHeartRate",
@@ -173,7 +198,7 @@ export const MEASUREMENT_TYPE_ICONS: Record<string, LucideIcon> = {
   WALKING_RUNNING_DISTANCE: Footprints,
   VO2_MAX: Gauge,
   BODY_TEMPERATURE: Thermometer,
-  // ── v1.4.25 W5d Withings full coverage ──
+  // ── v1.4.25 Withings full coverage ──
   // Body-composition trio: Scale carries the mass-family (FFM is the
   // weight residual after fat); Droplets carries the fat-family
   // (BODY_FAT already uses it, so FAT_MASS + VISCERAL_FAT match);
@@ -186,7 +211,7 @@ export const MEASUREMENT_TYPE_ICONS: Record<string, LucideIcon> = {
   PULSE_WAVE_VELOCITY: Activity,
   VASCULAR_AGE: HeartPulse,
   VISCERAL_FAT: Droplets,
-  // ── v1.4.25 W8d Apple Health server-prep ──
+  // ── v1.4.25 Apple Health server-prep ──
   // Volume2 carries the ambient-audio family (concert/traffic icon
   // convention), Headphones is the obvious AirPods-listening cue, and
   // Sun mirrors Apple Health's own time-in-daylight tile.
@@ -235,6 +260,30 @@ export const MEASUREMENT_TYPE_ICONS: Record<string, LucideIcon> = {
   IRREGULAR_RHYTHM_NOTIFICATION: Activity,
   HIGH_HEART_RATE_EVENT: HeartPulse,
   LOW_HEART_RATE_EVENT: HeartPulse,
+  HYPERTENSION_EVENT: HeartPulse,
+  LOW_CARDIO_FITNESS_EVENT: HeartPulse,
+  MENOPAUSAL_STATE: Activity,
+  BLEEDING_AFTER_MENOPAUSE: Droplet,
+  INSULIN_DELIVERY: Droplet,
+  INHALER_USAGE: Wind,
+  FEV1: Wind,
+  FVC: Wind,
+  PEAK_EXPIRATORY_FLOW: Wind,
+  // Effort scores use the dial; physical effort the energy flame.
+  WORKOUT_EFFORT_SCORE: Gauge,
+  ESTIMATED_WORKOUT_EFFORT_SCORE: Gauge,
+  PHYSICAL_EFFORT: Flame,
+  // Sport quantities: the bike and the water for the two distances and
+  // rowing speed, the gauge for speeds, the bolt for power, the footprints
+  // for the stride measures.
+  CYCLING_DISTANCE: Bike,
+  ROWING_DISTANCE: Waves,
+  ROWING_SPEED: Waves,
+  RUNNING_SPEED: Gauge,
+  RUNNING_POWER: Zap,
+  RUNNING_GROUND_CONTACT_TIME: Footprints,
+  RUNNING_VERTICAL_OSCILLATION: Footprints,
+  RUNNING_STRIDE_LENGTH: Footprints,
   WALKING_STEADINESS_EVENT: Footprints,
   BREATHING_DISTURBANCE_EVENT: Wind,
   // ── v1.10.0 — computed scores (WX-C) ──
@@ -254,6 +303,7 @@ export const MEASUREMENT_TYPE_ICONS: Record<string, LucideIcon> = {
   SLEEP_EFFICIENCY: Moon,
   SLEEP_CONSISTENCY: Moon,
   SLEEP_NEED: Moon,
+  SLEEP_DEBT: Moon,
   ENERGY_EXPENDITURE_KJ: Flame,
   // ── v1.12.8 — WHOOP cycle + sleep coverage completion ──
   // HeartPulse + Heart carry the daily-aggregate cardiac pair (same family

@@ -1,5 +1,5 @@
 /**
- * APNs dispatch integration test (v1.4.23 Wave 3 / F4).
+ * APNs dispatch integration test (v1.4.23).
  *
  * Drives `dispatchNotification` against a real Postgres testcontainer
  * with a stubbed `@parse/node-apn` Provider. Asserts:
@@ -138,6 +138,9 @@ async function seedDevice(opts: {
   apnsToken: string;
   apnsEnvironment?: "sandbox" | "production";
   token?: string;
+  medicationDelivery?: "server" | "client" | null;
+  lastSeen?: Date;
+  localRunwayUntil?: Date | null;
 }): Promise<string> {
   const device = await getPrismaClient().device.create({
     data: {
@@ -147,6 +150,9 @@ async function seedDevice(opts: {
       bundleId: APNS_ENV.APNS_BUNDLE_ID,
       apnsToken: opts.apnsToken,
       apnsEnvironment: opts.apnsEnvironment ?? "sandbox",
+      medicationDelivery: opts.medicationDelivery ?? null,
+      ...(opts.lastSeen ? { lastSeen: opts.lastSeen } : {}),
+      localRunwayUntil: opts.localRunwayUntil ?? null,
     },
   });
   return device.id;
@@ -231,6 +237,43 @@ describe("APNs dispatcher integration", () => {
     expect(audit).toBeTruthy();
   });
 
+  it("keeps every device and the channel when APNs calls all of them not for this topic", async () => {
+    const { GONE_LIMIT, readGoneHolds } =
+      await import("@/lib/notifications/gone-registrations");
+    await seedApnsChannel();
+    const count = GONE_LIMIT + 3;
+    for (let i = 0; i < count; i++) {
+      await seedDevice({ apnsToken: `topic-${i}` });
+    }
+    apnsSendMock.mockImplementation(async (_note: unknown, token: string) => ({
+      sent: [],
+      failed: [
+        {
+          device: token,
+          status: 400,
+          response: { reason: "DeviceTokenNotForTopic" },
+        },
+      ],
+    }));
+
+    const { dispatchNotification } =
+      await import("@/lib/notifications/dispatcher");
+    await dispatchNotification({
+      userId: TEST_USER_ID,
+      eventType: "SYSTEM_ALERT",
+      title: "test",
+      message: "test",
+    });
+    apnsSendMock.mockReset();
+
+    expect(await getPrismaClient().device.count()).toBe(count);
+    const ch = await getPrismaClient().notificationChannel.findFirst({
+      where: { userId: TEST_USER_ID, type: "APNS" },
+    });
+    expect(ch?.enabled).toBe(true);
+    expect((await readGoneHolds()).map((h) => h.channel)).toEqual(["apns"]);
+  });
+
   it("bounds a hung APNs provider and falls through to Telegram", async () => {
     const { encrypt } = await import("@/lib/crypto");
     await seedApnsChannel();
@@ -307,5 +350,166 @@ describe("APNs dispatcher integration", () => {
       where: { userId: TEST_USER_ID, type: "TELEGRAM" },
     });
     expect(tg?.lastSuccessAt).toBeInstanceOf(Date);
+  });
+});
+
+/**
+ * #179 — `Device.medicationDelivery` decides per device whether the server
+ * pushes a medication reminder to it: `client` never, `server` always, and no
+ * override follows the account-wide switch (`notificationPrefs.medication
+ * .clientManaged` / `deliveryDefault`). Every other push reaches every device.
+ */
+describe("APNs per-device medication delivery", () => {
+  async function setAccountClientManaged(on: boolean): Promise<void> {
+    await getPrismaClient().user.update({
+      where: { id: TEST_USER_ID },
+      data: { notificationPrefs: { medication: { clientManaged: on } } },
+    });
+  }
+
+  async function dispatch(
+    eventType:
+      "MEDICATION_REMINDER" | "PERSONAL_RECORD" = "MEDICATION_REMINDER",
+    metadata: Record<string, unknown> = {
+      medicationId: "med-1",
+      scheduledAt: "2026-11-17T08:00:00.000Z",
+    },
+  ): Promise<string[]> {
+    apnsSendMock.mockImplementation(async (_note: unknown, token: string) => ({
+      sent: [{ device: token }],
+      failed: [],
+    }));
+    const { dispatchNotification } =
+      await import("@/lib/notifications/dispatcher");
+    await dispatchNotification({
+      userId: TEST_USER_ID,
+      eventType,
+      title: "Time for your meds",
+      message: "1 tablet",
+      metadata,
+    });
+    return apnsSendMock.mock.calls.map((c) => c[1] as string).sort();
+  }
+
+  it("skips a device set to client and pushes to the one that inherits a server account", async () => {
+    await seedApnsChannel();
+    await seedDevice({ apnsToken: "phone", medicationDelivery: "client" });
+    await seedDevice({ apnsToken: "pad", medicationDelivery: null });
+    await setAccountClientManaged(false);
+    expect(await dispatch()).toEqual(["pad"]);
+  });
+
+  it("pushes to a device set to server even when the account leaves reminders to the app", async () => {
+    await seedApnsChannel();
+    await seedDevice({ apnsToken: "phone", medicationDelivery: "server" });
+    await seedDevice({ apnsToken: "pad", medicationDelivery: null });
+    await setAccountClientManaged(true);
+    expect(await dispatch()).toEqual(["phone"]);
+  });
+
+  it("falls back to the account switch for devices without an override", async () => {
+    await seedApnsChannel();
+    await seedDevice({ apnsToken: "phone" });
+    await seedDevice({ apnsToken: "pad" });
+    await setAccountClientManaged(false);
+    expect(await dispatch()).toEqual(["pad", "phone"]);
+  });
+
+  it("sends nothing over APNs and records the skip when every device delivers locally", async () => {
+    await seedApnsChannel();
+    await seedDevice({ apnsToken: "phone", medicationDelivery: "client" });
+    await seedDevice({ apnsToken: "pad", medicationDelivery: null });
+    await setAccountClientManaged(true);
+    expect(await dispatch()).toEqual([]);
+    // The ledger write is fire-and-forget; wait for it to land.
+    let attempts: Array<{ result: string; reason: string | null }> = [];
+    for (let i = 0; i < 40 && attempts.length === 0; i++) {
+      attempts = await getPrismaClient().pushAttempt.findMany({
+        where: { userId: TEST_USER_ID, channel: "APNS" },
+      });
+      if (attempts.length === 0) await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(attempts.map((a) => [a.result, a.reason])).toEqual([
+      ["skipped", "client_managed"],
+    ]);
+  });
+
+  it("hands a client device quiet for over 3 days back to the server until it shows up", async () => {
+    const day = 86_400_000;
+    await seedApnsChannel();
+    await seedDevice({
+      apnsToken: "quiet",
+      medicationDelivery: "client",
+      lastSeen: new Date(Date.now() - 3 * day - 60_000),
+    });
+    await seedDevice({
+      apnsToken: "inherits",
+      lastSeen: new Date(Date.now() - 4 * day),
+    });
+    await seedDevice({
+      apnsToken: "recent",
+      medicationDelivery: "client",
+      lastSeen: new Date(Date.now() - 2 * day),
+    });
+    await setAccountClientManaged(true);
+    expect(await dispatch()).toEqual(["inherits", "quiet"]);
+
+    // It shows up again: local again.
+    await getPrismaClient().device.updateMany({
+      where: { userId: TEST_USER_ID },
+      data: { lastSeen: new Date() },
+    });
+    apnsSendMock.mockClear();
+    expect(await dispatch()).toEqual([]);
+  });
+
+  it("follows the runway a client device reported instead of the 3 days", async () => {
+    const day = 86_400_000;
+    await seedApnsChannel();
+    // Quiet for 5 days, but planned for 2 more: still local.
+    await seedDevice({
+      apnsToken: "planned",
+      medicationDelivery: "client",
+      lastSeen: new Date(Date.now() - 5 * day),
+      localRunwayUntil: new Date(Date.now() + 2 * day),
+    });
+    // Seen just now, but its plan ran out an hour ago: the server reminds.
+    await seedDevice({
+      apnsToken: "dry",
+      medicationDelivery: "client",
+      lastSeen: new Date(),
+      localRunwayUntil: new Date(Date.now() - 3_600_000),
+    });
+    await setAccountClientManaged(false);
+    expect(await dispatch()).toEqual(["dry"]);
+  });
+
+  it("pushes a follow-up for an open dose to every device", async () => {
+    await seedApnsChannel();
+    await seedDevice({ apnsToken: "phone", medicationDelivery: "client" });
+    await seedDevice({ apnsToken: "pad", medicationDelivery: null });
+    await setAccountClientManaged(true);
+    expect(
+      await dispatch("MEDICATION_REMINDER", {
+        medicationId: "med-1",
+        scheduledAt: "2026-11-17T08:00:00.000Z",
+        followUp: true,
+      }),
+    ).toEqual(["pad", "phone"]);
+  });
+
+  it("never filters a push that is not a medication reminder", async () => {
+    await seedApnsChannel();
+    await seedDevice({ apnsToken: "phone", medicationDelivery: "client" });
+    await seedDevice({ apnsToken: "pad", medicationDelivery: "client" });
+    await setAccountClientManaged(true);
+    const apns = await getPrismaClient().notificationChannel.findFirstOrThrow({
+      where: { userId: TEST_USER_ID, type: "APNS" },
+    });
+    // Personal records are opt-in; switch them on for this channel.
+    await getPrismaClient().notificationPreference.create({
+      data: { channelId: apns.id, eventType: "PERSONAL_RECORD", enabled: true },
+    });
+    expect(await dispatch("PERSONAL_RECORD", {})).toEqual(["pad", "phone"]);
   });
 });

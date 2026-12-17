@@ -1,6 +1,8 @@
 import { prisma } from "@/lib/db";
 import { readRecentMoodScores } from "@/lib/mood/recent-scores";
 import { readLatestReadingsPerType } from "@/lib/insights/recent-readings";
+import { readSleepNightPoints } from "@/lib/measurements/list/sleep-nights";
+import { loadUserSourcePriority } from "@/lib/rollups/measurement-read";
 import {
   getGeneralStatusSystemPrompt,
   getGeneralStatusUserPrompt,
@@ -9,7 +11,10 @@ import type { BpTargets } from "@/lib/analytics/bp-targets";
 import { resolveEffectiveBpTargets } from "@/lib/analytics/effective-range";
 import { isBpReadingInTarget } from "@/lib/analytics/bp-in-target";
 import { getNoKeyGeneralStatusText } from "@/lib/insights/no-key-fallbacks";
-import { measurementTypeEnum } from "@/lib/validations/measurement";
+import {
+  measurementTypeEnum,
+  STATE_MEASUREMENT_TYPES,
+} from "@/lib/validations/measurement";
 import { applyPayloadBudget } from "@/lib/insights/bucket-series";
 import { buildGradedSeriesFromPoints } from "@/lib/insights/graded-series";
 import { round, summarizeSeries } from "@/lib/insights/status-shared";
@@ -29,10 +34,17 @@ import {
 } from "@/lib/insights/status-pipeline";
 import { userDayKey } from "@/lib/tz/resolver";
 import { TRACKED_INTAKE_EVENT_WHERE } from "@/lib/medications/intake-tracking";
+import { isModelVisibleMeasurementType } from "@/lib/ai/model-bound-data";
 
 // Derived from canonical enum so a new measurement type is auto-included
-// in the AI general-status fetch (V3 audit: enum drift cousins).
-const MEASUREMENT_TYPES = measurementTypeEnum.options;
+// in the AI general-status fetch (audit: enum drift cousins).
+// A category state (`STATE_MEASUREMENT_TYPES`) is a codepoint, not a
+// magnitude, so it is no numeric series for the model to summarise. A
+// questionnaire total never reaches a model (`model-bound-data.ts`).
+const MEASUREMENT_TYPES = measurementTypeEnum.options.filter(
+  (type) =>
+    !STATE_MEASUREMENT_TYPES.has(type) && isModelVisibleMeasurementType(type),
+);
 
 // The general overview folds its per-type graded series in memory from a
 // single bounded read (the latest 365 per type) rather than per-type rollup-tier
@@ -76,16 +88,28 @@ async function buildGeneralSnapshot(
       dateOfBirth: true,
       gender: true,
       thresholdsJson: true,
+      timezone: true,
     },
   });
 
   // The latest 365 readings of each type, bounded per type so a dense
   // stream cannot crowd the others out (`readLatestReadingsPerType`).
-  const measurements = await readLatestReadingsPerType(userId, [
-    ...MEASUREMENT_TYPES,
-  ]);
+  const measurements = await readLatestReadingsPerType(
+    userId,
+    [...MEASUREMENT_TYPES],
+    userTz,
+  );
 
   const now = new Date();
+  // Sleep reaches the overview as nights: its stage rows bucketed by
+  // calendar day split a night across two days and average its stages.
+  const sleepNights = MEASUREMENT_TYPES.includes("SLEEP_DURATION")
+    ? await readSleepNightPoints(
+        userId,
+        userTz,
+        await loadUserSourcePriority(userId),
+      )
+    : [];
 
   // v1.2.5 — every day-bucketing pass below keys on the user's own
   // calendar (a near-midnight reading lands on the user's day for
@@ -103,12 +127,15 @@ async function buildGeneralSnapshot(
   >();
   const measurementSeries = Object.fromEntries(
     MEASUREMENT_TYPES.flatMap((type) => {
-      const records = measurements
-        .filter((measurement) => measurement.type === type)
-        .map((measurement) => ({
-          measuredAt: measurement.measuredAt,
-          value: measurement.value,
-        }));
+      const records =
+        type === "SLEEP_DURATION"
+          ? sleepNights
+          : measurements
+              .filter((measurement) => measurement.type === type)
+              .map((measurement) => ({
+                measuredAt: measurement.measuredAt,
+                value: measurement.value,
+              }));
       if (records.length === 0) return [];
 
       // `type` makes a pulse day the mean of its hours' means and a pulse

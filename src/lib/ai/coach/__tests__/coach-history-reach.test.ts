@@ -9,6 +9,30 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 
 const groupBy = vi.fn();
 const findFirst = vi.fn();
+// The measurement side of the probe reads a bounded sample per type; here it
+// answers through the scripted grouped aggregate, with the same where.
+vi.mock("@/lib/ai/coach/tools/measurement-sample", async () => {
+  const { sampleFromGroupRows } = await import("./fake-measurement-sample");
+  return {
+    MEASUREMENT_SAMPLE_CAP: 5_000,
+    readMeasurementSample: async (
+      userId: string,
+      types: readonly string[],
+      floor: Date | null,
+    ) =>
+      sampleFromGroupRows(
+        (await groupBy({
+          where: {
+            userId,
+            deletedAt: null,
+            type: { in: [...types] },
+            ...(floor ? { measuredAt: { gte: floor } } : {}),
+          },
+        })) ?? [],
+      ),
+  };
+});
+
 vi.mock("@/lib/db", () => ({
   prisma: {
     measurement: {
@@ -180,6 +204,7 @@ describe("a history beyond the limit", () => {
     findFirst.mockResolvedValue({ id: "old-row" });
     const result = await resolveEmptyRead({
       userId: "u1",
+      admitted: true,
       domain: "weight",
       subject: { kind: "measurement", types: ["WEIGHT"] },
       searchedWindow: "last90days",
@@ -208,6 +233,7 @@ describe("a history beyond the limit", () => {
     findFirst.mockResolvedValue(null);
     const result = await resolveEmptyRead({
       userId: "u1",
+      admitted: true,
       domain: "weight",
       subject: { kind: "measurement", types: ["WEIGHT"] },
       searchedWindow: "last90days",
@@ -221,6 +247,7 @@ describe("a history beyond the limit", () => {
     groupBy.mockResolvedValue([]);
     const result = await resolveEmptyRead({
       userId: "u1",
+      admitted: true,
       domain: "weight",
       subject: { kind: "measurement", types: ["WEIGHT"] },
       searchedWindow: "last90days",

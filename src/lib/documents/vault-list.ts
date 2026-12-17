@@ -4,6 +4,7 @@
  * year / date-range filters, sort, and keyset pagination. It NEVER selects
  * the encrypted blob column.
  */
+import { textContains } from "@/lib/db-like";
 import type { z } from "zod/v4";
 
 import { prisma } from "@/lib/db";
@@ -17,6 +18,10 @@ import {
   loadDocumentEncounterLinks,
 } from "@/lib/documents/links";
 import { serialiseDocument } from "@/lib/documents/store";
+import {
+  attachOwnerSourceUrls,
+  type SourceUrlCaller,
+} from "@/lib/documents/source-url";
 import {
   toContentIndexSource,
   type documentListQuerySchema,
@@ -54,8 +59,8 @@ function listWhere(
   if (q) {
     // Substring match on the short plaintext fields …
     const or: Prisma.InboundDocumentWhereInput[] = [
-      { title: { contains: q, mode: "insensitive" } },
-      { filename: { contains: q, mode: "insensitive" } },
+      { title: textContains(q) },
+      { filename: textContains(q) },
     ];
     // … unioned with a WHOLE-WORD content match over the blind token index.
     // The query is tokenised + HMAC'd the same way the index was built, then
@@ -123,6 +128,8 @@ async function pageFactCounts(
 export async function listVaultDocuments(
   userId: string,
   query: VaultListQuery,
+  /** Who reads the list; the archive link is filled for the owner only. */
+  caller: SourceUrlCaller | null = null,
 ) {
   const { q, kind, episodeId, encounterId, year, sort, order, cursor } = query;
   const where = listWhere(userId, query);
@@ -192,18 +199,22 @@ export async function listVaultDocuments(
     },
   });
 
-  return {
-    documents: page.map((doc) =>
-      serialiseDocument(
-        doc,
-        factCounts.get(doc.id) ?? { factCount: 0, pendingCount: 0 },
-        linkMap.get(doc.id) ?? [],
-        indexSources.has(doc.id),
-        toContentIndexSource(indexSources.get(doc.id)),
-        thumbnailIds.has(doc.id),
-        visitLinkMap.get(doc.id) ?? [],
-      ),
+  const documents = page.map((doc) =>
+    serialiseDocument(
+      doc,
+      factCounts.get(doc.id) ?? { factCount: 0, pendingCount: 0 },
+      linkMap.get(doc.id) ?? [],
+      indexSources.has(doc.id),
+      toContentIndexSource(indexSources.get(doc.id)),
+      thumbnailIds.has(doc.id),
+      visitLinkMap.get(doc.id) ?? [],
     ),
-    nextCursor,
-  };
+  );
+  if (caller) {
+    await attachOwnerSourceUrls(
+      caller,
+      documents.map((dto, i) => ({ dto, row: page[i] })),
+    );
+  }
+  return { documents, nextCursor };
 }

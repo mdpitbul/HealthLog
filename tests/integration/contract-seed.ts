@@ -11,6 +11,7 @@
  * of the seed is that the lists the contract run reads are not empty.
  */
 import { NextRequest } from "next/server";
+import { randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
 
 import type { PrismaClient } from "@/generated/prisma/client";
@@ -31,6 +32,8 @@ export interface ContractFixture {
 }
 
 export const CONTRACT_USER_ID = "user-openapi-get-contract";
+/** The seeded device's `token`, which reads name in `X-Device-Id`. */
+export const CONTRACT_DEVICE_TOKEN = "contract-device-token";
 const MANAGED_PROFILE_ID = "user-openapi-get-contract-managed";
 
 type Handler = (req: NextRequest, ctx: unknown) => Promise<Response>;
@@ -160,6 +163,7 @@ export async function seedContractAccount(
   await write("modules", "PATCH", "api/auth/me/modules", {
     nutrients: true,
     timeline: true,
+    seizures: true,
   });
 
   // ── Measurements: ninety days of the common series ─────────────────────
@@ -344,6 +348,24 @@ export async function seedContractAccount(
     }),
   );
   keep(
+    "treatmentSeries",
+    await write("treatment-series", "POST", "api/treatment-series", {
+      title: "Physiotherapy",
+      kind: "THERAPY",
+      plannedSessions: 10,
+      startsOn: dayKey(daysAgo(20)),
+    }),
+  );
+  if (ids.treatmentSeries) {
+    // One session, so the series read answers with a visit in its list.
+    await write("treatment-series-session", "POST", "api/encounters", {
+      kind: "THERAPY",
+      occurredAt: daysAgo(10).toISOString(),
+      reason: "Physiotherapy session",
+      seriesId: ids.treatmentSeries,
+    });
+  }
+  keep(
     "vaccination",
     await write("vaccination", "POST", "api/vaccinations", {
       vaccineName: "Tetanus",
@@ -417,11 +439,14 @@ export async function seedContractAccount(
     ? definition[0]?.id
     : definition?.definitions?.[0]?.id;
   if (definitionId) {
-    await write("symptom", "POST", "api/symptoms/events", {
-      definitionId,
-      occurredAt: daysAgo(2).toISOString(),
-      intensity: 4,
-    });
+    keep(
+      "symptomEvent",
+      await write("symptom", "POST", "api/symptoms/events", {
+        definitionId,
+        occurredAt: daysAgo(2).toISOString(),
+        intensity: 4,
+      }),
+    );
   } else {
     failures.push(
       `symptom: no definition ${JSON.stringify(definitions.body).slice(0, 300)}`,
@@ -453,6 +478,15 @@ export async function seedContractAccount(
     },
   });
   ids.managedProfile = MANAGED_PROFILE_ID;
+  // One thing the guardian did inside the profile, for its activity feed.
+  await prisma.auditLog.create({
+    data: {
+      userId: MANAGED_PROFILE_ID,
+      actorUserId: CONTRACT_USER_ID,
+      action: "record-settings.profile.update",
+      details: JSON.stringify({ changed: ["displayName"] }),
+    },
+  });
 
   // ── Medication detail ──────────────────────────────────────────────────
   if (ids.medication) {
@@ -541,7 +575,7 @@ export async function seedContractAccount(
     });
   }
   await write("device", "POST", "api/devices", {
-    token: "contract-device-token",
+    token: CONTRACT_DEVICE_TOKEN,
     bundleId: "dev.healthlog.contract",
     apnsToken: "a".repeat(64),
     apnsEnvironment: "sandbox",
@@ -871,6 +905,47 @@ export async function seedContractAccount(
     unit: "%",
     takenAt: daysAgo(20).toISOString(),
   });
+  // The seizure diary: a type, a timed seizure under it, and the rule.
+  const seizureType = await write(
+    "seizure-type",
+    "POST",
+    "api/seizures/types",
+    {
+      label: "Big one",
+      ilaeType: "FOCAL_TO_BILATERAL_TC",
+      usualDurationSec: 90,
+    },
+  );
+  keep(
+    "seizure",
+    await write("seizure", "POST", "api/seizures/events", {
+      typeProfileId: seizureType?.id ?? null,
+      onsetAt: daysAgo(3).toISOString(),
+      durationSec: 95,
+      durationSource: "TIMED",
+      sleepState: "ASLEEP",
+      triggers: ["FEVER"],
+    }),
+  );
+  await write("seizure-rule", "PATCH", "api/seizures/settings", {
+    clusterCount: 2,
+    clusterWindowHours: 24,
+  });
+  // An imaging exam with every text field, so the list and detail reads
+  // have a row to answer with.
+  keep(
+    "imagingExam",
+    await write("imaging-exam", "POST", "api/imaging", {
+      modality: "MRI",
+      performedAt: daysAgo(12).toISOString(),
+      side: "LEFT",
+      bodyPart: "Knee",
+      facility: "Contract radiology",
+      requestingDoctor: "Contract orthopaedics",
+      conclusion: "Contract conclusion",
+      ...(ids.document ? { documentIds: [ids.document] } : {}),
+    }),
+  );
   await write("nutrients", "POST", "api/nutrients/batch", {
     entries: [1, 2, 3].map((n) => ({
       day: dayKey(daysAgo(n)),
@@ -879,6 +954,24 @@ export async function seedContractAccount(
       amount: 80 + n,
     })),
   });
+  // A meal with a name and its nutrients (#1116), for the list and the
+  // after-meal view.
+  const meals = await write("meals", "POST", "api/nutrition/meals/batch", {
+    meals: [
+      {
+        externalId: "contract-meal-1",
+        occurredAt: daysAgo(1).toISOString(),
+        name: "Contract lunch",
+        mealType: "lunch",
+        nutrients: {
+          energy: { amount: 520, unit: "kcal" },
+          protein: { amount: 32, unit: "g" },
+        },
+      },
+    ],
+  });
+  const mealId = (meals?.meals as Array<{ id?: unknown }> | undefined)?.[0]?.id;
+  if (typeof mealId === "string") ids.meal = mealId;
   await write("medication-category", "POST", "api/medications/categories", {
     label: "Contract category",
   });
@@ -1013,6 +1106,19 @@ export async function seedContractAccount(
       achievedAt: daysAgo(6),
     },
   });
+  // A background AI job that stopped, as Settings, AI lists it. Written by
+  // the job's failure reporter, which needs a provider the run has none of.
+  await prisma.aiJobFailure.create({
+    data: {
+      userId: CONTRACT_USER_ID,
+      job: "briefing",
+      code: "rate_limited",
+      providerType: "anthropic",
+      failCount: 2,
+      firstFailedAt: daysAgo(2),
+      lastFailedAt: daysAgo(1),
+    },
+  });
   // A delegate's visit to this record, as the activity list shows it.
   await prisma.auditLog.create({
     data: {
@@ -1034,6 +1140,23 @@ export async function seedContractAccount(
       expiresAt: new Date(Date.now() + 20 * DAY),
     },
   });
+  // A relay this server registered with before its settings pointed
+  // elsewhere, which the admin relay status lists as out of reach. Written by
+  // the admin switch, which needs a relay to answer.
+  const { encrypt } = await import("@/lib/crypto");
+  const { toBase64Url } = await import("@/lib/push-relay/encoding");
+  const { RELAY_TERMS_VERSION } = await import("@/lib/push-relay/config");
+  await prisma.pushRelayRegistration.create({
+    data: {
+      relayHost: "relay.previous.example",
+      instanceId: "contract-instance",
+      instanceKeyEncrypted: encrypt(toBase64Url(randomBytes(32))),
+      state: "ok",
+      termsVersion: RELAY_TERMS_VERSION,
+      householdConfirmedAt: daysAgo(30),
+      enabledByUserId: CONTRACT_USER_ID,
+    },
+  });
   if (ids.biomarker) {
     await prisma.biomarkerAlias.create({
       data: {
@@ -1045,6 +1168,42 @@ export async function seedContractAccount(
       },
     });
   }
+
+  // ── Wallet pass with one registered device ─────────────────────────────
+  // The Apple Wallet web service lists a device's updated passes. The pass is
+  // written through the store the issuing route uses; the device registers
+  // the way Wallet does, by its library id's hash.
+  const { hashToken } = await import("@/lib/auth/hmac");
+  const { mintCardToken } = await import("@/lib/emergency-card/token");
+  const { createWalletPass } =
+    await import("@/lib/emergency-card/wallet-pass/store");
+  const walletToken = mintCardToken();
+  const walletPass = await prisma.$transaction((tx) =>
+    createWalletPass(tx, {
+      userId: CONTRACT_USER_ID,
+      createdById: CONTRACT_USER_ID,
+      token: walletToken,
+      serialNumber: randomUUID(),
+      fields: ["NAME", "BLOOD_TYPE"],
+      expiresAt: null,
+      signer: "RELAY",
+      passTypeIdentifier: WALLET_PASS_TYPE,
+      teamIdentifier: "ABCDE12345",
+      webServiceOrigin: "https://health.example.org",
+      contentHash: "0".repeat(64),
+      contentChangedAt: new Date(),
+      consentTextVersion: "1",
+    }),
+  );
+  await prisma.walletPassRegistration.create({
+    data: {
+      walletPassId: walletPass.walletPassId,
+      deviceLibraryIdHash: hashToken(WALLET_DEVICE_ID),
+      pushTokenEncrypted: encrypt("ab".repeat(32)),
+    },
+  });
+  ids.walletDevice = WALLET_DEVICE_ID;
+  ids.walletPassType = WALLET_PASS_TYPE;
 
   // Fixed keys for the parameters that are not row ids.
   ids.today = dayKey(daysAgo(1));
@@ -1100,6 +1259,7 @@ const PATH_PARAM_SOURCES: Record<string, Record<string, string>> = {
   "/api/medications/{id}/side-effects": { id: "medication" },
   "/api/medications/{id}/courses": { id: "medication" },
   "/api/medications/{id}/intake": { id: "medication" },
+  "/api/medications/{id}/intake/backfill": { id: "medication" },
   "/api/medications/{id}/inventory": { id: "medication" },
   "/api/medications/{id}/cadence": { id: "medication" },
   "/api/medications/{id}/compliance": { id: "medication" },
@@ -1111,6 +1271,8 @@ const PATH_PARAM_SOURCES: Record<string, Record<string, string>> = {
   "/api/practitioners/{id}": { id: "practitioner" },
   "/api/encounters/{id}": { id: "encounter" },
   "/api/vaccinations/{id}": { id: "vaccination" },
+  "/api/imaging/{id}": { id: "imagingExam" },
+  "/api/nutrition/meals/{id}/after": { id: "meal" },
   "/api/illness/episodes/{id}": { id: "illness" },
   "/api/illness/episodes/{id}/day-logs": { id: "illness" },
   "/api/illness/episodes/{id}/correlation": { id: "illness" },
@@ -1123,6 +1285,9 @@ const PATH_PARAM_SOURCES: Record<string, Record<string, string>> = {
   "/api/managed-profiles/{id}": { id: "managedProfile" },
   "/api/managed-profiles/{id}/guardians": { id: "managedProfile" },
   "/api/managed-profiles/{id}/handover": { id: "managedProfile" },
+  "/api/managed-profiles/{id}/activity": { id: "managedProfile" },
+  "/api/symptoms/events/{id}": { id: "symptomEvent" },
+  "/api/seizures/events/{id}": { id: "seizure" },
   "/api/workouts/{id}": { id: "workout" },
   "/api/biomarkers/{id}": { id: "biomarker" },
   "/api/biomarkers/{id}/series": { id: "biomarker" },
@@ -1153,4 +1318,13 @@ const PATH_PARAM_SOURCES: Record<string, Record<string, string>> = {
   "/api/documents/sources/{system}/search": { system: "paperless" },
   "/api/day/{date}": { date: "today" },
   "/api/record-settings/{family}": { family: "profileFamily" },
+  "/api/treatment-series/{id}": { id: "treatmentSeries" },
+  "/api/wallet/apple/v1/devices/{deviceId}/registrations/{passTypeId}": {
+    deviceId: "walletDevice",
+    passTypeId: "walletPassType",
+  },
 };
+
+/** The device library id and pass type the seeded wallet pass is under. */
+const WALLET_DEVICE_ID = "contractdevice0001";
+const WALLET_PASS_TYPE = "pass.dev.healthlog.emergency";

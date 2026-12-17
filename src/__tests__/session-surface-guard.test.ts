@@ -36,6 +36,7 @@ import { describe, it, expect } from "vitest";
 import { join } from "node:path";
 
 import { readSourceText, walkSourceFiles } from "./helpers/source-files";
+import { NATIVE_OIDC_RETURN_PATH } from "@/lib/auth/native-return";
 
 const SRC = join(process.cwd(), "src");
 
@@ -147,7 +148,7 @@ describe("S1 — the direct session-resolution set is frozen", () => {
     // can only ever hold the caller's own. See
     // `prefetch-page-caching-guard.test.ts` for the rule that keeps a sixth
     // prefetching page from reaching for the bare helper.
-    "app/checkups/page.tsx":
+    "app/care/page.tsx":
       "RSC prefetch of the session user's reminder list, skipped under a switch",
     "app/coach/page.tsx":
       "RSC prefetch of the session user's coach state, skipped under a switch",
@@ -163,6 +164,11 @@ describe("S1 — the direct session-resolution set is frozen", () => {
       "RSC prefetch of the session user's mood list, skipped under a switch",
     "app/page.tsx":
       "RSC prefetch of the session user's dashboard snapshot, skipped under a switch",
+    // The account payload for the first HTML, built by the `/api/auth/me`
+    // route's own builder for the caller's own session (an actor surface,
+    // like the route), so the shell renders the page instead of a spinner.
+    "app/layout.tsx":
+      "RSC seed of the caller's own /api/auth/me payload, built by the route's builder",
     // Onboarding routing. Reads the actor's OWN setup state through
     // `loadOnboardingFlowState` (a `getSession` wrapper, listed in the regex
     // below) to guard the step URL and to render the screens; the three
@@ -172,6 +178,13 @@ describe("S1 — the direct session-resolution set is frozen", () => {
       "guards the step URL on the actor's own setup state",
     "app/onboarding/page.tsx":
       "resumes or welcomes on the actor's own setup state",
+    // 1.49 — the first-admin server setup. Reads the actor's role to refuse a
+    // non-admin with a 404 and the locale for the frame; the screens' data
+    // comes from cookie-only `requireAdmin` routes.
+    "app/onboarding/server/page.tsx":
+      "admits an admin and opens the first server setup step still owed",
+    "app/onboarding/server/[step]/page.tsx":
+      "admits an admin to one server setup step, in the actor's locale",
   };
 
   /**
@@ -185,7 +198,7 @@ describe("S1 — the direct session-resolution set is frozen", () => {
    * `getUnswitchedSession` (`lib/auth/acting-carrier.ts`) is listed for the
    * reason a wrapper is the easiest way to disappear from a guard: it returns
    * `getSession()`'s answer or null, so a caller of it derives an identity
-   * exactly as much as a caller of the thing it wraps. v1.39 (C2) —
+   * exactly as much as a caller of the thing it wraps. v1.39 —
    * `loadOnboardingFlowState` (`lib/onboarding/load-flow-state.ts`) is the
    * same shape: `getSession()` plus the caller's own setup row.
    */
@@ -250,7 +263,11 @@ describe("S2 — the URL-token authentication set is frozen", () => {
    */
   const URL_TOKEN_ALLOWLIST: Record<string, string> = {
     // Clinician share link: the `hls_` path segment is the whole credential.
-    "app/c/[token]/page.tsx": "serves the shared record view",
+    // Its entry: looks the token up first, answers every miss with a real
+    // 404 and sends a live link on to the page below with the gate cookie.
+    "app/c/[token]/route.ts":
+      "the share link's entry: gate lookup, uniform 404 on a miss, 307 to the view",
+    "app/c/[token]/view/page.tsx": "serves the shared record view",
     "app/c/[token]/d/[id]/route.ts": "serves a shared document's bytes",
     "app/c/[token]/fhir/route.ts": "serves the shared record as a FHIR bundle",
     "app/c/[token]/report.pdf/route.ts": "serves the shared record as a PDF",
@@ -302,6 +319,28 @@ describe("S2 — the URL-token authentication set is frozen", () => {
     // logs by `PATH_SECRET_PATHS`.
     "app/api/cycle/feed/[token]/route.ts":
       "calendar provider polls without a session; the hlf_ path token is the credential",
+    // The care calendar feed: visits, check-ups and boosters coming due,
+    // built like the cycle feed. The `hlf_` path segment is the credential,
+    // rate limited before the lookup, HMAC-hashed at rest, the account and
+    // the operator switch re-read per fetch behind one 404, and scrubbed from
+    // logs by `PATH_SECRET_PATHS`.
+    "app/api/care/feed/[token]/route.ts":
+      "the hlf_ path segment is the care calendar feed's only credential",
+    // The emergency card's read-only view behind a wallet card's QR
+    // code. The `hlm_` path segment is the credential: rate limited before
+    // the lookup, HMAC-hashed at rest, revocable, optionally expiring, every
+    // access audited on the owner's trail, the items frozen at mint, and
+    // scrubbed from logs by `PATH_SECRET_PATHS`.
+    "app/e/[token]/route.ts":
+      "the hlm_ path segment is the emergency card link's only credential",
+    // The native https return (#163 B2). A sign-in in the app finishes here
+    // with a one-time, PKCE-locked handoff code or a second-factor ticket in
+    // the query; the app intercepts the address before it loads. In a browser
+    // without the app the page shows a fixed message, never reads the query,
+    // and scrubs it from the address bar. Nothing here resolves the code: only
+    // `POST /api/auth/oidc/native/token` does, with the app's verifier.
+    "app/auth/native-return/page.tsx":
+      "lands the one-time native sign-in code in a browser without the app; reads and resolves nothing",
     "app/api/notifications/action/[token]/route.ts":
       "signed single-use quick-answer token from a notification action",
   };
@@ -331,12 +370,29 @@ describe("S2 — the URL-token authentication set is frozen", () => {
   const QUERY_CREDENTIAL =
     /searchParams\.get\(\s*["'](secret|token|key|passphrase)["']\s*\)/;
 
+  /**
+   * Leg 4 — pages the server itself redirects a one-time credential to. No
+   * segment name and no `searchParams.get` gives these away: the credential
+   * arrives in a query the page deliberately never reads. Derived from the
+   * constant the callback builds the address from, so moving the path moves
+   * the check with it.
+   */
+  function redirectLandingFiles(): string[] {
+    const page = `app${NATIVE_OIDC_RETURN_PATH}/page.tsx`;
+    return appFiles().filter((rel) => rel === page);
+  }
+
+  it("every page the server redirects a one-time credential to is named", () => {
+    expect(redirectLandingFiles()).toEqual(["app/auth/native-return/page.tsx"]);
+  });
+
   it("every URL-credential route segment is named", () => {
     const bySegment = urlCredentialSegmentFiles();
 
     expect(bySegment.length).toBeGreaterThan(0);
     expect(bySegment).toEqual([
       "app/api/c/[token]/unlock/route.ts",
+      "app/api/care/feed/[token]/route.ts",
       "app/api/cycle/feed/[token]/route.ts",
       "app/api/notifications/action/[token]/route.ts",
       "app/api/whoop/webhook/[token]/route.ts",
@@ -344,9 +400,11 @@ describe("S2 — the URL-token authentication set is frozen", () => {
       "app/c/[token]/d/[id]/route.ts",
       "app/c/[token]/fhir/route.ts",
       "app/c/[token]/not-found.tsx",
-      "app/c/[token]/page.tsx",
       "app/c/[token]/report.pdf/route.ts",
+      "app/c/[token]/route.ts",
+      "app/c/[token]/view/page.tsx",
       "app/claim/[token]/page.tsx",
+      "app/e/[token]/route.ts",
       "app/invite/[token]/page.tsx",
     ]);
   });
@@ -359,8 +417,9 @@ describe("S2 — the URL-token authentication set is frozen", () => {
       "app/api/c/[token]/unlock/route.ts",
       "app/c/[token]/d/[id]/route.ts",
       "app/c/[token]/fhir/route.ts",
-      "app/c/[token]/page.tsx",
       "app/c/[token]/report.pdf/route.ts",
+      "app/c/[token]/route.ts",
+      "app/c/[token]/view/page.tsx",
     ]);
   });
 
@@ -374,12 +433,13 @@ describe("S2 — the URL-token authentication set is frozen", () => {
     ]);
   });
 
-  it("the three legs together equal the frozen allowlist", () => {
+  it("the four legs together equal the frozen allowlist", () => {
     const union = [
       ...new Set([
         ...urlCredentialSegmentFiles(),
         ...appFilesMatching(SHARE_TOKEN_RESOLVERS),
         ...appFilesMatching(QUERY_CREDENTIAL),
+        ...redirectLandingFiles(),
       ]),
     ].sort();
 
@@ -436,6 +496,61 @@ describe("S4 — the single-sign-on claim cookie set is frozen", () => {
   });
 });
 
+describe("S5 — Apple Wallet's pass web service credentials are frozen", () => {
+  /**
+   * Two more ways in that are neither a session nor a Bearer token,
+   * so no leg above sees them:
+   *
+   *   - the header credential `Authorization: ApplePass <token>`, the pass's
+   *     `authenticationToken`, recomputed from the pass's sealed link token
+   *     and compared in constant time (`authenticateWalletPass`);
+   *   - the path credential `deviceLibraryIdentifier`, the only thing that
+   *     authenticates Apple's list of updated passes, looked up by HMAC.
+   *
+   * Both live under `/api/wallet/apple/v1/`, behind the per-address limit,
+   * and both are scrubbed from logs (`redactSecrets`).
+   */
+  const WALLET_WEB_SERVICE_ALLOWLIST: Record<string, string> = {
+    "app/api/wallet/apple/v1/devices/[deviceId]/registrations/[passTypeId]/[serial]/route.ts":
+      "registers and unregisters a device for one pass; ApplePass header, device id stored as an HMAC",
+    "app/api/wallet/apple/v1/devices/[deviceId]/registrations/[passTypeId]/route.ts":
+      "lists the serial numbers of a device's changed passes; the device id in the path is the credential, by Apple's design",
+    "app/api/wallet/apple/v1/passes/[passTypeId]/[serial]/route.ts":
+      "serves the signed current or withdrawn version of one pass; ApplePass header",
+  };
+
+  /** Leg 1: a route that resolves an `ApplePass` header. */
+  const APPLE_PASS_RESOLVER = /\bauthenticateWalletPass\s*\(/;
+  /** Leg 2: a route whose path carries a device library id. */
+  function deviceSegmentFiles(): string[] {
+    return appFiles().filter((rel) =>
+      rel.split("/").some((seg) => /^\[device[A-Za-z]*\]$/i.test(seg)),
+    );
+  }
+
+  it("the header and path credential surfaces equal the allowlist", () => {
+    const union = [
+      ...new Set([
+        ...appFilesMatching(APPLE_PASS_RESOLVER),
+        ...deviceSegmentFiles(),
+      ]),
+    ].sort();
+    expect(union.length).toBeGreaterThan(0);
+    expect(union).toEqual(Object.keys(WALLET_WEB_SERVICE_ALLOWLIST).sort());
+  });
+
+  it("nothing outside the web service reads the ApplePass scheme", () => {
+    const readers = appFilesMatching(/["'`]ApplePass\b/);
+    expect(readers).toEqual([]);
+  });
+
+  it("every allowlist entry carries a reason", () => {
+    for (const [rel, reason] of Object.entries(WALLET_WEB_SERVICE_ALLOWLIST)) {
+      expect(reason.trim().length, `${rel} has no reason`).toBeGreaterThan(0);
+    }
+  });
+});
+
 describe("S3 — the two families stay distinct", () => {
   /**
    * A file that both resolves a session AND authenticates by a URL token is
@@ -455,5 +570,24 @@ describe("S3 — the two families stay distinct", () => {
 
     const both = sessionFiles.filter((rel) => tokenFiles.includes(rel));
     expect(both).toEqual([]);
+  });
+});
+
+describe("S6 — the Android pairing code rides the body, never the URL", () => {
+  // `POST /api/health-connect/pair` is authenticated by a one-time code and
+  // nothing else. A code in the query string or a path segment would land in
+  // access logs and the proxy's request line, which is why the URL-credential
+  // family above does not list it: it must never join that family.
+  const PAIR = "app/api/health-connect/pair/route.ts";
+
+  it("reads the code from the parsed body", () => {
+    const src = read(PAIR);
+    expect(src).toMatch(/parseJsonBody\(request,\s*hcPairRequestSchema/);
+    expect(src).toMatch(/const \{ code, installId[^}]*\} = parsed\.data/);
+  });
+
+  it("never touches the URL", () => {
+    const src = read(PAIR);
+    expect(src).not.toMatch(/searchParams|nextUrl|request\.url|params\s*:/);
   });
 });

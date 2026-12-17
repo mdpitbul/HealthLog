@@ -1,5 +1,5 @@
 /**
- * Which of an account's markers a printed name belongs to (D1223).
+ * Which of an account's markers a printed name belongs to.
  *
  * One lab writes "Alkaline Phosphatase", the next "Alk.P", and each spelling
  * used to become a marker of its own with half the history. Every path that
@@ -153,6 +153,13 @@ function markerCatalogKeys(
  * Whether a reading stated in `unit` can be stored under the marker: the same
  * unit, or one the conversion moves into it. No unit (a qualitative reading,
  * or none stated) always fits.
+ *
+ * A marker with an empty unit takes any unit: it was minted from a text
+ * result and no number has chosen its unit yet, so the first numeric reading
+ * gives it one when it is written (`adoptFirstNumericUnit` in
+ * `./reading-conversion.ts`). The write stays the authority: should the marker
+ * hold a number after all, the write refuses the reading as
+ * `marker_unit_unset`.
  */
 export function unitFitsMarker(
   marker: Pick<IndexedMarker, "unit" | "analyteKey">,
@@ -160,6 +167,7 @@ export function unitFitsMarker(
   analyteKey: string | null,
 ): boolean {
   if (unit === null || unit === undefined || unit.trim() === "") return true;
+  if (marker.unit.trim() === "") return true;
   if (sameLabUnit(unit, marker.unit)) return true;
   return convertLabValue({
     analyteKey: marker.analyteKey ?? analyteKey,
@@ -172,11 +180,16 @@ export function unitFitsMarker(
 /**
  * The marker a printed name resolves to, and how; null when nothing does.
  * `unit` is the unit the reading states, used only by the catalog step.
+ * `options.catalogKey` names the catalog analyte when the source says which
+ * one it is (a LOINC code on a FHIR result): the catalog step then uses it in
+ * place of the analyte the name alone would suggest. The account's own names
+ * and aliases still win first.
  */
 export function resolveInIndex(
   index: MarkerIndex,
   rawName: string,
   unit?: string | null,
+  options: { catalogKey?: string | null } = {},
 ): MarkerMatch | null {
   const name = rawName.trim();
   if (!name) return null;
@@ -203,7 +216,7 @@ export function resolveInIndex(
   }
 
   // 3. The catalog: a marker of the same analyte that can take the unit.
-  const key = catalogKeyForName(name);
+  const key = options.catalogKey ?? catalogKeyForName(name);
   if (key) {
     const candidates = index.markers.filter(
       (m) =>

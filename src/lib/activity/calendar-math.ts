@@ -1,5 +1,5 @@
 /**
- * Activity calendar arithmetic (D1036). Pure: no database, no clock, no zone.
+ * Activity calendar arithmetic. Pure: no database, no clock, no zone.
  *
  * The calendar compares a week or a month of activity with the person's own
  * normal, never with a population norm. Two comparisons, each with its own
@@ -51,6 +51,7 @@ import type {
   ActivityGoalKey,
   ActivityGoals,
 } from "@/lib/validations/activity-goals";
+import { median } from "@/lib/stats/central";
 
 /** Days before the period whose spread defines a usual day. */
 export const BASELINE_DAYS = 84;
@@ -64,6 +65,26 @@ export const MIN_REFERENCE_PERIODS = 3;
 
 export type ActivityPeriod = "week" | "month";
 export type RatedMetric = "steps" | "activeMinutes" | "load";
+
+/** The measures the summary can show, in the order a fallback takes them. */
+export const CALENDAR_MEASURES: readonly RatedMetric[] = [
+  "steps",
+  "activeMinutes",
+  "load",
+];
+
+/**
+ * The measure the summary shows: the person's choice when the period has data
+ * for it, else the first measure that has data, else none. The one place the
+ * rule lives; the calendar serves its answer as `measure`.
+ */
+export function resolveCalendarMeasure(
+  chosen: RatedMetric,
+  available: Readonly<Record<RatedMetric, boolean>>,
+): RatedMetric | null {
+  if (available[chosen]) return chosen;
+  return CALENDAR_MEASURES.find((m) => available[m]) ?? null;
+}
 export type DayLevel =
   | "none"
   | "unrated"
@@ -108,12 +129,6 @@ export function quantileSorted(sorted: readonly number[], q: number): number {
   const hi = Math.ceil(pos);
   if (lo === hi) return sorted[lo];
   return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
-}
-
-export function median(values: readonly number[]): number | null {
-  if (values.length === 0) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  return quantileSorted(sorted, 0.5);
 }
 
 export function baselineStats(values: readonly number[]): BaselineStats | null {
@@ -261,6 +276,11 @@ export interface PeriodComparison {
   usualToDate: number | null;
   /** Earlier periods the usual was computed from. */
   referencePeriods: number;
+  /**
+   * `completedValue` against `usualToDate` as a signed fraction (0.18 = 18 %
+   * above the usual); null while either is missing or the usual is zero.
+   */
+  change: number | null;
 }
 
 export type SummaryMetric = RatedMetric | "workouts";
@@ -349,6 +369,10 @@ export function comparePeriod(input: {
     usual,
     usualToDate: completed === 0 ? null : usualToDate,
     referencePeriods: rates.length,
+    change:
+      completed === 0 || done.value === null || !usualToDate
+        ? null
+        : (done.value - usualToDate) / usualToDate,
   };
 }
 

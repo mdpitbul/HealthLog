@@ -14,8 +14,10 @@ import { useChartDomainStats } from "@/hooks/use-chart-domain-stats";
 import { useTranslations } from "@/lib/i18n/context";
 import type { InsightMetric } from "@/lib/insights/metric-availability";
 import type { MetricStatusMetricId } from "@/lib/insights/metric-status-registry";
-import type { ChartOverlayKey } from "@/lib/dashboard-layout";
+import type { ChartOverlayKey } from "@/lib/dashboard/chart-overlay-prefs";
 import { metricFractionDigits } from "@/lib/measurements/value-domain";
+import { MEASUREMENT_TYPE_LABEL_KEYS } from "@/lib/measurements/type-label-keys";
+import type { MeasurementType } from "@/generated/prisma/client";
 import { Button } from "@/components/ui/button";
 import { QueryErrorRow } from "@/components/ui/query-error-row";
 import { ChartSkeleton } from "@/components/charts/chart-skeleton";
@@ -32,7 +34,7 @@ import { MetricTargetSummary } from "@/components/insights/metric-target-summary
 import { SubPageShell } from "@/components/insights/sub-page-shell";
 
 /**
- * v1.4.32 — shared scaffold for the wave-A HealthKit metric pages.
+ * v1.4.32 — shared scaffold for the HealthKit vitals metric pages.
  *
  * Each of the five new metric sub-pages (HRV, resting HR, oxygen
  * saturation, body temperature, active energy) shares the same
@@ -58,33 +60,16 @@ export interface HealthKitMetricPageProps {
   /** The MeasurementType that backs the chart. */
   measurementType: string;
   /**
-   * v1.17.0 — optional secondary MeasurementType the page falls back to
-   * when the primary type has no rows but the fallback does. Used by HRV:
-   * the primary `HEART_RATE_VARIABILITY` (SDNN, Apple Health / Health
-   * Connect) is empty for a ring / strap user whose nightly HRV is stored as
-   * `HRV_RMSSD` (Oura / Polar / WHOOP / Fitbit / Google Health). When the swap is active the chart, stat strip,
-   * "all values" list, and diversity nudge key off the fallback type and
-   * `fallbackMeasureLabel` names the measure so the two are never silently
-   * merged. Omit it and every other page renders byte-identically.
+   * A second measure of the same thing, used when `measurementType` has no
+   * rows. HRV is the one page that passes it, in the order of the HRV rule
+   * (`hrv-measure.ts`: RMSSD, then SDNN). When the swap is active the chart,
+   * stat strip, source link, "all values" list and diversity nudge key off
+   * the second type. With rows of both, the first leads and the second gets
+   * a chart of its own beneath (#1110). A page with two measures titles the
+   * strip and every chart with the measure's own type label, so the two are
+   * never read as one. Omit it and every other page renders unchanged.
    */
   fallbackMeasurementType?: string;
-  /**
-   * v1.17.0 — short label naming the fallback measure (e.g. "RMSSD") shown
-   * beneath the chart title when the fallback series is active, so the user
-   * sees which measure their reading is. Required in practice whenever
-   * `fallbackMeasurementType` is set.
-   */
-  fallbackMeasureLabel?: string;
-  /**
-   * v1.42 (#1110) — short label naming the PRIMARY measure (e.g. "SDNN").
-   * Since iOS 27 one account can hold both HRV measures from the same
-   * watch. They are different statistics on different scales, so when
-   * both have rows the page charts each on its own, each titled with its
-   * measure, instead of hiding the second behind the first.
-   */
-  primaryMeasureLabel?: string;
-  /** Line colour of the fallback measure's own chart; defaults to `color`. */
-  fallbackColor?: `var(--${string})`;
   /** The InsightMetric key used by `useInsightsAnalytics()`. */
   insightMetric: InsightMetric;
   /** The chart-overlay slot id. */
@@ -96,13 +81,6 @@ export interface HealthKitMetricPageProps {
    * sub-key off the prefix.
    */
   i18nPrefix: string;
-  /**
-   * Single canonical colour for the chart line. Typed as a `var(--…)`
-   * template so pages can only pass a theme token (`"var(--success)"`),
-   * never a raw hex — raw stock hex ignores both themes and every future
-   * token retune (see UI standards, colour token rules).
-   */
-  color: `var(--${string})`;
   /**
    * Unit suffix the chart renders next to the value. Optional: for a type
    * with a registered metric/imperial transform (weight-class, temperature,
@@ -220,6 +198,11 @@ export interface HealthKitMetricPageProps {
    * the empty / loading / error branches skip it and no void card appears.
    */
   afterAssessment?: ReactNode;
+  /**
+   * Draw medication changes, illness episodes and (behind a switch) cycle
+   * phases on the chart (`SubPageShell chartContext`).
+   */
+  chartContext?: boolean;
 }
 
 /**
@@ -234,15 +217,12 @@ function sharedCoachPrefill(
 }
 
 export function HealthKitMetricPage({
+  chartContext,
   measurementType,
   fallbackMeasurementType,
-  fallbackMeasureLabel,
-  primaryMeasureLabel,
-  fallbackColor,
   insightMetric,
   chartKey,
   i18nPrefix,
-  color,
   unit,
   unitKey,
   yAxisUnit,
@@ -279,11 +259,10 @@ export function HealthKitMetricPage({
   // stat strip reads it back for this page's single series.
   const { statsByType, statsSettled, onVisibleStats } = useChartDomainStats();
 
-  // v1.17.0 — fallback-type swap. When the primary type has no rows but the
-  // declared fallback does (HRV: SDNN empty, RMSSD present), key the chart,
-  // stat strip, and "all values" list off the fallback so a ring / strap
-  // user's stored HRV renders instead of an empty state. The swap only
-  // triggers once analytics has loaded and the primary is genuinely empty.
+  // Fallback-type swap. When the first type has no rows but the declared
+  // second one does (HRV: no RMSSD, SDNN present), key the chart, stat strip,
+  // source link and "all values" list off the second. The swap only triggers
+  // once analytics has loaded and the first is genuinely empty.
   const primaryCount = analytics?.summaries?.[measurementType]?.count ?? 0;
   const fallbackCount = fallbackMeasurementType
     ? (analytics?.summaries?.[fallbackMeasurementType]?.count ?? 0)
@@ -293,11 +272,18 @@ export function HealthKitMetricPage({
   const effectiveType = usingFallback
     ? (fallbackMeasurementType as string)
     : measurementType;
-  // v1.42 (#1110) — both measures present: the primary keeps the strip, the
-  // coach read and the value list, and the fallback measure gets a chart of
-  // its own beneath it. Never one line, never one hidden.
+  // v1.42 (#1110) — both measures present: the first keeps the strip, the
+  // coach read and the value list, and the second gets a chart of its own
+  // beneath it. Never one line, never one hidden.
   const bothMeasures =
     !!fallbackMeasurementType && primaryCount > 0 && fallbackCount > 0;
+  // A page with two measures names each series by its type label ("Heart
+  // rate variability (RMSSD)"), the label the measurement list and the
+  // source pages use, so the strip, every chart and the sources read alike.
+  const measureLabel = (type: string): string | undefined =>
+    fallbackMeasurementType
+      ? t(MEASUREMENT_TYPE_LABEL_KEYS[type as MeasurementType])
+      : undefined;
 
   // v1.32.26 — resolve the display unit + scale from the user's preference for
   // a type with a registered transform (kg↔lb, cm↔in, °C↔°F). When resolved,
@@ -344,11 +330,8 @@ export function HealthKitMetricPage({
   // min / max / median / mean so the numbers and the unit agree. All four are
   // ABSOLUTE values, so they take the offset; an untransformed metric keeps
   // scale 1 / offset 0 → byte-identical.
-  // v1.32.39 — a transformed type converts through `toDisplay`, which rounds
-  // to the transform's own decimals. Hand-rolling `value * scale + offset`
-  // here is what let a converted stat reach the strip unrounded; the raw
-  // scale below is now only ever handed to the chart, which folds it into its
-  // own series and formats at its own precision.
+  // A transformed type converts through `toDisplay` (rounded to the
+  // transform's decimals); the raw scale below only ever goes to the chart.
   const toStripValue = (value: number) =>
     transform
       ? unitDisplay.toDisplay(effectiveType, value)
@@ -380,7 +363,7 @@ export function HealthKitMetricPage({
     return (
       <SubPageShell
         title={title}
-        description={description}
+        info={description}
         explainerMetric={explainerMetric}
         explainerParams={explainerParams}
         statStrip={<MetricStatStripSkeleton />}
@@ -398,7 +381,7 @@ export function HealthKitMetricPage({
     return (
       <SubPageShell
         title={title}
-        description={description}
+        info={description}
         explainerMetric={explainerMetric}
         explainerParams={explainerParams}
       >
@@ -425,14 +408,13 @@ export function HealthKitMetricPage({
     return (
       <SubPageShell
         title={title}
-        description={description}
+        info={description}
         explainerMetric={explainerMetric}
         explainerParams={explainerParams}
       >
         <MetricEmptyState
           icon={emptyStateIcon}
           title={t(`${i18nPrefix}.emptyState.title`)}
-          description={t(`${i18nPrefix}.emptyState.description`)}
           cta={ctaNode}
           coachPrefill={coachPrefill ?? sharedCoachPrefill(t, title)}
         />
@@ -443,7 +425,7 @@ export function HealthKitMetricPage({
   return (
     <SubPageShell
       title={title}
-      description={description}
+      info={description}
       explainerMetric={explainerMetric}
       explainerParams={explainerParams}
       statStrip={
@@ -451,11 +433,7 @@ export function HealthKitMetricPage({
           summary={summary}
           unit={resolvedYAxisUnit ?? resolvedUnit ?? ""}
           fractionDigits={resolvedFractionDigits}
-          seriesLabel={
-            bothMeasures && primaryMeasureLabel
-              ? `${title} · ${primaryMeasureLabel}`
-              : title
-          }
+          seriesLabel={measureLabel(effectiveType)}
           icon={statIcon}
           windowStats={statsByType?.[effectiveType] ?? null}
           windowPending={!statsSettled}
@@ -478,6 +456,7 @@ export function HealthKitMetricPage({
         />
       }
       coachLaunch
+      chartContext={chartContext}
       captureType={
         (captureType === undefined ? emptyStateCtaType : captureType) ??
         undefined
@@ -487,15 +466,8 @@ export function HealthKitMetricPage({
       <HealthChartDynamic
         chartKey={chartKey}
         types={[effectiveType]}
-        title={
-          usingFallback && fallbackMeasureLabel
-            ? `${t(`${i18nPrefix}.chartTitle`)} · ${fallbackMeasureLabel}`
-            : bothMeasures && primaryMeasureLabel
-              ? `${t(`${i18nPrefix}.chartTitle`)} · ${primaryMeasureLabel}`
-              : t(`${i18nPrefix}.chartTitle`)
-        }
+        title={measureLabel(effectiveType) ?? t(`${i18nPrefix}.chartTitle`)}
         titleIcon={statIcon}
-        colors={[color]}
         unit={resolvedUnit}
         yAxisUnit={resolvedYAxisUnit}
         valueBands={resolvedBands}
@@ -512,12 +484,10 @@ export function HealthKitMetricPage({
           chartKey={chartKey}
           types={[fallbackMeasurementType as string]}
           title={
-            fallbackMeasureLabel
-              ? `${t(`${i18nPrefix}.chartTitle`)} · ${fallbackMeasureLabel}`
-              : t(`${i18nPrefix}.chartTitle`)
+            measureLabel(fallbackMeasurementType as string) ??
+            t(`${i18nPrefix}.chartTitle`)
           }
           titleIcon={statIcon}
-          colors={[fallbackColor ?? color]}
           unit={resolvedUnit}
           yAxisUnit={resolvedYAxisUnit}
           compareBaseline={compareBaseline}
@@ -535,8 +505,10 @@ export function HealthKitMetricPage({
         <MetricTargetSummary slug={targetSummarySlug} />
       ) : null}
       {/* v1.44 (#1204) — where the values come from, for a metric the
-          source priority decides for. Nothing for any other metric. */}
-      <SourceProvenanceLink type={measurementType} />
+          source priority decides for. Nothing for any other metric. It
+          opens the ladder of the measure the strip and the assessment
+          describe, not the page's first type (#2013). */}
+      <SourceProvenanceLink type={effectiveType} />
       {/* v1.17.0 — page-specific extra block (blood glucose: the clinical
           panel). Mounted on the data-bearing branch only. */}
       {afterChart}

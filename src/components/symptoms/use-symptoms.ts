@@ -19,6 +19,7 @@ import {
 import { apiDelete, apiGet, apiPatch } from "@/lib/api/api-fetch";
 import { useIdempotentPost } from "@/lib/api/use-idempotent-post";
 import { invalidateKeys, queryKeys } from "@/lib/query-keys";
+import { latestIntensityById } from "./symptom-chip-filter";
 import type {
   SymptomDefinitionDTO,
   SymptomEventDTO,
@@ -125,6 +126,28 @@ export function useSymptomEvents(
   });
 }
 
+/** Enough of the newest occurrences to find each symptom's last intensity. */
+const LATEST_EVENTS_LIMIT = 200;
+
+/**
+ * Each symptom's most recent intensity, for the entry form to start that
+ * symptom's slider on. An empty map while it loads or when it fails: the
+ * slider then starts unset, as it always did.
+ */
+export function useLatestSymptomIntensities(
+  enabled = true,
+): Map<string, number> {
+  const query = useQuery({
+    queryKey: queryKeys.symptomLatestEvents(),
+    enabled,
+    queryFn: () =>
+      apiGet<SymptomEventList>(
+        `/api/symptoms/events?limit=${LATEST_EVENTS_LIMIT}`,
+      ),
+  });
+  return latestIntensityById(query.data?.events ?? []);
+}
+
 /**
  * What a symptom write reaches: the illness tree its keys live under, and the
  * day and the timeline, which list every occurrence. Nothing on the dashboard
@@ -188,14 +211,46 @@ export function useDeleteSymptomDefinition() {
   });
 }
 
-/** Under one key for as long as the entry form that mounts it is open. */
-export function useLogSymptomEvent() {
+/**
+ * A save that stopped part way: the definitions whose occurrence landed
+ * before `cause` refused the next one.
+ */
+export class SymptomSaveError extends Error {
+  constructor(
+    readonly saved: string[],
+    readonly cause: unknown,
+  ) {
+    super("Symptom save stopped part way");
+  }
+}
+
+/**
+ * Log one occurrence per input, one after the other, through the ordinary
+ * create route. Each create runs under one `Idempotency-Key` until it is
+ * answered, so retrying after a timeout replays it instead of writing it
+ * twice. A refusal stops the run with a {@link SymptomSaveError} naming what
+ * already landed, so the form can keep only the rest.
+ */
+export function useLogSymptomEvents() {
   const invalidate = useInvalidateSymptoms();
   const post = useIdempotentPost();
   return useMutation({
-    mutationFn: (input: SymptomEventCreateInput) =>
-      post<SymptomEventDTO>("/api/symptoms/events", input),
-    onSuccess: invalidate,
+    mutationFn: async (inputs: SymptomEventCreateInput[]) => {
+      const saved: string[] = [];
+      const events: SymptomEventDTO[] = [];
+      try {
+        for (const input of inputs) {
+          events.push(
+            await post<SymptomEventDTO>("/api/symptoms/events", input),
+          );
+          saved.push(input.definitionId);
+        }
+      } catch (cause) {
+        throw new SymptomSaveError(saved, cause);
+      }
+      return events;
+    },
+    onSettled: invalidate,
   });
 }
 

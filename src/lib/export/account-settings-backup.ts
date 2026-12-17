@@ -37,6 +37,7 @@
  * verbatim (so the restore's key check sees it), a portable file carries the
  * readable value and the restore seals it under this host's key.
  */
+import { MEDICINE_REGISTRY_CHOICES } from "@/lib/medications/leaflet-registries";
 import { Buffer } from "node:buffer";
 
 import { Prisma, type PrismaClient } from "@/generated/prisma/client";
@@ -62,11 +63,15 @@ import { UNREADABLE_EXPORT_MARKER } from "@/lib/export/unreadable-marker";
 import { locales } from "@/lib/i18n/config";
 import { thresholdsUpdateSchema } from "@/lib/validations/thresholds";
 import { activityGoalsSchema } from "@/lib/validations/activity-goals";
+import { isNutrientCode } from "@/lib/nutrients/catalog";
+import { parseNutrientTarget } from "@/lib/validations/nutrient-targets";
 import { isPublicUrl } from "@/lib/validations/notifications";
 import {
   glucoseUnitPatchSchema,
   unitPreferencePatchSchema,
 } from "@/lib/validations/user-prefs";
+import { ownValue } from "@/lib/own-key";
+import { ISO_COUNTRY_CODES } from "@/lib/validations/insurance-number";
 
 export interface AccountSettingsBackupOptions {
   purpose?: "portable-export" | "disaster-recovery";
@@ -115,14 +120,14 @@ class PartlyRefused {
 }
 
 function has(entry: AccountSettingsBackupEntry, key: string): boolean {
-  return Object.hasOwn(entry, key) && entry[key] !== undefined;
+  return Object.hasOwn(entry, key) && ownValue(entry, key) !== undefined;
 }
 
 /** Carried as it is: a string, number, boolean or list, or null. */
 function plain(column: string): SettingCodec {
   return {
-    write: (row) => ({ [column]: row[column] }),
-    read: (entry) => (has(entry, column) ? entry[column] : undefined),
+    write: (row) => ({ [column]: ownValue(row, column) }),
+    read: (entry) => (has(entry, column) ? ownValue(entry, column) : undefined),
   };
 }
 
@@ -131,13 +136,13 @@ function instant(column: string): SettingCodec {
   return {
     write: (row) => ({
       [column]:
-        row[column] instanceof Date
-          ? (row[column] as Date).toISOString()
+        ownValue(row, column) instanceof Date
+          ? (ownValue(row, column) as Date).toISOString()
           : null,
     }),
     read: (entry) => {
       if (!has(entry, column)) return undefined;
-      const value = entry[column];
+      const value = ownValue(entry, column);
       return value === null ? null : new Date(value as string);
     },
   };
@@ -151,10 +156,10 @@ function instant(column: string): SettingCodec {
  */
 function json(column: string): SettingCodec {
   return {
-    write: (row) => ({ [column]: row[column] ?? null }),
+    write: (row) => ({ [column]: ownValue(row, column) ?? null }),
     read: (entry) => {
       if (!has(entry, column)) return undefined;
-      const value = entry[column];
+      const value = ownValue(entry, column);
       return value === null ? Prisma.DbNull : value;
     },
   };
@@ -167,10 +172,10 @@ function oneOf(
   nullable: boolean,
 ): SettingCodec {
   return {
-    write: (row) => ({ [column]: row[column] }),
+    write: (row) => ({ [column]: ownValue(row, column) }),
     read: (entry) => {
       if (!has(entry, column)) return undefined;
-      const value = entry[column];
+      const value = ownValue(entry, column);
       if (value === null && nullable) return null;
       if (typeof value === "string" && values.includes(value)) return value;
       return new Refused(column);
@@ -194,10 +199,10 @@ function isTimeZone(value: unknown): value is string {
 /** An IANA zone this runtime knows, the check the settings routes apply. */
 function timeZone(column: string, nullable: boolean): SettingCodec {
   return {
-    write: (row) => ({ [column]: row[column] }),
+    write: (row) => ({ [column]: ownValue(row, column) }),
     read: (entry) => {
       if (!has(entry, column)) return undefined;
-      const value = entry[column];
+      const value = ownValue(entry, column);
       if (value === null && nullable) return null;
       return isTimeZone(value) ? value : new Refused(column);
     },
@@ -210,24 +215,55 @@ function timeZone(column: string, nullable: boolean): SettingCodec {
  * allowed for this account. The address arrived from a file, so it has never
  * been through that check here.
  */
-function aiEndpoint(column: "aiBaseUrl" | "aiCompatBaseUrl"): SettingCodec {
+function aiEndpoint(
+  column: "aiLocalBaseUrl" | "aiCompatBaseUrl",
+  key: "aiBaseUrl" | "aiCompatBaseUrl",
+): SettingCodec {
   return {
-    write: (row) => ({ [column]: row[column] }),
+    write: (row) => ({ [key]: ownValue(row, column) }),
     read: (entry, ctx) => {
-      if (!has(entry, column)) return undefined;
-      const value = entry[column];
+      if (!has(entry, key)) return undefined;
+      const value = ownValue(entry, key);
       if (value === null) return null;
-      if (typeof value !== "string") return new Refused(column);
+      if (typeof value !== "string") return new Refused(key);
       const trimmed = value.trim();
       if (trimmed === "") return null;
       const allowed =
         isLocalAiHostAllowed(trimmed, {
           operatorTrusted: ctx.operatorTrusted,
         }) || isPublicUrl(trimmed);
-      return allowed ? trimmed : new Refused(column);
+      return allowed ? trimmed : new Refused(key);
     },
   };
 }
+
+/**
+ * #1417 — the Local provider's own model. A file written before the column
+ * existed has none; the Local entry ran on the shared `aiModel` then, so the
+ * file gives that model to Local by the rule migration 0512 applied to the
+ * rows already on a host: when the file's provider is Local, or when it
+ * carries a Local address behind a provider that does not own `aiModel`
+ * (a gateway, Codex, none). A file on OpenAI or Anthropic keeps `aiModel`
+ * theirs and leaves Local's model untouched, and a blank model gives nothing.
+ */
+const aiLocalModel: SettingCodec = {
+  write: (row) => ({ aiLocalModel: row.aiLocalModel }),
+  read: (entry) => {
+    if (has(entry, "aiLocalModel")) return entry.aiLocalModel;
+    const model = entry.aiModel;
+    if (typeof model !== "string" || model.trim() === "") return undefined;
+    const provider =
+      typeof entry.aiProvider === "string"
+        ? entry.aiProvider.toUpperCase()
+        : "";
+    const localAddress =
+      typeof entry.aiBaseUrl === "string" && entry.aiBaseUrl.trim() !== "";
+    const ranOnAiModel =
+      provider === "LOCAL" ||
+      (localAddress && provider !== "OPENAI" && provider !== "ANTHROPIC");
+    return ranOnAiModel ? model : undefined;
+  },
+};
 
 /**
  * The threshold overrides, metric by metric. The readers that apply a band
@@ -244,17 +280,17 @@ const thresholds: SettingCodec = {
     if (typeof value !== "object" || Array.isArray(value)) {
       return new Refused("thresholdsJson");
     }
-    const kept: Record<string, unknown> = {};
+    const kept: [string, unknown][] = [];
     const refused: string[] = [];
     for (const [metric, band] of Object.entries(value)) {
       if (thresholdsUpdateSchema.safeParse({ [metric]: band }).success) {
-        kept[metric] = band;
+        kept.push([metric, band]);
       } else {
         refused.push(`thresholdsJson.${metric}`);
       }
     }
     return new PartlyRefused(
-      Object.keys(kept).length === 0 ? Prisma.DbNull : kept,
+      kept.length === 0 ? Prisma.DbNull : Object.fromEntries(kept),
       refused,
     );
   },
@@ -274,18 +310,51 @@ const activityGoals: SettingCodec = {
     if (typeof value !== "object" || Array.isArray(value)) {
       return new Refused("activityGoalsJson");
     }
-    const kept: Record<string, number> = {};
+    const kept: [string, number][] = [];
     const refused: string[] = [];
     for (const [key, goal] of Object.entries(value)) {
       const parsed = activityGoalsSchema.safeParse({ [key]: goal });
       if (!parsed.success) {
         refused.push(`activityGoalsJson.${key}`);
       } else if (typeof goal === "number") {
-        kept[key] = goal;
+        kept.push([key, goal]);
       }
     }
     return new PartlyRefused(
-      Object.keys(kept).length === 0 ? Prisma.DbNull : kept,
+      kept.length === 0 ? Prisma.DbNull : Object.fromEntries(kept),
+      refused,
+    );
+  },
+};
+
+/**
+ * The daily nutrient targets, code by code. A target outside its code's range,
+ * or a code this release does not know, is dropped and named; the valid
+ * targets beside it still come back.
+ */
+const nutrientTargets: SettingCodec = {
+  write: (row) => ({ nutrientTargetsJson: row.nutrientTargetsJson ?? null }),
+  read: (entry) => {
+    if (!has(entry, "nutrientTargetsJson")) return undefined;
+    const value = entry.nutrientTargetsJson;
+    if (value === null) return Prisma.DbNull;
+    if (typeof value !== "object" || Array.isArray(value)) {
+      return new Refused("nutrientTargetsJson");
+    }
+    const kept: [string, { value: number; direction: string }][] = [];
+    const refused: string[] = [];
+    for (const [code, raw] of Object.entries(value)) {
+      const target = isNutrientCode(code)
+        ? parseNutrientTarget(code, raw)
+        : null;
+      if (target) {
+        kept.push([code, { value: target.value, direction: target.direction }]);
+      } else {
+        refused.push(`nutrientTargetsJson.${code}`);
+      }
+    }
+    return new PartlyRefused(
+      kept.length === 0 ? Prisma.DbNull : Object.fromEntries(kept),
       refused,
     );
   },
@@ -499,6 +568,12 @@ const ACCOUNT_SETTING_CODECS = {
   fullName: plain("fullName"),
   insurerName: plain("insurerName"),
   insuranceNumberEncrypted: insuranceNumber,
+  insuranceNumberCountry: oneOf(
+    "insuranceNumberCountry",
+    ISO_COUNTRY_CODES,
+    true,
+  ),
+  insuranceGroupNumber: plain("insuranceGroupNumber"),
   insurerIkNumber: plain("insurerIkNumber"),
   lastReportPracticeName: plain("lastReportPracticeName"),
   avatarBytes: avatar,
@@ -526,6 +601,10 @@ const ACCOUNT_SETTING_CODECS = {
     glucoseUnitPatchSchema.shape.glucoseUnit.options,
     true,
   ),
+  // #1430 — which medicine registry the leaflet search opens.
+  medicineRegistry: oneOf("medicineRegistry", MEDICINE_REGISTRY_CHOICES, true),
+  // #1113 — whether the navigation shows its counts.
+  showNavCounts: plain("showNavCounts"),
   timeFormat: oneOf("timeFormat", Object.values(TimeFormatPreference), false),
   dateFormat: oneOf("dateFormat", Object.values(DateFormatPreference), false),
   // What is switched on, what is shown where, and what counts as in range.
@@ -540,7 +619,12 @@ const ACCOUNT_SETTING_CODECS = {
   documentsLayoutJson: json("documentsLayoutJson"),
   moduleListLayoutJson: json("moduleListLayoutJson"),
   activityGoalsJson: activityGoals,
+  nutrientTargetsJson: nutrientTargets,
   reportSelectionJson: json("reportSelectionJson"),
+  // The report schedule travels with its stamps, so a restored record does
+  // not file a period it already filed; the vault's source key keeps a
+  // second copy out where the stamp is older than the documents.
+  reportScheduleJson: json("reportScheduleJson"),
   globalExcludedInjectionSites: excludedSites,
   healthKitConfigJson: json("healthKitConfigJson"),
   // Reminders and notifications, as preferences rather than channels.
@@ -553,11 +637,20 @@ const ACCOUNT_SETTING_CODECS = {
   // key is removed in Settings.
   aiProvider: plain("aiProvider"),
   aiModel: plain("aiModel"),
-  aiBaseUrl: aiEndpoint("aiBaseUrl"),
-  aiCompatBaseUrl: aiEndpoint("aiCompatBaseUrl"),
+  // Local's address travels under its old name, `aiBaseUrl`: the column is
+  // the same one and has only ever held Local's address, so files from every
+  // release read the same.
+  aiLocalBaseUrl: aiEndpoint("aiLocalBaseUrl", "aiBaseUrl"),
+  aiLocalModel,
+  aiCompatBaseUrl: aiEndpoint("aiCompatBaseUrl", "aiCompatBaseUrl"),
   aiCompatModel: plain("aiCompatModel"),
   aiProviderChain: json("aiProviderChain"),
+  // #1404 — the named chains and which capability is attached to which.
+  // Provider types only; the reader drops anything it cannot resolve.
+  aiNamedChains: json("aiNamedChains"),
   aiResponseTimeoutSeconds: plain("aiResponseTimeoutSeconds"),
+  // The Coach budgets of Local and the gateway; clamped again when read.
+  aiCoachBudgets: json("aiCoachBudgets"),
   useCentralCodex: plain("useCentralCodex"),
   insightsPrivacyMode: oneOf(
     "insightsPrivacyMode",
@@ -658,15 +751,17 @@ export interface AdmittedAccountSettings {
  * Decide, without writing, what the file's settings section may put on the
  * account. Pure, so every refusal rule is testable without a database.
  *
- * `currentAiProvider` is the account's provider before the restore, for the
- * one rule that spans two columns: only the Local provider uses
- * `aiBaseUrl`, and the settings route clears the address whenever the
- * provider moves away from Local so that a cloud key is never sent to it.
+ * Local's address comes back whichever provider the file selects (#1417):
+ * it is Local's own column, kept while another provider is selected, and no
+ * other provider reads it, so a cloud key is never sent to it. Nor does the
+ * main chain dial it unless Local is the selected provider
+ * (`localServesMainChain`), so the address a file keeps behind another
+ * provider serves only a named chain that lists Local, as on a host where
+ * the person picked that provider in Settings.
  */
 export function admitAccountSettings(
   entry: AccountSettingsBackupEntry,
   ctx: AccountSettingsRestoreContext,
-  currentAiProvider: string | null = null,
 ): AdmittedAccountSettings {
   const data: Partial<Record<AccountSettingColumn, unknown>> = {};
   const refused: string[] = [];
@@ -690,15 +785,6 @@ export function admitAccountSettings(
       continue;
     }
     data[column] = value;
-  }
-
-  const provider =
-    "aiProvider" in data
-      ? (data.aiProvider as string | null)
-      : currentAiProvider;
-  if (typeof data.aiBaseUrl === "string" && provider !== "LOCAL") {
-    delete data.aiBaseUrl;
-    refused.push("aiBaseUrl");
   }
 
   return { data, refused };

@@ -12,6 +12,16 @@
  * other way round. Only the display differs: nobody wants "3.6 1", so the
  * helpers below render the unity as nothing beside a value.
  *
+ * A marker's unit has one more state: empty. A marker minted from a text
+ * result ("negative", "SEE NOTE") has no unit because nothing has chosen one
+ * yet, and the first numeric reading gives it its unit, the unity included
+ * (`adoptFirstNumericUnit` in `./reading-conversion.ts`). Empty is therefore
+ * not a second spelling of `"1"`: the unity refuses a reading in mg/dL, an
+ * empty unit takes it. Both hold no number in a unit, so the editor shows
+ * both as "no unit" (`markerHasNoUnit`), and the unit lock, which guards the
+ * numbers stored under a unit, never fires on either: a unit named later is
+ * taken by the numbers the marker already holds, unchanged.
+ *
  * Pure and dependency-free.
  */
 
@@ -21,6 +31,17 @@ export const DIMENSIONLESS_UNIT = "1";
 /** Whether a stored or stated unit is the explicit "no unit" choice. */
 export function isDimensionlessUnit(unit: string | null | undefined): boolean {
   return typeof unit === "string" && unit.trim() === DIMENSIONLESS_UNIT;
+}
+
+/**
+ * Whether a marker's unit reads as "no unit" in the editor: the unity, or the
+ * empty unit of a marker no number has given a unit yet.
+ */
+export function markerHasNoUnit(unit: string | null | undefined): boolean {
+  return (
+    typeof unit === "string" &&
+    (unit.trim() === "" || unit.trim() === DIMENSIONLESS_UNIT)
+  );
 }
 
 /** The unit as it reads beside a value: trimmed, and empty for the unity. */
@@ -54,3 +75,6 @@ export function labUnitLabel(
 /** How the API contract describes a lab unit field. */
 export const LAB_UNIT_DESCRIPTION =
   'The unit the value is in, free-form as the report prints it (e.g. `mg/dL`). `"1"`, the UCUM unity, means the value has no unit: a ratio or an index such as INR or cholesterol/HDL. It is an explicit choice and a unit of its own: it matches only `"1"`, so a reading without a unit is refused under a marker kept in a real unit and the other way round. Clients show nothing beside such a value. An empty unit on a numeric value is never read as `"1"` and stays refused.';
+
+/** How the API contract describes a marker's stored unit. */
+export const BIOMARKER_UNIT_DESCRIPTION = `${LAB_UNIT_DESCRIPTION} On a marker, an empty unit means none has been chosen yet: the marker was minted from a text result, and its first numeric reading gives it that reading's unit. A \`PUT\` may set a unit on a marker without one (empty or \`"1"\`) even while it holds numbers: they state no unit, so they are stored under the new one unchanged. The range a marker without a unit (empty or \`"1"\`) holds came with none: a \`PUT\` that gives it a real unit clears each bound it does not send.`;

@@ -39,6 +39,7 @@ import {
 } from "@/lib/api-response";
 import { auditLog } from "@/lib/auth/audit";
 import { prisma } from "@/lib/db";
+import { CsvShapeLimitError } from "@/lib/import/csv-measurements";
 import {
   groupMedicationImportSkips,
   totalMedicationImportSkips,
@@ -55,7 +56,10 @@ import {
   planAutoExportImport,
   type AutoExportPlan,
 } from "@/lib/medications/import/auto-export-plan";
-import { checkRateLimit } from "@/lib/rate-limit";
+import {
+  checkImportRateLimit,
+  importRateLimitMessage,
+} from "@/lib/import/import-rate-limit";
 
 /** Same ceiling as the measurement CSV import. */
 const MAX_BYTES = 16 * 1024 * 1024;
@@ -77,10 +81,6 @@ const MAX_QUEUED_ROWS = 30_000;
  * conversation than a longer list.
  */
 const MAX_NAMES_REPORTED = 50;
-
-/** Blast-radius bucket shared with every other bulk import surface. */
-const RATE_LIMIT_MAX = 5;
-const RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000;
 
 function cap(names: readonly string[]): string[] {
   return names.slice(0, MAX_NAMES_REPORTED);
@@ -118,13 +118,9 @@ export const POST = apiHandler(async (request: NextRequest) => {
   // v1.37.0 — C1: keyed on the ACTOR. The bucket is shared with the other
   // import surfaces, so keying it on the record would let a manager consume
   // the owner's hourly import budget.
-  const rl = await checkRateLimit(
-    `import:${actor.id}`,
-    RATE_LIMIT_MAX,
-    RATE_LIMIT_WINDOW_MS,
-  );
+  const rl = await checkImportRateLimit(actor.id);
   if (!rl.allowed) {
-    return apiError(`Maximum ${RATE_LIMIT_MAX} imports per hour`, 429);
+    return apiError(importRateLimitMessage(rl.limit), 429);
   }
 
   const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
@@ -150,7 +146,23 @@ export const POST = apiHandler(async (request: NextRequest) => {
     return apiError("Could not read the request body", 400);
   }
 
-  const parsed = isJson ? parseAutoExportJson(text) : parseAutoExportCsv(text);
+  let parsed: ReturnType<typeof parseAutoExportCsv>;
+  try {
+    parsed = isJson ? parseAutoExportJson(text) : parseAutoExportCsv(text);
+  } catch (err) {
+    if (!(err instanceof CsvShapeLimitError)) throw err;
+    annotate({
+      action: { name: "medication.intake.history.import.refused" },
+      meta: { reason: `csv_${err.limit}` },
+    });
+    // Too many rows is the refusal the card already words; a row too wide
+    // to be this export gets the generic one.
+    return apiError(
+      "The file could not be read",
+      422,
+      err.limit === "rows" ? { errorCode: "too_many_rows" } : undefined,
+    );
+  }
   if (parsed.fatal) {
     annotate({
       action: { name: "medication.intake.history.import.refused" },

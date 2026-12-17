@@ -1,7 +1,7 @@
 /**
  * GET /api/daily/digest
  *
- * The read seam for the unified daily-value system (P3). Returns the
+ * The read seam for the unified daily-value system. Returns the
  * `DailyDigest` DTO the Today surface, the daily push, and a future iOS widget
  * all consume — assembled by `loadDailyDigest` from ALREADY-CACHED data (the
  * nightly briefing lifted read-only from `User.insightsCachedTextEncrypted`, the
@@ -19,23 +19,38 @@
  */
 import { apiHandler, requireRecordAuth } from "@/lib/api-handler";
 import { apiSuccess } from "@/lib/api-response";
-import { NO_STORE_BUT_BFCACHE } from "@/lib/http/cache-headers";
 import { loadDailyDigest } from "@/lib/daily/load-digest";
+import { resolveOrigin } from "@/lib/http/origin";
+import { nativeRequestLocale } from "@/lib/i18n/server-locale";
 
 export const dynamic = "force-dynamic";
 
-export const GET = apiHandler(async () => {
+export const GET = apiHandler(async (request: Request) => {
   // The record's Today hero. Same family as the dashboard snapshot and
   // admitted on the same argument: an aggregate over the record's own data,
   // assembled from already-cached values with no provider on the path. The
   // AI parts resolve against the RECORD, so a delegate sees the owner's
   // capabilities, never their own. Re-examine with the snapshot when
   // per-module scope lands; a digest is a summary of several modules at once.
-  const { user } = await requireRecordAuth("read", "record");
+  const { user, authMethod, grantId } = await requireRecordAuth(
+    "read",
+    "record",
+  );
 
-  const digest = await loadDailyDigest(user);
+  // #176 — the app's own language (Accept-Language) words the texts the
+  // server writes itself; a browser's cookie already does that.
+  const locale = nativeRequestLocale(authMethod, request);
+  // The admin question is asked only where it can be answered: a browser
+  // session on the admin's own record (the answers are cookie-only routes).
+  const adminAsks = authMethod === "cookie" && grantId === null;
+  // The Wallet offer only on the reader's own record: a pass is made by the
+  // card's owner, at the origin this request reached.
+  const walletOrigin = grantId === null ? resolveOrigin(request) : null;
+  const digest = await loadDailyDigest(user, new Date(), {
+    ...(locale ? { locale } : {}),
+    adminAsks,
+    walletOrigin,
+  });
 
-  const response = apiSuccess(digest);
-  response.headers.set("Cache-Control", NO_STORE_BUT_BFCACHE);
-  return response;
+  return apiSuccess(digest);
 });

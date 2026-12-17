@@ -17,9 +17,8 @@
  *     entries: [{ index, status, id? }, ...]
  *   }
  *
- * Locked contract — see `.planning/v15-ios-handoff/06-ios-responsibilities.md`
- * §"Cumulative metrics" sibling section for the SyncMode rationale,
- * and `08-locked-contracts.md` §2 for the batch envelope shape.
+ * Locked contract with the iOS client; the batch envelope mirrors the
+ * measurements + workouts batch routes.
  *
  * The route authenticates, meters, caps and parses; the per-entry writes live
  * in `src/lib/mood/bulk-ingest.ts`.
@@ -39,6 +38,7 @@ import {
   sanitiseZodIssues,
 } from "@/lib/api-response";
 import { withIdempotency } from "@/lib/idempotency";
+import { withIngestAdmission } from "@/lib/ingest/admission";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { moodLevelEnum, moodSourceEnum } from "@/lib/validations/mood";
 import { DEFAULT_TIMEZONE } from "@/lib/tz/format";
@@ -154,7 +154,9 @@ const bulkPayloadSchema = z.object({
   entries: z.array(bulkEntrySchema).min(1).max(MAX_ENTRIES_PER_BATCH),
 });
 
-export const POST = apiHandler(withIdempotency<[NextRequest]>(postBulk));
+export const POST = apiHandler(
+  withIngestAdmission(withIdempotency<[NextRequest]>(postBulk)),
+);
 
 async function postBulk(request: NextRequest): Promise<Response> {
   // Metered by this route's own bulk bucket below, not the shared per-account

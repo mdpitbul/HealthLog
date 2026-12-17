@@ -35,6 +35,11 @@ export const PROXY_BYPASS_ROUTES: readonly string[] = [
   "/api/import/apple-health-export",
   "/api/import/health-connect-export",
   "/api/admin/import-apple-health-export",
+  // One activity file (.fit, .fit.gz or a one-member ZIP), 10 MB.
+  "/api/import/fit",
+  // A Gadgetbridge database (512 MB) or a FHIR R4 Bundle (32 MB).
+  "/api/import/gadgetbridge",
+  "/api/import/fhir-bundle",
   // Backup file upload, up to 512 MB raw.
   "/api/admin/backups/upload",
   // Document vault upload, admin-tunable per-file cap.
@@ -60,6 +65,8 @@ export const PROXY_BYPASS_ROUTES: readonly string[] = [
   "/api/mood-entries/bulk",
   "/api/medications/intake/bulk",
   "/api/cycle/day-logs/bulk",
+  // The Android Health Connect sync's batch, 4 MB.
+  "/api/health-connect/batch",
 ];
 
 /** An entry with a `[segment]` matches any one path segment there. */

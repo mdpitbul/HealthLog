@@ -10,6 +10,7 @@
  * to the Prisma `where`; it is never a body field. The `data` object is
  * built field-by-field (no mass assignment); `note` is encrypted at rest.
  */
+import { textContains } from "@/lib/db-like";
 import { NextRequest } from "next/server";
 
 import { prisma } from "@/lib/db";
@@ -34,6 +35,7 @@ import {
 import { toIllnessEpisodeDTO } from "@/lib/illness/dto";
 import { apiListSuccess } from "@/lib/api/list-cap";
 import { listPage } from "@/lib/http/list-query";
+import { enqueueWalletRefresh } from "@/lib/emergency-card/wallet-pass/queues";
 
 export const GET = apiHandler(async (request: NextRequest) => {
   const { user } = await requireRecordAuth("read", "illness");
@@ -76,7 +78,7 @@ export const GET = apiHandler(async (request: NextRequest) => {
               },
             }
           : {}),
-        ...(q ? { label: { contains: q, mode: "insensitive" as const } } : {}),
+        ...(q ? { label: textContains(q) } : {}),
       },
       // `id` breaks ties so offset paging never repeats or drops a row.
       orderBy: [{ onsetAt: order }, { id: order }],
@@ -166,8 +168,8 @@ async function postEpisode(request: NextRequest): Promise<Response> {
       entity_type: "illness_episode",
       entity_id: created.id,
     },
-    meta: { type: created.type, lifecycle: created.lifecycle },
   });
 
+  await enqueueWalletRefresh(user.id);
   return apiSuccess(toIllnessEpisodeDTO(created), 201);
 }

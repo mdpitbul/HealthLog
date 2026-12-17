@@ -161,8 +161,9 @@ function wireMedicationFindFirst(
     where?: Record<string, unknown>;
   }) =>
     Promise.resolve(
+      // Read with `active: true`: every row returned has its switch on.
       args?.where && ("id" in args.where || "name" in args.where)
-        ? [medication]
+        ? [{ active: true, ...medication }]
         : [],
     )) as never);
 }
@@ -409,7 +410,18 @@ describe("Telegram webhook — callback dispatch", () => {
     expect(answerTelegramCallbackQuery).toHaveBeenCalledTimes(1);
     const ackText = vi.mocked(answerTelegramCallbackQuery).mock.calls[0][2];
     expect(ackText).toMatch(/Ramipril/);
-    expect(ackText).toMatch(/1 hour/i);
+    // The answer names the minutes the button carried (an older 1 h button
+    // keeps working), in the same "N min" form the new button uses.
+    expect(ackText).toMatch(/60\u00a0min/);
+  });
+
+  it("'snooze:<medId>:<minutes>' holds the minutes to the setting's range", async () => {
+    await POST(tgRequest(callbackUpdate("snooze:med-1:100000")));
+    const updateArgs = vi.mocked(prisma.medication.update).mock.calls[0][0];
+    const deltaMs =
+      (updateArgs.data as { snoozedUntil: Date }).snoozedUntil.getTime() -
+      Date.now();
+    expect(deltaMs).toBeLessThanOrEqual(240 * 60_000 + 1000);
   });
 
   it("'skip:<medId>' creates an intake event with skipped=true and snoozes through the person's own end of day", async () => {
@@ -532,7 +544,7 @@ describe("Telegram webhook — callback dispatch", () => {
     expect(ids).toContain(555);
     expect(ids).toContain(1234);
     const ackText = vi.mocked(answerTelegramCallbackQuery).mock.calls[0][2];
-    expect(ackText).toMatch(/cancelled/i);
+    expect(ackText).toMatch(/canceled/i);
   });
 });
 
@@ -672,7 +684,7 @@ describe("Telegram webhook — text-message dispatch", () => {
 
   it("/add with exactly one active medication marks it taken without prompting", async () => {
     vi.mocked(prisma.medication.findMany).mockResolvedValueOnce([
-      { id: "med-only", name: "Aspirin", dose: "100mg" },
+      { active: true, id: "med-only", name: "Aspirin", dose: "100mg" },
     ] as never);
     const res = await POST(
       tgRequest({
@@ -692,8 +704,8 @@ describe("Telegram webhook — text-message dispatch", () => {
 
   it("/add with multiple medications sends a keyboard listing them with cancel_add", async () => {
     vi.mocked(prisma.medication.findMany).mockResolvedValueOnce([
-      { id: "med-a", name: "Aspirin", dose: "100mg" },
-      { id: "med-b", name: "Bisoprolol", dose: "5mg" },
+      { active: true, id: "med-a", name: "Aspirin", dose: "100mg" },
+      { active: true, id: "med-b", name: "Bisoprolol", dose: "5mg" },
     ] as never);
 
     const res = await POST(
@@ -747,8 +759,8 @@ describe("Telegram webhook — text-message dispatch", () => {
   it("'taken' (no name) with no clearly matching medication asks for a medication name", async () => {
     // findMany returns 2 → ambiguous → ask
     vi.mocked(prisma.medication.findMany).mockResolvedValueOnce([
-      { id: "med-a", name: "Aspirin" },
-      { id: "med-b", name: "Bisoprolol" },
+      { active: true, id: "med-a", name: "Aspirin" },
+      { active: true, id: "med-b", name: "Bisoprolol" },
     ] as never);
     const res = await POST(
       tgRequest({
@@ -918,7 +930,7 @@ describe("Telegram webhook — slot convergence (v1.16.9)", () => {
     // the next morning. The dose belongs to a day the course covered.
     wireMedicationFindFirst([scheduleRow], [], {
       ...MEDICATION,
-      dose: "5 mg",
+      dose: "5\u00a0mg",
       startsOn: null,
       endsOn: new Date("2026-06-09T00:00:00.000Z"),
       endedAt: null,
@@ -1327,7 +1339,7 @@ describe("POST /api/telegram/webhook on an ended course", () => {
   const DAY_MS = 24 * 60 * 60 * 1000;
   const ENDED = {
     ...MEDICATION,
-    dose: "5 mg",
+    dose: "5\u00a0mg",
     startsOn: new Date(Date.now() - 20 * DAY_MS),
     endsOn: new Date(Date.now() - 3 * DAY_MS),
     endedAt: null,

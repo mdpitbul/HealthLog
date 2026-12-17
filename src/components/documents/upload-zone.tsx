@@ -2,8 +2,11 @@
 
 /**
  * The vault's upload plumbing: the hidden file input the page header's
- * Upload button opens, plus a quota bar that appears only above 80 %
- * usage. There is no standing drop-target card — it took a full band of
+ * Upload button opens, plus the warning block with a bar once the record's
+ * storage use passes 80 % of the quota. Below that the use is one quiet meta
+ * line at the foot of the page (`DocumentStorageFoot`), so "counts against this
+ * record" stays a number a person can read (#1403) without standing between
+ * the header and the documents. There is no standing drop-target card — it took a full band of
  * vertical space on every visit for an affordance the header button and
  * the page-wide drag-and-drop overlay already cover. Dropping a file
  * anywhere on the page is caught by that overlay; the header button opens
@@ -20,9 +23,40 @@ import { Progress } from "@/components/ui/progress";
 import { useTranslations } from "@/lib/i18n/context";
 import type { DocumentUsageDto } from "@/lib/validations/inbound-documents";
 import { formatBytes } from "@/lib/format/bytes";
+import { FileInput } from "@/components/ui/file-picker";
+import { PageFoot } from "@/components/layout/page-foot";
 
 /** Usage fraction above which the quota bar appears. */
 const QUOTA_BAR_THRESHOLD = 0.8;
+
+/**
+ * The quiet storage line for the page foot, or null while the warning block
+ * above the list carries the figure (or the usage has not loaded).
+ */
+export function storageUsedLine(
+  usage: DocumentUsageDto | undefined,
+  t: ReturnType<typeof useTranslations>["t"],
+  locale: string,
+): string | null {
+  if (!usage) return null;
+  const usedFraction =
+    usage.quotaBytes > 0 ? usage.usedBytes / usage.quotaBytes : 0;
+  if (usedFraction >= QUOTA_BAR_THRESHOLD) return null;
+  return t("documents.upload.storageUsed", {
+    used: formatBytes(usage.usedBytes, locale),
+    quota: formatBytes(usage.quotaBytes, locale),
+  });
+}
+
+/** The storage line at the foot of the vault (nothing while the warning shows). */
+export function DocumentStorageFoot({
+  usage,
+}: {
+  usage: DocumentUsageDto | undefined;
+}) {
+  const { t, locale } = useTranslations();
+  return <PageFoot meta={storageUsedLine(usage, t, locale)} />;
+}
 
 export function UploadZone({
   usage,
@@ -48,9 +82,8 @@ export function UploadZone({
 
   return (
     <div data-slot="document-upload-zone">
-      <input
+      <FileInput
         ref={inputRef}
-        type="file"
         multiple
         accept={accept}
         className="sr-only"

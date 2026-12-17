@@ -31,8 +31,11 @@ vi.mock("@/lib/insights/derived/baseline", () => ({
     .mockResolvedValue({ ageYears: null, sex: "MALE", heightCm: 180 }),
 }));
 
+vi.mock("@/lib/rollups/measurement-read", () => ({
+  loadUserSourcePriority: vi.fn(async () => null),
+}));
+
 import {
-  stressDayKey,
   stressExternalId,
   stressMeasuredAt,
   stressProxyFromSdnn,
@@ -50,19 +53,32 @@ function okBaseline(center: number, spread: number) {
   };
 }
 
-function makePrisma(sdnnValues: number[]) {
-  const sdnnRows = sdnnValues.map((value, i) => ({ value, id: `s${i}` }));
-  const findMany = vi.fn().mockResolvedValue(sdnnRows);
+function makePrisma(
+  sdnnValues: number[],
+  bySource: Record<string, number[]> = { APPLE_HEALTH: sdnnValues },
+) {
+  // The day's intra-day SDNN is counted and summed in SQL per source and
+  // device; the fake groups the fixture values the same way.
+  const groupBy = vi.fn().mockResolvedValue(
+    Object.entries(bySource).map(([source, values]) => ({
+      source,
+      deviceType: null,
+      _count: { _all: values.length },
+      _sum: {
+        value: values.length === 0 ? null : values.reduce((s, v) => s + v, 0),
+      },
+    })),
+  );
   const upsert = vi.fn().mockResolvedValue({});
   const findUnique = vi
     .fn()
     .mockResolvedValue({ dateOfBirth: null, gender: "MALE", heightCm: 180 });
   return {
     prisma: {
-      measurement: { findMany, upsert },
+      measurement: { groupBy, upsert },
       user: { findUnique },
     } as unknown as Parameters<typeof persistStressScore>[0],
-    findMany,
+    groupBy,
     upsert,
   };
 }
@@ -75,7 +91,6 @@ describe("stress-score helpers", () => {
   it("scores the PREVIOUS UTC day (cron fires in the small hours)", () => {
     // NOW is 2026-06-02 → the scored day is the just-completed 2026-06-01,
     // whose intra-day SDNN set is complete rather than a few hours old.
-    expect(stressDayKey(NOW)).toBe("2026-06-01");
     expect(stressExternalId(NOW)).toBe(
       `${STRESS_SCORE_EXTERNAL_ID_PREFIX}2026-06-01`,
     );
@@ -132,6 +147,23 @@ describe("persistStressScore", () => {
       unit: "score",
       externalId: "stress:2026-06-01",
     });
+  });
+
+  it("scores the ladder's source when two sources report SDNN for the day", async () => {
+    // WHOOP outranks Apple Health on the default `hrv` ladder. Mixed, the
+    // mean would be 50 and score lower; the picked source alone sits at
+    // baseline and scores no stress.
+    const { prisma, upsert } = makePrisma([], {
+      APPLE_HEALTH: [40, 40, 40, 40],
+      WHOOP: [60, 60, 60, 60],
+    });
+    computeVitalsBaselineMock.mockResolvedValue(okBaseline(60, 10));
+
+    const result = await persistStressScore(prisma, "user-1", NOW);
+
+    expect(result.outcome).toBe("stored");
+    expect(result.score).toBe(0);
+    expect(upsert).toHaveBeenCalledTimes(1);
   });
 
   it("writes NOTHING when there are too few intra-day samples", async () => {

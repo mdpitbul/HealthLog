@@ -40,7 +40,7 @@ import {
   usePractitioners,
   type Practitioner,
 } from "@/hooks/use-practitioners";
-import { VISITS_PATH } from "@/lib/encounters/visit-links";
+import { CARE_VISITS_PATH as VISITS } from "@/lib/encounters/visit-links";
 import { useTranslations } from "@/lib/i18n/context";
 import { PractitionerSheet } from "./practitioner-sheet";
 
@@ -124,7 +124,6 @@ export function PractitionerList({ enabled = true }: { enabled?: boolean }) {
   const addButton = canAddPractitioner ? (
     <Button
       type="button"
-      className="min-h-11"
       data-slot="practitioner-add"
       onClick={() => openSheet("new")}
     >
@@ -137,8 +136,7 @@ export function PractitionerList({ enabled = true }: { enabled?: boolean }) {
     <section className="space-y-4">
       <PageHeader
         title={t("practitioners.title")}
-        description={t("practitioners.description")}
-        backLink={{ href: VISITS_PATH, label: t("encounters.sectionTitle") }}
+        backLink={{ href: VISITS, label: t("encounters.sectionTitle") }}
         actions={addButton}
       />
 
@@ -178,11 +176,6 @@ export function PractitionerList({ enabled = true }: { enabled?: boolean }) {
               ? "practitioners.noMatchTitle"
               : "practitioners.emptyTitle",
           )}
-          description={t(
-            debounced
-              ? "practitioners.noMatchDescription"
-              : "practitioners.emptyDescription",
-          )}
           action={debounced ? undefined : (addButton ?? undefined)}
         />
       ) : (
@@ -211,7 +204,7 @@ export function PractitionerList({ enabled = true }: { enabled?: boolean }) {
                             <p className="text-foreground truncate text-sm">
                               {[row.practice, row.specialty]
                                 .filter(Boolean)
-                                .join(" · ")}
+                                .join(", ")}
                             </p>
                           ) : null}
                           {row.location ? (

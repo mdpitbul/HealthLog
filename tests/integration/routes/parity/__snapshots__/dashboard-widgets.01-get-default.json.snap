@@ -19,10 +19,12 @@
         "ecg_new_recording",
         "tension_window",
         "same_time_baseline",
-        "upcoming_visit"
+        "upcoming_visit",
+        "feature_offer"
       ],
       "hero": "score",
       "todayCardVisible": true,
+      "tilesExpanded": false,
       "widgets": [
         {
           "id": "weight",
@@ -197,6 +199,12 @@
           "visible": false,
           "tileVisible": true,
           "order": 28
+        },
+        {
+          "id": "energyIntake",
+          "visible": false,
+          "tileVisible": false,
+          "order": 29
         }
       ],
       "updatedAt": "<updatedAt>"

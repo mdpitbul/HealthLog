@@ -18,8 +18,17 @@ vi.mock("@/lib/db", () => ({
     measurement: { findFirst: vi.fn(), count: vi.fn() },
     moodEntry: { findFirst: vi.fn(), count: vi.fn() },
     medicationIntakeEvent: { findFirst: vi.fn(), count: vi.fn() },
+    medication: { findFirst: vi.fn(async () => null) },
+    auditLog: { findFirst: vi.fn(async () => null) },
     user: { findUnique: vi.fn(), update: vi.fn() },
   },
+}));
+
+// The measurement counts read the rollup tier and the tombstone index; an
+// empty account holds nothing.
+vi.mock("@/lib/sync/measurement-counts", () => ({
+  countLiveMeasurements: vi.fn(async () => 0),
+  countTombstonedMeasurements: vi.fn(async () => 0),
 }));
 
 vi.mock("@/lib/logging/context", () => ({ annotate: vi.fn() }));

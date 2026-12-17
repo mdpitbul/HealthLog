@@ -28,11 +28,18 @@
  * the session-narrowed id passed by the caller, never a tool argument
  * (REQ-SEC-5). All reads are read-only.
  */
+import { textContains } from "@/lib/db-like";
 import type { MeasurementType } from "@/generated/prisma/client";
 
 import { prisma } from "@/lib/db";
 import { resolveMarkerForRead } from "@/lib/labs/biomarker-resolve";
 import { windowWeighting } from "@/lib/measurements/day-statistic";
+import {
+  HRV_MEASURE_DISPLAY_NAME,
+  isHrvMeasure,
+} from "@/lib/measurements/hrv-measure";
+import { readPrimaryHrvMeasure } from "@/lib/measurements/hrv-measure-read";
+import { countLiveReadings } from "@/lib/rollups/live-counts";
 import { annotate } from "@/lib/logging/context";
 import { isModuleEnabled } from "@/lib/modules/gate";
 import { moduleForMeasurementType } from "@/lib/modules/measurement-scope";
@@ -68,6 +75,7 @@ import {
   levelShiftFloors,
   type DetectLevelShiftOptions,
 } from "@/lib/insights/derived/changepoint";
+import { ownValue } from "@/lib/own-key";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -119,7 +127,7 @@ const WINDOW_DAYS: Record<CoachScopeWindow, number> = {
 // `since = now − N·86400_000ms` (`readBestGranularityRollups`,
 // `measurement-read-wmy.ts`), a raw-instant cutoff with no timezone
 // awareness. The Coach snapshot path (`get_metric_series`) builds its
-// timelines on user-tz day keys (`tzDayKey(userTz)`, the v1.30.3 pattern also
+// timelines on user-tz day keys (`userDayKey(userTz)`, the v1.30.3 pattern also
 // used by `metric-status.ts`'s cache rollover / `bp-in-target.ts`'s same-day
 // pairing); these rich reads (`compare_metric` / `detect_changepoints` /
 // `get_metric_baseline`) do not, so a user far from UTC can see a ±1-day edge
@@ -158,17 +166,6 @@ export interface RichMetric {
   unit: string;
   /** Population reference band, or `null` when no universal band exists. */
   band: { low: number; high: number } | null;
-  /**
-   * v1.30.4 (G4/HRV union) — a secondary `MeasurementType` to read instead of
-   * `measurementType` when the user has ZERO rows of the primary type. HRV is
-   * the only metric that carries one today: Apple Health writes SDNN
-   * (`HEART_RATE_VARIABILITY`); Oura / Polar / WHOOP / Fitbit / Google Health
-   * write nightly RMSSD (`HRV_RMSSD`) only. Mirrors the app's HRV sub-page fallback
-   * (`HealthKitMetricPage`'s `fallbackMeasurementType` prop) so a ring/strap
-   * -only account resolves over MCP the same data it sees in the app instead
-   * of a false `{ present: false }`.
-   */
-  fallbackMeasurementType?: MeasurementType;
 }
 
 /** Headline specialised metrics the status registry does not carry. */
@@ -255,38 +252,28 @@ function fromRegistry(id: string): RichMetric | null {
       ? { low: meta.normalRange.low, high: meta.normalRange.high }
       : null,
   };
-  // v1.30.4 (G4/HRV union) — single choke point every registry-backed
-  // resolution path (alias / exact id / display-name match) flows through,
-  // so the RMSSD fallback attaches uniformly regardless of how the caller
-  // phrased the metric.
-  if (metric.measurementType === "HEART_RATE_VARIABILITY") {
-    return { ...metric, fallbackMeasurementType: "HRV_RMSSD" };
-  }
   return metric;
 }
 
 /**
- * v1.30.4 (G4/HRV union) — swap `metric` to its `fallbackMeasurementType`
- * when the user has zero rows of the primary type but has rows of the
- * fallback. Same primary-then-fallback rule the HRV sub-page applies
- * (`usingFallback = primaryCount === 0 && fallbackCount > 0`); a no-op for
- * every metric that doesn't carry a fallback (i.e. everything but HRV
- * today), and for an HRV account that has SDNN data at all.
+ * v1.30.4 (G4/HRV union) — an HRV metric reads the account's HRV measure:
+ * RMSSD whenever there is any, SDNN only without (`hrv-measure.ts`), the
+ * same measure the app's HRV page, dashboard tile and assessment show, and
+ * named after it. A no-op for every other metric and for an account without
+ * HRV readings.
  */
-async function withHrvFallback(
+async function withHrvMeasure(
   userId: string,
   metric: RichMetric,
 ): Promise<RichMetric> {
-  if (!metric.fallbackMeasurementType) return metric;
-  const primaryCount = await prisma.measurement.count({
-    where: { userId, type: metric.measurementType, deletedAt: null },
-  });
-  if (primaryCount > 0) return metric;
-  const fallbackCount = await prisma.measurement.count({
-    where: { userId, type: metric.fallbackMeasurementType, deletedAt: null },
-  });
-  if (fallbackCount === 0) return metric;
-  return { ...metric, measurementType: metric.fallbackMeasurementType };
+  if (!isHrvMeasure(metric.measurementType)) return metric;
+  const measure = await readPrimaryHrvMeasure(userId);
+  if (!measure || measure === metric.measurementType) return metric;
+  return {
+    ...metric,
+    measurementType: measure,
+    label: HRV_MEASURE_DISPLAY_NAME[measure],
+  };
 }
 
 // ── v1.25 clinical signals (registry-grounded, MCP-owned exposure) ────
@@ -381,7 +368,7 @@ const CLINICAL_ALIASES: Record<string, string> = {
  * `mcp:false` — can never resolve here even though they exist in the registry.
  */
 function resolveClinicalSignal(key: string): RichMetric | null {
-  const aliased = CLINICAL_ALIASES[key];
+  const aliased = ownValue(CLINICAL_ALIASES, key);
   if (aliased) return CLINICAL_SIGNAL_BY_KEY.get(aliased) ?? null;
   const upper = key.toUpperCase();
   if (CLINICAL_SIGNAL_BY_KEY.has(upper)) {
@@ -396,7 +383,7 @@ function resolveClinicalSignal(key: string): RichMetric | null {
   return null;
 }
 
-// ── v1.30 coverage review (G5/C4) — metric-status-only discovery ─────
+// ── v1.30 coverage review — metric-status-only discovery ─────
 //
 // `resolveRichMetric` already resolves any `metric-status-registry` id via an
 // exact-id or display-name match (steps 3–4 above), so `compare_metric` /
@@ -472,7 +459,7 @@ export const MCP_METRIC_STATUS_DISCOVERY: ReadonlyArray<{
 });
 
 /**
- * Presence + approximate sample count for the metric-status-only discovery
+ * Presence + exact reading count (whole history) for the metric-status-only discovery
  * set, in the `list_metrics` inventory-row shape — `tool` fixed to
  * `compare_metric` (a resolver-closed metric with no Coach-snapshot series
  * fetches through `compare_metric` / `get_metric_baseline`, never
@@ -491,20 +478,14 @@ export async function metricStatusDiscoveryRows(userId: string): Promise<
     metric: string;
   }>
 > {
-  // v1.41.2 — live rows only. Without `deletedAt: null` a type whose rows
-  // were all deleted still counted as present, and the grouped count could
-  // not use the live-rows partial index (`measurements_live_covering_idx`),
-  // so it walked every tombstone on the way.
-  const rows = await prisma.measurement.groupBy({
-    by: ["type"],
-    where: {
-      userId,
-      type: { in: MCP_METRIC_STATUS_DISCOVERY.map((s) => s.measurementType) },
-      deletedAt: null,
-    },
-    _count: { _all: true },
-  });
-  const countByType = new Map(rows.map((r) => [r.type, r._count._all]));
+  // Live rows only, counted from the DAY rollup tier where it matches the
+  // record: a grouped count read every row of a dense stress or energy
+  // stream on a call a host makes first and often.
+  const countByType = await countLiveReadings(
+    userId,
+    MCP_METRIC_STATUS_DISCOVERY.map((s) => s.measurementType),
+    null,
+  );
 
   // v1.30.22 — drop a metric whose owning module the account has off (or the
   // operator switched off server-wide). Discovery is the assistant's map of
@@ -607,7 +588,8 @@ export function resolveRichMetric(input: string): RichMetric | null {
   const key = raw.toLowerCase().replace(/[\s-]+/g, "_");
 
   // 1. explicit supplement (weight / pulse / bmi).
-  if (SUPPLEMENT[key]) return SUPPLEMENT[key];
+  const supplement = ownValue(SUPPLEMENT, key);
+  if (supplement) return supplement;
 
   // 1b. v1.25 clinical signals the MCP layer opts in (grip strength, pain NRS,
   // waist circumference, waist-to-height). Registry-grounded; the allowlist is
@@ -617,7 +599,7 @@ export function resolveRichMetric(input: string): RichMetric | null {
   if (clinical) return clinical;
 
   // 2. friendly alias → registry id.
-  const aliased = ALIASES[key];
+  const aliased = ownValue(ALIASES, key);
   if (aliased) return fromRegistry(aliased);
 
   // 3. exact registry id (case-insensitive).
@@ -694,10 +676,10 @@ async function resolveRichMetricForUser(
     return { ok: false, reason: "module_disabled" };
   }
 
-  // The HRV union may swap the metric to its RMSSD fallback. Both types are
-  // owned by `recovery`, but gate the RESULT too so a future fallback pair
-  // that crosses a module boundary cannot smuggle a gated type through.
-  const metric = await withHrvFallback(userId, resolved);
+  // HRV may swap to the account's HRV measure. RMSSD is owned by `recovery`
+  // and SDNN by no module, so gate the RESULT too: a swapped type never
+  // slips past the module that owns it.
+  const metric = await withHrvMeasure(userId, resolved);
   if (metric.measurementType !== resolved.measurementType) {
     const fallbackOwner = moduleForMeasurementType(metric.measurementType);
     if (fallbackOwner && !(await isModuleEnabled(userId, fallbackOwner))) {
@@ -1378,14 +1360,12 @@ export async function getLabHistory(
           userId,
           deletedAt: null,
           OR: [
-            { analyte: { contains: needle, mode: "insensitive" } },
-            {
-              biomarker: { name: { contains: needle, mode: "insensitive" } },
-            },
+            { analyte: textContains(needle) },
+            { biomarker: { name: textContains(needle) } },
             {
               biomarker: {
                 aliases: {
-                  some: { name: { contains: needle, mode: "insensitive" } },
+                  some: { name: textContains(needle) },
                 },
               },
             },

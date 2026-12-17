@@ -1,5 +1,9 @@
 import type { DailyBriefing, DailyBriefingKeyFinding } from "@/lib/ai/schema";
 import { isSurfaceVisible, type SurfaceModuleMap } from "@/lib/modules/surface";
+import {
+  HRV_MEASURE_LABEL_KEY,
+  primaryHrvMeasure,
+} from "@/lib/measurements/hrv-measure";
 
 /**
  * v1.8.5 — derive the Insights overview "Trends" chart set from the
@@ -49,8 +53,6 @@ export interface TrendChartConfig {
    * (the mood chart self-fetches its own aggregate).
    */
   types: string[];
-  /** Recharts stroke colours, positionally matched to `types`. */
-  colors: string[];
   /**
    * Display unit (chart legend / tooltip) for a metric no preference
    * changes. A single-series slot whose type has a display transform
@@ -95,8 +97,9 @@ export interface TrendChartConfig {
  * plottable series), so a finding on that metric is skipped during
  * selection and the next finding fills the slot instead.
  *
- * Colours + units mirror the dedicated sub-pages so a metric looks
- * identical whether the user lands on it here or on `/insights/<slug>`.
+ * Units mirror the dedicated sub-pages. A slot carries no colour: the chart
+ * takes it from the measurement type, so a metric looks identical whether
+ * the user lands on it here or on `/insights/<slug>`.
  */
 export const TREND_CHART_CONFIG: Record<
   DailyBriefingKeyFinding["sourceMetric"],
@@ -106,7 +109,6 @@ export const TREND_CHART_CONFIG: Record<
     metric: "bp",
     kind: "health-chart",
     types: ["BLOOD_PRESSURE_SYS", "BLOOD_PRESSURE_DIA"],
-    colors: ["var(--chart-3)", "var(--chart-4)"],
     unit: "mmHg",
     yAxisUnit: "mmHg",
     titleKey: "charts.bloodPressure",
@@ -118,7 +120,6 @@ export const TREND_CHART_CONFIG: Record<
     metric: "weight",
     kind: "health-chart",
     types: ["WEIGHT"],
-    colors: ["var(--chart-1)"],
     titleKey: "charts.weight",
     captionKey: "insights.trendsRow.caption.weight",
     annotationKey: "weight",
@@ -128,7 +129,6 @@ export const TREND_CHART_CONFIG: Record<
     metric: "pulse",
     kind: "health-chart",
     types: ["PULSE"],
-    colors: ["var(--chart-2)"],
     unit: "bpm",
     yAxisUnit: "bpm",
     titleKey: "charts.pulse",
@@ -139,7 +139,6 @@ export const TREND_CHART_CONFIG: Record<
     metric: "mood",
     kind: "mood",
     types: [],
-    colors: [],
     titleKey: "charts.mood",
     captionKey: "insights.trendsRow.caption.mood",
     annotationKey: "mood",
@@ -149,7 +148,6 @@ export const TREND_CHART_CONFIG: Record<
     metric: "sleep",
     kind: "health-chart",
     types: ["SLEEP_DURATION"],
-    colors: ["var(--chart-4)"],
     unit: "h",
     yAxisUnit: "h",
     titleKey: "charts.sleep",
@@ -160,7 +158,6 @@ export const TREND_CHART_CONFIG: Record<
     metric: "steps",
     kind: "health-chart",
     types: ["ACTIVITY_STEPS"],
-    colors: ["var(--chart-2)"],
     unit: "steps",
     yAxisUnit: "steps",
     titleKey: "charts.steps",
@@ -170,8 +167,9 @@ export const TREND_CHART_CONFIG: Record<
   hrv: {
     metric: "hrv",
     kind: "health-chart",
+    // SDNN as written; a row with presence charts the account's HRV measure
+    // instead (`withHrvMeasure`), never the two as one line.
     types: ["HEART_RATE_VARIABILITY"],
-    colors: ["var(--chart-1)"],
     unit: "ms",
     yAxisUnit: "ms",
     titleKey: "charts.hrv",
@@ -182,7 +180,6 @@ export const TREND_CHART_CONFIG: Record<
     metric: "resting_hr",
     kind: "health-chart",
     types: ["RESTING_HEART_RATE"],
-    colors: ["var(--chart-3)"],
     unit: "bpm",
     yAxisUnit: "bpm",
     titleKey: "charts.restingHeartRate",
@@ -193,7 +190,6 @@ export const TREND_CHART_CONFIG: Record<
     metric: "active_energy",
     kind: "health-chart",
     types: ["ACTIVE_ENERGY_BURNED"],
-    colors: ["var(--chart-5)"],
     unit: "kcal",
     yAxisUnit: "kcal",
     titleKey: "charts.activeEnergy",
@@ -204,7 +200,6 @@ export const TREND_CHART_CONFIG: Record<
     metric: "flights",
     kind: "health-chart",
     types: ["FLIGHTS_CLIMBED"],
-    colors: ["var(--dracula-yellow)"],
     unit: "flights",
     yAxisUnit: "flights",
     titleKey: "charts.flights",
@@ -215,7 +210,6 @@ export const TREND_CHART_CONFIG: Record<
     metric: "distance",
     kind: "health-chart",
     types: ["WALKING_RUNNING_DISTANCE"],
-    colors: ["var(--chart-4)"],
     titleKey: "charts.distance",
     captionKey: "insights.trendsRow.caption.distance",
     detailHref: "/insights/walking-distance",
@@ -224,7 +218,6 @@ export const TREND_CHART_CONFIG: Record<
     metric: "vo2_max",
     kind: "health-chart",
     types: ["VO2_MAX"],
-    colors: ["var(--chart-2)"],
     unit: "mL/kg·min",
     yAxisUnit: "mL/kg·min",
     titleKey: "charts.vo2Max",
@@ -235,7 +228,6 @@ export const TREND_CHART_CONFIG: Record<
     metric: "body_temp",
     kind: "health-chart",
     types: ["BODY_TEMPERATURE"],
-    colors: ["var(--destructive)"],
     titleKey: "charts.bodyTemperature",
     captionKey: "insights.trendsRow.caption.body_temp",
     detailHref: "/insights/body-temperature",
@@ -250,6 +242,10 @@ export const TREND_CHART_CONFIG: Record<
   // score-anatomy page, not a single plottable trend series in this row.
   readiness: null,
   recovery: null,
+  // Glucose reads in the reader's own unit (mg/dL or mmol/L), which this
+  // row's unit transform does not cover; its page draws it in that unit,
+  // and the finding row links there.
+  glucose: null,
 };
 
 /**
@@ -286,6 +282,52 @@ export interface SelectTrendChartsOptions {
   modules?: SurfaceModuleMap | null;
   /** Further metrics to leave out, on top of the module map. */
   hiddenMetrics?: ReadonlyArray<DailyBriefingKeyFinding["sourceMetric"]>;
+  /**
+   * What the record has data for (`/api/insights/presence`). A slot whose
+   * series has nothing is skipped like a switched-off one, so the row never
+   * holds an empty chart. Absent: every slot is eligible.
+   */
+  presence?: TrendPresence | null;
+}
+
+/** The part of `/api/insights/presence` the row reads. */
+export interface TrendPresence {
+  metrics: Readonly<Record<string, { count: number }>>;
+  hasMood: boolean;
+}
+
+/**
+ * Whether a slot's series has data. Mood lives in `MoodEntry`, not in the
+ * measurement summaries, so it reads its own flag; every other slot needs a
+ * reading on at least one of its types.
+ */
+export function hasTrendData(
+  config: TrendChartConfig,
+  presence: TrendPresence,
+): boolean {
+  if (config.kind === "mood") return presence.hasMood;
+  return config.types.some((type) => (presence.metrics[type]?.count ?? 0) > 0);
+}
+
+/**
+ * The HRV slot charts the account's HRV measure (`hrv-measure.ts`: RMSSD
+ * whenever there is any, SDNN only without), titled with that measure.
+ * Without presence it charts SDNN, as the slot always did. Every other slot
+ * is returned as it is.
+ */
+function withHrvMeasure(
+  config: TrendChartConfig,
+  presence: TrendPresence | null | undefined,
+): TrendChartConfig {
+  if (config.metric !== "hrv") return config;
+  const measure =
+    primaryHrvMeasure((type) => (presence?.metrics[type]?.count ?? 0) > 0) ??
+    "HEART_RATE_VARIABILITY";
+  return {
+    ...config,
+    types: [measure],
+    titleKey: HRV_MEASURE_LABEL_KEY[measure],
+  };
 }
 
 function configsFor(
@@ -293,6 +335,7 @@ function configsFor(
   cap: number,
   hidden: ReadonlySet<string>,
   modules: SurfaceModuleMap | null | undefined,
+  presence: TrendPresence | null | undefined,
 ): TrendChartConfig[] {
   const seen = new Set<string>();
   const out: TrendChartConfig[] = [];
@@ -300,8 +343,10 @@ function configsFor(
     if (out.length >= cap) break;
     if (hidden.has(metric)) continue;
     if (!isSurfaceVisible(`trend:${metric}`, modules)) continue; // module off
-    const config = TREND_CHART_CONFIG[metric];
-    if (!config) continue; // metric has no standalone trend chart
+    const slot = TREND_CHART_CONFIG[metric];
+    if (!slot) continue; // metric has no standalone trend chart
+    const config = withHrvMeasure(slot, presence);
+    if (presence && !hasTrendData(config, presence)) continue; // no data
     if (seen.has(config.metric)) continue; // dedupe
     seen.add(config.metric);
     out.push(config);
@@ -316,8 +361,9 @@ function configsFor(
  * emits the most load-bearing finding first). Metrics are deduped on
  * their chart slot and the result is capped. When the briefing is
  * `null`, carries no findings, or every finding maps to a
- * chartless metric, the default BP / weight / mood triple is returned
- * so the row never paints empty.
+ * chartless metric, the default BP / weight / mood triple is returned.
+ * With `presence`, a slot without data is left out on both paths, so the
+ * result can be empty: the row then renders nothing.
  */
 export function selectTrendCharts(
   briefing: DailyBriefing | null | undefined,
@@ -328,7 +374,13 @@ export function selectTrendCharts(
 
   const findingMetrics =
     briefing?.keyFindings?.map((f) => f.sourceMetric) ?? [];
-  const fromBriefing = configsFor(findingMetrics, cap, hidden, options.modules);
+  const fromBriefing = configsFor(
+    findingMetrics,
+    cap,
+    hidden,
+    options.modules,
+    options.presence,
+  );
 
   if (fromBriefing.length > 0) {
     return fromBriefing;
@@ -339,5 +391,6 @@ export function selectTrendCharts(
     cap,
     hidden,
     options.modules,
+    options.presence,
   );
 }

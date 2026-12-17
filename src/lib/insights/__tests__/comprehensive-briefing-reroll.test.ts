@@ -13,7 +13,6 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 const findUnique = vi.fn();
 const userUpdate = vi.fn();
 const resolveProviderChain = vi.fn();
-const resolveProvider = vi.fn();
 const runRawCompletionWithFallback = vi.fn();
 const extractFeatures = vi.fn();
 const invalidateUserInsights = vi.fn();
@@ -63,7 +62,6 @@ vi.mock("@/lib/ai/capabilities/gate", () => ({
 }));
 vi.mock("@/lib/ai/provider", () => ({
   resolveProviderChain: (...a: unknown[]) => resolveProviderChain(...a),
-  resolveProvider: (...a: unknown[]) => resolveProvider(...a),
 }));
 vi.mock("@/lib/ai/provider-runner", () => ({
   AllProvidersFailedError: class extends Error {},
@@ -122,12 +120,22 @@ const FEATURES_HASH = hashInsightSnapshot({
 
 const todayKey = new Date().toISOString().slice(0, 10);
 
+/** A finding row as the card reads it. */
+const FINDING = {
+  tone: "good",
+  headline: "BP steady",
+  detail: "Within target on most readings.",
+  delta: null,
+  sourceWindow: "30d",
+  sourceMetric: "bp",
+};
+
 /** A cached payload carrying a real briefing paragraph + sibling findings. */
 const CACHED = JSON.stringify({
   summary: "stable summary",
   dailyBriefing: {
     paragraph: "Yesterday's phrasing.",
-    keyFindings: [{ headline: "BP steady", tone: "good" }],
+    keyFindings: [FINDING],
   },
 });
 
@@ -136,7 +144,6 @@ beforeEach(() => {
   resolveProviderChain.mockResolvedValue([
     { providerType: "openai", instance: {} },
   ]);
-  resolveProvider.mockResolvedValue({ type: "none" });
   extractFeatures.mockResolvedValue(FEATURES);
   userUpdate.mockResolvedValue({});
 });
@@ -186,9 +193,7 @@ describe("daily-briefing re-roll on unchanged data", () => {
     const data = (write![0] as { data: Record<string, unknown> }).data;
     const stored = JSON.parse(openInsightsCachedText(data) as string);
     expect(stored.dailyBriefing.paragraph).toBe("Today's fresh phrasing.");
-    expect(stored.dailyBriefing.keyFindings).toEqual([
-      { headline: "BP steady", tone: "good" },
-    ]);
+    expect(stored.dailyBriefing.keyFindings).toEqual([FINDING]);
     expect(stored.summary).toBe("stable summary");
     // New text, so a new generation moment.
     expect(Date.parse(stored.briefingGeneratedAt)).toBeGreaterThan(

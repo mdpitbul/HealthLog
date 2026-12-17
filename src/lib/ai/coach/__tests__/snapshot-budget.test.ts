@@ -3,9 +3,24 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 import {
   __resetCoachSnapshotCacheForTests,
   buildCoachSnapshot,
+  degradeToBudget,
 } from "../snapshot";
 import { coachDataClusterEnum } from "@/lib/validations/coach-prefs";
 import { coachScopeSourceSchema } from "../types";
+import type { CoachDataCluster } from "../prefs-constants";
+
+// The per-type measurement read is raw SQL; serve it from the findMany mock.
+vi.mock("@/lib/measurements/newest-per-type", async () =>
+  (
+    await import("@/__tests__/helpers/newest-per-type-mock")
+  ).newestPerTypeMock(),
+);
+
+// The seizure diary block reads the diary through its own server module;
+// its assembly is covered in seizures-snapshot.test.ts.
+vi.mock("../seizures-snapshot", () => ({
+  buildSeizuresSnapshotBlock: vi.fn().mockResolvedValue(null),
+}));
 
 vi.mock("@/lib/db", () => ({
   prisma: {
@@ -72,6 +87,20 @@ vi.mock("@/lib/logging/context", () => ({
   // the active event here; no request context in this unit test → null, so the
   // memoiser falls through to the factory and behaviour is unchanged.
   getEvent: () => null,
+}));
+
+// The energy-balance line is compact by construction; it rides the budget
+// like any other registered block.
+vi.mock("../energy-balance-snapshot", () => ({
+  buildEnergyBalanceSnapshotBlock: vi.fn().mockResolvedValue({
+    windowDays: 14,
+    daysWithBalance: 12,
+    meanIntakeKcal: 2100,
+    meanExpenditureKcal: 2300,
+    meanBalanceKcal: -200,
+    restingEstimatedDays: 0,
+    basis: "recorded intake minus resting and active energy",
+  }),
 }));
 
 vi.mock("./glp1-snapshot", () => ({
@@ -294,8 +323,36 @@ describe("buildCoachSnapshot — budgeting + progressive degradation", () => {
     expect(out.snapshotJson.length).toBeLessThanOrEqual(24_500);
   });
 
+  it("honours a smaller cap a Coach budget sets", async () => {
+    const full = await buildCoachSnapshot("user-1", {
+      sources: ALL_SOURCES,
+      window: "allTime",
+    });
+    const small = await buildCoachSnapshot(
+      "user-1",
+      { sources: ALL_SOURCES, window: "allTime" },
+      { maxChars: 6_000 },
+    );
+    // A cache hit on the default-cap build would hand back the full one.
+    expect(small.snapshotJson.length).toBeLessThan(full.snapshotJson.length);
+    expect(small.snapshotJson.length).toBeLessThanOrEqual(6_500);
+  });
+
+  it("keeps more under a larger cap a Coach budget sets", async () => {
+    const full = await buildCoachSnapshot("user-1", {
+      sources: ALL_SOURCES,
+      window: "allTime",
+    });
+    const large = await buildCoachSnapshot(
+      "user-1",
+      { sources: ALL_SOURCES, window: "allTime" },
+      { maxChars: 120_000 },
+    );
+    expect(large.snapshotJson.length).toBeGreaterThan(full.snapshotJson.length);
+  });
+
   it("fires coach.snapshot.truncated when the cap is exceeded", async () => {
-    await buildCoachSnapshot("user-1", {
+    const out = await buildCoachSnapshot("user-1", {
       sources: ALL_SOURCES,
       window: "allTime",
     });
@@ -305,6 +362,57 @@ describe("buildCoachSnapshot — budgeting + progressive degradation", () => {
     expect(truncated).toBeDefined();
     expect(Array.isArray(truncated?.meta?.droppedClusters)).toBe(true);
     expect(typeof truncated?.meta?.finalChars).toBe("number");
+    // #1817 — `droppedClusters` names every cluster that lost anything; the
+    // two lists beside it split it into blocks kept with less detail and
+    // blocks replaced by the "omitted" marker.
+    const meta = truncated?.meta as Record<string, string[]>;
+    expect(new Set([...meta.trimmedClusters, ...meta.omittedClusters])).toEqual(
+      new Set(meta.droppedClusters),
+    );
+    expect(meta.omittedClusters.length).toBeGreaterThan(0);
+    expect(meta.trimmedClusters.length).toBeGreaterThan(0);
+    // Medication keeps its block, only less detail: trimmed, never omitted.
+    const built = JSON.parse(out.snapshotJson) as Record<
+      string,
+      { omitted?: string }
+    >;
+    expect(built.compliance?.omitted).toBeUndefined();
+    expect(meta.omittedClusters).not.toContain("medication");
+    // Every omitted block in the snapshot is named by its cluster.
+    const omittedKeys = Object.keys(built).filter(
+      (key) => built[key]?.omitted !== undefined,
+    );
+    expect(omittedKeys.length).toBeGreaterThan(0);
+  });
+
+  // The two lists say which happened to a cluster: one whose blocks were
+  // replaced by the marker is omitted and not trimmed, one whose block only
+  // lost detail is trimmed and not omitted.
+  it("names a cluster omitted or trimmed by what happened to its blocks", () => {
+    annotateCalls.length = 0;
+    const filler = "x".repeat(3_000);
+    const snapshot: Record<string, unknown> = {
+      // No detail to shed: both replaced by the marker.
+      audio_env: { values: filler },
+      daylight: { values: filler },
+      // Sheds its daily rows and then fits.
+      walking_speed: { timeline: { recent: filler }, mean: 1.2 },
+    };
+    const clusters = new Map<string, CoachDataCluster>([
+      ["audio_env", "environment"],
+      ["daylight", "environment"],
+      ["walking_speed", "mobility"],
+    ]);
+    degradeToBudget(snapshot, clusters, new Set(), () => undefined, 1_000);
+    expect(snapshot.audio_env).toMatchObject({ omitted: expect.any(String) });
+    expect(snapshot.walking_speed).toEqual({ timeline: {}, mean: 1.2 });
+    const meta = annotateCalls.find(
+      (c) => c.name === "coach.snapshot.truncated",
+    )?.meta as Record<string, string[]>;
+    expect(snapshot.daylight).toMatchObject({ omitted: expect.any(String) });
+    expect(meta.omittedClusters).toEqual(["environment"]);
+    expect(meta.trimmedClusters).toEqual(["mobility"]);
+    expect(meta.droppedClusters.sort()).toEqual(["environment", "mobility"]);
   });
 
   it("fires coach.clusters.resolved with the active set", async () => {
@@ -316,9 +424,50 @@ describe("buildCoachSnapshot — budgeting + progressive degradation", () => {
       (c) => c.name === "coach.clusters.resolved",
     );
     expect(resolved).toBeDefined();
-    expect(Array.isArray(resolved?.meta?.active)).toBe(true);
+    expect(Array.isArray(resolved?.meta?.activeClusters)).toBe(true);
     // multiClusterCap should be on with all 10 clusters active.
     expect(resolved?.meta?.multiClusterCap).toBe(true);
+  });
+
+  // #1817: a wide event keeps one value per meta key. Each block annotated
+  // its own empty source under `cluster` / `source`, so the line named the
+  // one skipped last and read as the cluster the Coach had picked, the same
+  // one for every question.
+  it("names the sources without a block as one list, never as a single cluster", async () => {
+    await buildCoachSnapshot("user-1", {
+      sources: ALL_SOURCES,
+      window: "allTime",
+    });
+    const empty = annotateCalls.filter(
+      (c) => c.name === "coach.cluster.empty_skipped",
+    );
+    expect(empty.length).toBeLessThanOrEqual(1);
+    for (const call of annotateCalls) {
+      expect(call.meta).not.toHaveProperty("cluster");
+      expect(call.meta).not.toHaveProperty("source");
+    }
+    const keys = annotateCalls.flatMap((c) => Object.keys(c.meta ?? {}));
+    // No key two annotations of one build could overwrite each other on.
+    for (const shared of ["blocks", "metrics", "active"]) {
+      expect(keys).not.toContain(shared);
+    }
+  });
+
+  it("lists every admitted source that produced no block", async () => {
+    prismaMock.workout.findMany.mockResolvedValue([]);
+    const out = await buildCoachSnapshot("user-1", {
+      sources: ["workouts", "bp"],
+      window: "last30days",
+    });
+    const built = JSON.parse(out.snapshotJson) as Record<string, unknown>;
+    expect(built.workouts).toBeUndefined();
+    const empty = annotateCalls.find(
+      (c) => c.name === "coach.cluster.empty_skipped",
+    );
+    const sources = empty?.meta?.emptySources as string[];
+    expect(sources).toContain("workouts");
+    expect(sources.includes("bp")).toBe(built.bloodPressure === undefined);
+    expect(empty?.meta?.emptyClusters).toContain("workouts");
   });
 
   it("degrades the lowest-priority clusters first, keeping the clinical core", async () => {
@@ -433,5 +582,32 @@ describe("buildCoachSnapshot — budgeting + progressive degradation", () => {
     expect(
       annotateCalls.find((c) => c.name === "coach.snapshot.truncated"),
     ).toBeUndefined();
+  });
+
+  it("carries the energy-balance line only while active energy is in scope", async () => {
+    const { buildEnergyBalanceSnapshotBlock } =
+      await import("../energy-balance-snapshot");
+    const build = vi.mocked(buildEnergyBalanceSnapshotBlock);
+    build.mockClear();
+    const withEnergy = await buildCoachSnapshot("user-1", {
+      sources: ["weight", "active_energy"],
+      window: "last30days",
+    });
+    expect(
+      (JSON.parse(withEnergy.snapshotJson) as Record<string, unknown>)
+        .energyBalance,
+    ).toMatchObject({ meanBalanceKcal: -200 });
+    expect(build).toHaveBeenCalledTimes(1);
+
+    build.mockClear();
+    const without = await buildCoachSnapshot("user-1", {
+      sources: ["weight"],
+      window: "last30days",
+    });
+    expect(
+      (JSON.parse(without.snapshotJson) as Record<string, unknown>)
+        .energyBalance,
+    ).toBeUndefined();
+    expect(build).not.toHaveBeenCalled();
   });
 });

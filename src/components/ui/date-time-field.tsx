@@ -3,7 +3,7 @@
 import * as React from "react";
 
 import { cn } from "@/lib/utils";
-import { DateField } from "@/components/ui/date-field";
+import { DateField, type DateFieldRange } from "@/components/ui/date-field";
 import { TimeField } from "@/components/ui/time-field";
 
 /**
@@ -41,6 +41,8 @@ export interface DateTimeFieldProps {
   /** Local `yyyy-MM-ddTHH:mm`. */
   max?: string;
   placeholder?: string;
+  /** The calendar's month and year reach, see `DateField`. */
+  range?: DateFieldRange;
   className?: string;
   "aria-label"?: string;
   "aria-describedby"?: string;
@@ -65,6 +67,7 @@ export const DateTimeField = React.forwardRef<
     min,
     max,
     placeholder,
+    range,
     className,
     "aria-label": ariaLabel,
     "aria-describedby": ariaDescribedBy,
@@ -109,18 +112,23 @@ export const DateTimeField = React.forwardRef<
   return (
     <div
       className={cn(
-        // v1.25.10 — stack the date and time halves on a narrow viewport and
-        // only sit them side-by-side from `sm:` up. Stacked, each half takes
-        // the full sheet width, which is what a phone-width sheet can give.
+        // Date and time share one row at every width: stacked, the pair
+        // cost a phone sheet a whole field's height for a five-character
+        // time. The time takes what "23:59" and its clock need, the date
+        // the rest.
         //
-        // The side-by-side row above `sm:` needs `min-w-0` on both halves as
-        // well, and that lives in the field primitives themselves: each field
-        // wraps a text `<input>` whose 20-character intrinsic width was the
-        // field's automatic minimum size, so `date + w-32 time` demanded
-        // ~470 px inside a 400 px dialog body and spilled past the edge on
-        // every add / edit form. `min-w-0` here lets the row itself shrink
-        // inside whatever grid or flex cell hosts it.
-        "flex min-w-0 flex-col gap-2 sm:flex-row sm:items-stretch",
+        // Both halves need `min-w-0`, and that lives in the field primitives
+        // themselves: each field wraps a text `<input>` whose 20-character
+        // intrinsic width was the field's automatic minimum size, so the row
+        // demanded ~470 px inside a 400 px dialog body and spilled past the
+        // edge. `min-w-0` here lets the row itself shrink inside whatever
+        // grid or flex cell hosts it.
+        //
+        // The date keeps a floor wide enough for a whole date beside its
+        // calendar button. In a cell narrower than date and time together
+        // the time wraps under the date instead of squeezing it to a sliver
+        // that could only be set through the calendar (#1214, #1780).
+        "flex min-w-0 flex-wrap items-stretch gap-2",
         className,
       )}
       data-slot="date-time-field"
@@ -144,7 +152,8 @@ export const DateTimeField = React.forwardRef<
         min={min ? splitDate(min) : undefined}
         max={max ? splitDate(max) : undefined}
         placeholder={placeholder}
-        className="min-w-0 flex-1"
+        range={range}
+        className="min-w-40 flex-1"
         aria-label={ariaLabel}
         aria-describedby={ariaDescribedBy}
         aria-invalid={ariaInvalid}
@@ -155,7 +164,9 @@ export const DateTimeField = React.forwardRef<
         onChange={(tm) => commitParts(dateStr, tm)}
         onBlur={onBlur}
         disabled={disabled}
-        className="w-full shrink-0 sm:w-32"
+        // Wide enough for "12:00 AM" beside the clock at the 16 px touch
+        // size; 14 px under a desktop pointer needs a little less.
+        className="w-36 shrink-0 md:pointer-fine:w-32"
         aria-label={ariaLabel}
         aria-required={ariaRequired}
       />

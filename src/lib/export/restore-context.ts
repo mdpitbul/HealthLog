@@ -63,6 +63,8 @@ export const RESTORE_CLEARED_KEYS = [
   "cycleDayLogs",
   "cycleProfile",
   "labResults",
+  "labResultImportKeys",
+  "fhirImportedResources",
   "biomarkers",
   "nutrientDays",
   "illnessEpisodes",
@@ -81,6 +83,7 @@ export const RESTORE_CLEARED_KEYS = [
   "healthScoreRecords",
   "onboardingRecords",
   "practitioners",
+  "treatmentSeries",
   "encounters",
   "encounterLinks",
   "vaccinations",
@@ -105,6 +108,10 @@ export const RESTORE_CLEARED_KEYS = [
   "ecgRecordings",
   "symptomDefinitions",
   "lifeEvents",
+  "seizureTypes",
+  "seizureEvents",
+  "imagingExams",
+  "mealEntries",
 ] as const;
 
 export type RestoreClearedKey = (typeof RESTORE_CLEARED_KEYS)[number];
@@ -114,6 +121,12 @@ export type RestoreCleared = Record<RestoreClearedKey, number>;
 export interface PendingEfficacyTarget {
   medicationId: string;
   target: BackupPayload["medications"][number]["efficacyTargets"][number];
+}
+
+/** The live slot one restored intake event occupies. */
+export interface RestoredIntakeSlot {
+  medicationId: string;
+  scheduledFor: Date;
 }
 
 /**
@@ -133,6 +146,20 @@ export interface RestoreLinks {
    * portable file's `ref`) to the id it got here.
    */
   medicationIdBySourceId: Map<string, string>;
+  /**
+   * Medications: a custom category key the file carries to the key it got
+   * here, only for a key the restore had to re-mint (held by another account
+   * on this instance). The account settings step reads it so the list
+   * layout's category order follows the restored categories.
+   */
+  medicationCategoryKeyBySourceKey: Map<string, string>;
+  /**
+   * Intake events: a portable file's intake `ref` to the slot the restored
+   * row occupies. The row gets a fresh id the restore never sees (the rows
+   * go in with one `createMany`), and the live slot is unique, so a seizure
+   * rescue dose naming the intake finds the row through it.
+   */
+  intakeSlotBySourceId: Map<string, RestoredIntakeSlot>;
   /** Medications: targets written once the markers exist (labs step). */
   pendingEfficacyTargets: PendingEfficacyTarget[];
   /** Labs: marker name to the id it got. */
@@ -145,6 +172,12 @@ export interface RestoreLinks {
   labResultIdBySourceId: Map<string, string>;
   /** Illness: the episode ids the file carries, all of which are written. */
   episodeIds: Set<string>;
+  /**
+   * Workouts: the key each Apple Health export workout of the file was
+   * stored under to the key it got (`collapseExportWorkoutCopies`), so a
+   * personal record naming a collapsed copy follows the kept row.
+   */
+  workoutKeyByLegacyKey: Map<string, string>;
 }
 
 /**
@@ -169,6 +202,12 @@ export interface RestoreOutputs {
   /** Whether the fold repair marker was taken away and must be queued. */
   foldRepairReset: boolean;
   accountSettings: AccountSettingsRestoreResult;
+  /**
+   * The slots where the file held a second take the slot rule merged away
+   * (`slot-merge.ts`); their derived supplement days are refreshed after the
+   * commit.
+   */
+  mergedDoseSlots: { medicationId: string; scheduledFor: Date }[];
 }
 
 export interface RestoreContext {
@@ -200,12 +239,15 @@ export function emptyRestoreLinks(): RestoreLinks {
     writtenReferencedMeasurementIds: new Set(),
     restoredMedicationIds: new Set(),
     medicationIdBySourceId: new Map(),
+    medicationCategoryKeyBySourceKey: new Map(),
+    intakeSlotBySourceId: new Map(),
     pendingEfficacyTargets: [],
     biomarkerByName: new Map(),
     restoredBiomarkerIds: new Set(),
     restoredLabResultIds: new Set(),
     labResultIdBySourceId: new Map(),
     episodeIds: new Set(),
+    workoutKeyByLegacyKey: new Map(),
   };
 }
 

@@ -33,6 +33,7 @@ import {
 
 import { GET as getMe } from "@/app/api/auth/me/route";
 import * as profile from "@/app/api/user/profile/route";
+import * as nutrientTargets from "@/app/api/nutrients/targets/route";
 import * as diabetes from "@/app/api/auth/me/diabetes/route";
 import * as autoAiRead from "@/app/api/auth/me/documents-auto-ai-read/route";
 import * as labsOcr from "@/app/api/auth/me/labs-local-ocr/route";
@@ -41,12 +42,15 @@ import * as centralCodex from "@/app/api/auth/me/use-central-codex/route";
 import * as disableCoach from "@/app/api/auth/me/disable-coach/route";
 import * as unitPreference from "@/app/api/auth/me/unit-preference/route";
 import * as glucoseUnit from "@/app/api/auth/me/glucose-unit/route";
+import * as medicineRegistry from "@/app/api/auth/me/medicine-registry/route";
+import * as showNavCounts from "@/app/api/auth/me/show-nav-counts/route";
 import * as injectionSites from "@/app/api/auth/me/injection-site-prefs/route";
 import * as modules from "@/app/api/auth/me/modules/route";
 import * as healthScore from "@/app/api/auth/me/health-score-config/route";
 import * as sourcePriority from "@/app/api/auth/me/source-priority/route";
 import * as notificationPrefs from "@/app/api/auth/me/notification-prefs/route";
 import * as reportSelection from "@/app/api/auth/me/report-selection/route";
+import * as reportSchedule from "@/app/api/settings/report-schedule/route";
 import * as coachPrefs from "@/app/api/auth/me/coach-prefs/route";
 import { PUT as putAiUsage } from "@/app/api/auth/me/ai-usage/route";
 import { POST as dismissPasskeyNudge } from "@/app/api/auth/me/passkey-nudge/dismiss/route";
@@ -55,6 +59,7 @@ import { POST as uploadAvatar } from "@/app/api/user/avatar/route";
 import { GET as getAvatar } from "@/app/api/user/avatar/[id]/route";
 import * as aiProvider from "@/app/api/user/ai-provider/route";
 import * as providerChain from "@/app/api/insights/provider-chain/route";
+import * as providerChains from "@/app/api/insights/provider-chains/route";
 import * as insightsSettings from "@/app/api/insights/settings/route";
 import { POST as completeOnboarding } from "@/app/api/onboarding/complete/route";
 import { POST as onboardingTour } from "@/app/api/onboarding/tour/route";
@@ -228,6 +233,8 @@ function entries(user: Pick<User, "id">): Entry[] {
         "fullName",
         "insurerName",
         "insuranceNumberEncrypted",
+        "insuranceNumberCountry",
+        "insuranceGroupNumber",
         "insurerIkNumber",
         "locale",
         "timezone",
@@ -246,7 +253,10 @@ function entries(user: Pick<User, "id">): Entry[] {
           displayName: "Kit Person",
           fullName: "Kit Example Person",
           insurerName: "Example Insurer",
-          insuranceNumber: "A123456780",
+          // A US member ID, kept as entered, with the plan's group number.
+          insuranceNumber: "W123-456789",
+          insuranceNumberCountry: "US",
+          insuranceGroupNumber: "GRP 0042",
           insurerIkNumber: "123456789",
           locale: "en",
           timezone: "America/New_York",
@@ -271,6 +281,8 @@ function entries(user: Pick<User, "id">): Entry[] {
             fullName: d.fullName,
             insurerName: d.insurerName,
             insuranceNumber: d.insuranceNumber,
+            insuranceNumberCountry: d.insuranceNumberCountry,
+            insuranceGroupNumber: d.insuranceGroupNumber,
             insurerIkNumber: d.insurerIkNumber,
             locale: d.locale,
             timezone: d.timezone,
@@ -287,7 +299,9 @@ function entries(user: Pick<User, "id">): Entry[] {
         displayName: "Kit Person",
         fullName: "Kit Example Person",
         insurerName: "Example Insurer",
-        insuranceNumber: "A123456780",
+        insuranceNumber: "W123-456789",
+        insuranceNumberCountry: "US",
+        insuranceGroupNumber: "GRP 0042",
         insurerIkNumber: "123456789",
         locale: "en",
         timezone: "America/New_York",
@@ -301,6 +315,8 @@ function entries(user: Pick<User, "id">): Entry[] {
           gender: at(me, "gender"),
           displayName: at(me, "displayName"),
           insuranceNumber: at(me, "insuranceNumber"),
+          insuranceNumberCountry: at(me, "insuranceNumberCountry"),
+          insuranceGroupNumber: at(me, "insuranceGroupNumber"),
           timezone: at(me, "timezone"),
           timeFormat: at(me, "timeFormat"),
           dateFormat: at(me, "dateFormat"),
@@ -309,7 +325,9 @@ function entries(user: Pick<User, "id">): Entry[] {
           heightCm: 182,
           gender: "FEMALE",
           displayName: "Kit Person",
-          insuranceNumber: "A123456780",
+          insuranceNumber: "W123-456789",
+          insuranceNumberCountry: "US",
+          insuranceGroupNumber: "GRP 0042",
           timezone: "America/New_York",
           timeFormat: "H12",
           dateFormat: "YMD",
@@ -428,6 +446,33 @@ function entries(user: Pick<User, "id">): Entry[] {
       me: { pick: (me) => at(me, "glucoseUnit"), expected: "mmol/L" },
     },
     {
+      // #1430 — published on /me, which is also its read.
+      columns: ["medicineRegistry"],
+      write: {
+        handler: medicineRegistry.PATCH,
+        method: "PATCH",
+        route: "/api/auth/me/medicine-registry",
+        body: { medicineRegistry: "BE" },
+      },
+      read: get(getMe, "/api/auth/me", "medicineRegistry"),
+      expected: "BE",
+      me: { pick: (me) => at(me, "medicineRegistry"), expected: "BE" },
+    },
+    {
+      // #1113 — published on /me, which is also its read. Written off, the
+      // value that differs from the default.
+      columns: ["showNavCounts"],
+      write: {
+        handler: showNavCounts.PATCH,
+        method: "PATCH",
+        route: "/api/auth/me/show-nav-counts",
+        body: { showNavCounts: false },
+      },
+      read: get(getMe, "/api/auth/me", "showNavCounts"),
+      expected: false,
+      me: { pick: (me) => at(me, "showNavCounts"), expected: false },
+    },
+    {
       columns: ["globalExcludedInjectionSites"],
       write: {
         handler: injectionSites.PATCH,
@@ -449,11 +494,38 @@ function entries(user: Pick<User, "id">): Entry[] {
         handler: modules.PATCH,
         method: "PATCH",
         route: "/api/auth/me/modules",
-        body: { mood: false },
+        // Nutrients on as well: the nutrient-target entry below is behind it.
+        body: { mood: false, nutrients: true },
       },
       read: get(modules.GET, "/api/auth/me/modules", "modules.mood"),
       expected: false,
       me: { pick: (me) => at(me, "modules.mood"), expected: false },
+    },
+    {
+      columns: ["nutrientTargetsJson"],
+      write: {
+        handler: nutrientTargets.PATCH,
+        method: "PATCH",
+        route: "/api/nutrients/targets",
+        body: {
+          targets: {
+            protein: { value: 120, direction: "target" },
+            sugar: { value: 40, direction: "limit" },
+          },
+        },
+      },
+      read: {
+        call: {
+          handler: nutrientTargets.GET,
+          method: "GET",
+          route: "/api/nutrients/targets",
+        },
+        pick: (res) => [
+          at(res.data, "targets.protein.value"),
+          at(res.data, "targets.sugar.direction"),
+        ],
+      },
+      expected: [120, "limit"],
     },
     {
       columns: ["healthScoreConfigJson"],
@@ -551,6 +623,21 @@ function entries(user: Pick<User, "id">): Entry[] {
       me: { pick: (me) => at(me, "reportSelection.leaves") },
     },
     {
+      columns: ["reportScheduleJson"],
+      write: {
+        handler: reportSchedule.PUT,
+        method: "PUT",
+        route: "/api/settings/report-schedule",
+        body: { cadence: "QUARTERLY", window: "LAST_365_DAYS" },
+      },
+      read: get(
+        reportSchedule.GET,
+        "/api/settings/report-schedule",
+        "schedule.cadence",
+      ),
+      expected: "QUARTERLY",
+    },
+    {
       columns: ["coachPrefsJson", "insightsExcludeMetrics"],
       write: {
         handler: coachPrefs.PUT,
@@ -630,10 +717,38 @@ function entries(user: Pick<User, "id">): Entry[] {
       me: { pick: (me) => at(me, "avatarUrl") },
     },
     {
+      columns: ["aiCoachBudgets"],
+      write: {
+        handler: aiProvider.PATCH,
+        method: "PATCH",
+        route: "/api/user/ai-provider",
+        body: { localCoachBudget: { snapshotChars: 6000 } },
+      },
+      read: get(
+        aiProvider.GET,
+        "/api/user/ai-provider",
+        "localCoachBudget.snapshotChars",
+      ),
+      expected: 6000,
+    },
+    // #1417 — Local's model is its own: saved from the Local card first, it
+    // survives the OpenAI card being saved after it.
+    {
+      columns: ["aiLocalModel"],
+      write: {
+        handler: aiProvider.PATCH,
+        method: "PATCH",
+        route: "/api/user/ai-provider",
+        body: { provider: "LOCAL", model: "llama3.1:8b" },
+      },
+      read: get(aiProvider.GET, "/api/user/ai-provider", "localModel"),
+      expected: "llama3.1:8b",
+    },
+    {
       columns: [
         "aiProvider",
         "aiModel",
-        "aiBaseUrl",
+        "aiLocalBaseUrl",
         "aiCompatBaseUrl",
         "aiCompatModel",
         "aiResponseTimeoutSeconds",
@@ -643,8 +758,8 @@ function entries(user: Pick<User, "id">): Entry[] {
         method: "PATCH",
         route: "/api/user/ai-provider",
         body: {
-          provider: "LOCAL",
-          model: "llama3.1:8b",
+          provider: "OPENAI",
+          model: "gpt-4o",
           baseUrl: "https://ollama.example.com",
           compatBaseUrl: "https://gateway.example.com/v1",
           compatModel: "gpt-4o-mini",
@@ -661,15 +776,17 @@ function entries(user: Pick<User, "id">): Entry[] {
           provider: at(res.data, "provider"),
           model: at(res.data, "model"),
           baseUrl: at(res.data, "baseUrl"),
+          localModel: at(res.data, "localModel"),
           compatBaseUrl: at(res.data, "compatBaseUrl"),
           compatModel: at(res.data, "compatModel"),
           responseTimeoutSeconds: at(res.data, "responseTimeoutSeconds"),
         }),
       },
       expected: {
-        provider: "LOCAL",
-        model: "llama3.1:8b",
+        provider: "OPENAI",
+        model: "gpt-4o",
         baseUrl: "https://ollama.example.com",
+        localModel: "llama3.1:8b",
         compatBaseUrl: "https://gateway.example.com/v1",
         compatModel: "gpt-4o-mini",
         responseTimeoutSeconds: 120,
@@ -708,6 +825,42 @@ function entries(user: Pick<User, "id">): Entry[] {
         ["anthropic", true],
         ["openai", false],
       ],
+    },
+    {
+      columns: ["aiNamedChains"],
+      write: {
+        handler: providerChains.PUT,
+        method: "PUT",
+        route: "/api/insights/provider-chains",
+        body: {
+          chains: [
+            { id: "docs", name: "Stays home", entries: ["local"] },
+            { id: "cloud", name: "Cloud", entries: ["anthropic", "openai"] },
+          ],
+          defaultChainId: "cloud",
+          attachments: { documentAi: "docs", labsOcr: "docs" },
+        },
+      },
+      read: {
+        call: {
+          handler: providerChains.GET,
+          method: "GET",
+          route: "/api/insights/provider-chains",
+        },
+        pick: (res) => ({
+          chains: at(res.data, "chains"),
+          defaultChainId: at(res.data, "defaultChainId"),
+          attachments: at(res.data, "attachments"),
+        }),
+      },
+      expected: {
+        chains: [
+          { id: "docs", name: "Stays home", entries: ["local"] },
+          { id: "cloud", name: "Cloud", entries: ["anthropic", "openai"] },
+        ],
+        defaultChainId: "cloud",
+        attachments: { documentAi: "docs", labsOcr: "docs" },
+      },
     },
     {
       columns: ["insightsPrivacyMode"],

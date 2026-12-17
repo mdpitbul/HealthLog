@@ -1,7 +1,7 @@
 /**
  * Per-(user, integration) sync-status bookkeeping.
  *
- * v1.4.15 Phase B2 introduces three responsibilities for every sync attempt:
+ * v1.4.15 introduces three responsibilities for every sync attempt:
  *
  *   1. Record success / failure timestamps so Settings → Integrations
  *      can show "last sync 23 minutes ago" instead of guessing from
@@ -51,21 +51,18 @@ import {
 export type IntegrationKey =
   | "withings"
   | "whoop"
-  | "fitbit"
-  // v1.17.0 — Nightscout glucose (F1) + Polar / Oura OAuth (F4).
   | "nightscout"
   | "polar"
   | "oura"
-  // v1.27.0 — Google Health (Fitbit + Pixel Watch + Fitbit Air) via the
-  // successor Google Health API. Separate connection from the classic
-  // `fitbit` transport, which sunsets Sept 2026.
+  // Google Health (Fitbit devices), the successor of the Fitbit Web API.
   | "google-health"
-  // v1.28.x — Strava OAuth workout source.
   | "strava"
   // v1.43 — Dawarich movement context (daily values, nightly).
   | "dawarich"
   // Garmin Personal API (a pasted key, hourly poll).
-  | "garmin";
+  | "garmin"
+  // The Health Connect export fetched from a WebDAV folder (remote-fetch.ts).
+  | "health-connect-remote";
 
 /**
  * Failure kinds carried into `recordSyncFailure`.
@@ -84,7 +81,7 @@ export type IntegrationKey =
  *                          integration stops attempting until the user
  *                          / operator reconnects.
  *
- * v1.4.42 W6 extended this union from `transient | reauth_required` to
+ * v1.4.42 extended this union from `transient | reauth_required` to
  * the three-state taxonomy above; the state-mapping function turns
  * `persistent` into `error_transient` for now (a Withings 293 still
  * lets the next sync run), but the audit detail carries the explicit
@@ -157,7 +154,7 @@ export function isSyncFailureRecorded(err: unknown): boolean {
 /**
  * Recognised IntegrationStatus states.
  *
- * `parked` (v1.4.43 W14) is set when an integration's persistent
+ * `parked` is set when an integration's persistent
  * failure streak has exceeded `PARK_PERSISTENT_FAILURE_AFTER_MS` (24h
  * by default). A parked integration STOPS RETRYING — the next
  * scheduled sync skips, and the Settings UI surfaces a "Paused —
@@ -292,7 +289,7 @@ export interface IntegrationStatusSnapshot {
   lastAttemptAt: string | null;
   lastError: string | null;
   /** v1.4.43 — per-kind bucketed counters; `null` for rows
-   *  that have never recorded a write yet. v1.4.47 W1 — sole source
+   *  that have never recorded a write yet. v1.4.47 — sole source
    *  of truth now that the legacy `consecutiveFailures` column is
    *  gone. */
   consecutiveFailuresByKind: ConsecutiveFailuresByKind | null;
@@ -1276,7 +1273,6 @@ export interface AlertInput {
 const INTEGRATION_LABELS: Record<IntegrationKey, string> = {
   withings: "Withings",
   whoop: "WHOOP",
-  fitbit: "Fitbit",
   nightscout: "Nightscout",
   polar: "Polar",
   oura: "Oura",
@@ -1284,6 +1280,7 @@ const INTEGRATION_LABELS: Record<IntegrationKey, string> = {
   strava: "Strava",
   dawarich: "Dawarich",
   garmin: "Garmin",
+  "health-connect-remote": "Health Connect folder",
 };
 
 const FAILURE_KIND_COPY: Record<
@@ -1432,11 +1429,11 @@ export async function dispatchAdminSystemAlert(input: {
       metadata: {
         ...payload.metadata,
         // Tap target: an admin whose own sync fails fixes it in their own
-        // integration settings; anyone else's shows on the admin page.
+        // integration settings; anyone else's fails jobs on System status.
         url:
           admin.id === input.subjectUserId
             ? "/settings/integrations"
-            : "/admin/integrations",
+            : "/admin/system-status",
       },
     });
     outcome.dispatched ||= adminOutcome.dispatched;

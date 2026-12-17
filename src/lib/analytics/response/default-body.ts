@@ -20,7 +20,11 @@ import { readBpInTargetBlock } from "./bp-in-target";
 import { readCorrelationBlock } from "./correlations";
 import { readGlucoseBlocks } from "./glucose";
 import { readHealthScoreBlock } from "./health-score";
+import { getServerTranslator } from "@/lib/i18n/server-translator";
+import { scoreShortLabel } from "@/lib/scores/registry";
 import { computeSleepStageBreakdown } from "./sleep-stages";
+import { roundTo } from "@/lib/stats/central";
+import { bmiOf } from "@/lib/analytics/classifications";
 
 export type AnalyticsBody = Awaited<ReturnType<typeof buildAnalyticsResponse>>;
 
@@ -121,8 +125,7 @@ export async function buildAnalyticsResponse(
   // BMI calculation
   let bmi: number | null = null;
   if (user.heightCm && results.WEIGHT?.latest) {
-    const heightM = user.heightCm / 100;
-    bmi = Math.round((results.WEIGHT.latest / (heightM * heightM)) * 10) / 10;
+    bmi = roundTo(bmiOf(results.WEIGHT.latest, user.heightCm), 1);
   }
 
   const bp = await readBpInTargetBlock(user, coverage, userTz);
@@ -140,8 +143,6 @@ export async function buildAnalyticsResponse(
     userTz,
     clinicalBpTargets: bp.clinicalBpTargets,
     bpEnvelope: bp.bpEnvelope,
-    bpEnvelopePriorWeek: bp.bpEnvelopePriorWeek,
-    bpEnvelopePriorTwoWeeks: bp.bpEnvelopePriorTwoWeeks,
   });
   const glucoseByContextOut = glucoseEnabled ? glucoseByContext : null;
   const glucoseClinicalOut = glucoseEnabled ? glucoseClinical : null;
@@ -160,7 +161,17 @@ export async function buildAnalyticsResponse(
     glucoseByContext: glucoseByContextOut,
     glucoseClinical: glucoseClinicalOut,
     correlations: correlationsWithPatterns,
-    healthScore,
+    // The score's short name for a tile rides the report; the body's cache
+    // cell is per locale, so it is worded in the reader's language.
+    healthScore: healthScore
+      ? {
+          ...healthScore,
+          shortLabel: scoreShortLabel(
+            "HEALTH_SCORE",
+            getServerTranslator(locale).t,
+          ),
+        }
+      : healthScore,
     sleepStages,
     // The latest night's source-discrepancy annotation, computed
     // inside the slim slice's per-night post-pass. Additive: the dashboard

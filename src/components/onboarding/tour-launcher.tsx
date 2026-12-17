@@ -29,7 +29,7 @@
  *      races with an in-flight `/api/auth/me` refetch, the cached
  *      response could re-open the tour. The localStorage guard
  *      blocks that for the rest of the session.
- *   5. v1.4.47 W5 — make the tour "the second-visit thing". The
+ *   5. v1.4.47 — make the tour "the second-visit thing". The
  *      welcome carousel runs immediately after the wizard; piling
  *      the tour on top of that consumes ~90 s of forced onboarding
  *      before the user gets to touch the dashboard. The tour now
@@ -39,6 +39,7 @@
  *      finished onboarding.
  */
 
+import dynamic from "next/dynamic";
 import { usePathname } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -47,7 +48,12 @@ import { useAuth } from "@/hooks/use-auth";
 import { useNavModules } from "@/hooks/use-nav-modules";
 import { apiPost } from "@/lib/api/api-fetch";
 import { queryKeys } from "@/lib/query-keys";
-import { OnboardingTour } from "./tour";
+// The tour opens once in an account's life, so its ~800 lines stay out of the
+// shell every page ships: the chunk loads when the launcher decides to show it.
+const OnboardingTour = dynamic(
+  () => import("./tour").then((m) => m.OnboardingTour),
+  { ssr: false },
+);
 
 const POST_WIZARD_GRACE_MS = 1500;
 
@@ -109,19 +115,6 @@ export function shouldAutoLaunchTour(args: {
   return args.nowMs - completedMs >= TOUR_AUTOLAUNCH_DELAY_MS;
 }
 
-/**
- * v1.18.0 — whether the achievements tour stop should be included.
- * Reads the per-user module map with the standard client default-on
- * convention (`modules?.achievements !== false`): only an explicit
- * `false` drops the stop. Pure + exported so the rule is unit-pinned
- * without rendering the launcher.
- */
-export function tourIncludesAchievements(
-  modules: Partial<Record<string, boolean>> | undefined,
-): boolean {
-  return modules?.achievements !== false;
-}
-
 // v1.4.15 — sessionStorage keys are now scoped by user id so an
 // admin impersonating a second user does not inherit the first user's
 // "tour dismissed for this session" state. The previous global keys
@@ -156,8 +149,8 @@ export function tourReferrerKey(userId: string): string {
  * for `inputsReady` first).
  */
 /**
- * v1.18.6 — write the wizard-return marker. Called from the wizard's
- * `DoneScreen` on mount so the launcher knows the user JUST finished
+ * v1.18.6 — write the wizard-return marker. Called when the person
+ * flow finishes so the launcher knows the user JUST finished
  * anamnesis and should get the module tour immediately (sequenced after
  * the post-wizard grace) rather than after the 24 h fallback delay.
  * Per-user keyed so a shared browser keeps each identity's state apart.

@@ -67,8 +67,10 @@ import { intradayProfileBackupSchema } from "@/lib/export/intraday-profile-backu
 import {
   biomarkerBackupSchema,
   biomarkerMergeBackupSchema,
+  labResultImportKeyBackupSchema,
   labResultBackupSchema,
 } from "@/lib/export/labs-backup-schema";
+import { fhirImportedResourceBackupSchema } from "@/lib/export/fhir-import-ledger-backup";
 import { lifeEventBackupSchema } from "@/lib/export/life-events-backup-schema";
 import { measurementSchema } from "@/lib/export/measurements-backup-schema";
 import {
@@ -82,7 +84,10 @@ import {
   hiddenMoodTagSchema,
   moodEntrySchema,
 } from "@/lib/export/mood-backup-schema";
-import { nutrientDaySchema } from "@/lib/export/nutrients-backup-schema";
+import {
+  mealEntryBackupSchema,
+  nutrientDaySchema,
+} from "@/lib/export/nutrients-backup-schema";
 import { onboardingRecordBackupSchema } from "@/lib/export/onboarding-backup-schema";
 import {
   correlationPatternBackupSchema,
@@ -101,6 +106,15 @@ import {
 } from "@/lib/export/sensitive-backup-schema";
 import { symptomDefinitionBackupSchema } from "@/lib/export/symptoms-backup-schema";
 import {
+  seizureEventBackupSchema,
+  seizureSettingsBackupSchema,
+  seizureTypeBackupSchema,
+} from "@/lib/export/seizures-backup-schema";
+import {
+  imagingExamBackupSchema,
+  imagingExamLinkBackupSchema,
+} from "@/lib/export/imaging-backup-schema";
+import {
   customVaccineBackupSchema,
   vaccinationBackupSchema,
   vaccinationLinkBackupSchema,
@@ -109,6 +123,7 @@ import {
   encounterBackupSchema,
   encounterLinkBackupSchema,
   practitionerBackupSchema,
+  treatmentSeriesBackupSchema,
 } from "@/lib/export/visits-backup-schema";
 import { workoutBackupSchema } from "@/lib/export/workouts-backup-schema";
 import {
@@ -167,11 +182,26 @@ export const backupPayloadSchema = z
     biomarkers: z.array(biomarkerBackupSchema).default([]),
     // Defaulted: a file written before v1.43 carries no key.
     biomarkerMerges: z.array(biomarkerMergeBackupSchema).default([]),
+    // The identities of Health Records readings the person deleted.
+    // Defaulted: a file written before the lab import ledger carries no key.
+    labResultImportKeys: z.array(labResultImportKeyBackupSchema).default([]),
+    // The FHIR Bundle import ledger. Defaulted: a file written before 1.49
+    // carries no key.
+    fhirImportedResources: z
+      .array(fhirImportedResourceBackupSchema)
+      .default([]),
     illnessEpisodes: z.array(illnessEpisodeBackupSchema).default([]),
     // Defaulted: a file written before v1.40 carries no key.
     symptomDefinitions: z.array(symptomDefinitionBackupSchema).default([]),
     // Defaulted: a file written before v1.42 carries no key.
     lifeEvents: z.array(lifeEventBackupSchema).default([]),
+    // Defaulted: a file written before v1.48 carries no key.
+    seizureTypes: z.array(seizureTypeBackupSchema).default([]),
+    seizureEvents: z.array(seizureEventBackupSchema).default([]),
+    seizureSettings: seizureSettingsBackupSchema.nullable().default(null),
+    // Defaulted: a file written before v1.50 carries no key.
+    imagingExams: z.array(imagingExamBackupSchema).default([]),
+    imagingExamDocumentLinks: z.array(imagingExamLinkBackupSchema).default([]),
     allergies: z.array(allergyBackupSchema).default([]),
     familyHistory: z.array(familyHistoryBackupSchema).default([]),
     workouts: z.array(workoutBackupSchema).default([]),
@@ -187,6 +217,8 @@ export const backupPayloadSchema = z
     // a file written before the import ledger travelled carries no key.
     documentImportKeys: z.array(documentImportKeyBackupSchema).default([]),
     nutrientDays: z.array(nutrientDaySchema).default([]),
+    // Meal entries (#1116). Defaulted: a file from before v1.50 carries no key.
+    mealEntries: z.array(mealEntryBackupSchema).default([]),
     // Durable self-context and user-defined series. Defaulted so files written
     // before either rode the wire still parse; an account with neither writes
     // `null` / `[]`.
@@ -210,6 +242,8 @@ export const backupPayloadSchema = z
     // before the tables existed carries no key, and an account that has never
     // filed a visit writes [].
     practitioners: z.array(practitionerBackupSchema).default([]),
+    // Treatment series; a file written before them has no key.
+    treatmentSeries: z.array(treatmentSeriesBackupSchema).default([]),
     encounters: z.array(encounterBackupSchema).default([]),
     encounterDocumentLinks: z.array(encounterLinkBackupSchema).default([]),
     encounterLabLinks: z.array(encounterLinkBackupSchema).default([]),

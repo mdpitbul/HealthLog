@@ -27,9 +27,9 @@ import {
 
 import { SettingsCard } from "@/components/settings/settings-card";
 import { SettingsCardHeader } from "@/components/settings/_card-header";
+import { FieldGroup } from "@/components/ui/field-group";
 import { NativeSelect } from "@/components/ui/native-select";
 import { QueryErrorRow } from "@/components/ui/query-error-row";
-import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Segmented } from "@/components/ui/segmented";
 import { Switch } from "@/components/ui/switch";
@@ -82,7 +82,7 @@ export function LabsSettings() {
   const reorderItems: ReorderItem[] = ordered.map((m) => ({
     id: m.id,
     name: m.name,
-    secondary: [labUnitLabel(m.unit, t), m.panel].filter(Boolean).join(" · "),
+    secondary: [labUnitLabel(m.unit, t), m.panel].filter(Boolean).join(", "),
   }));
 
   const manual = prefs.sortDir === "manual";
@@ -99,7 +99,6 @@ export function LabsSettings() {
         <SettingsCardHeader
           icon={LayoutGrid}
           title={t("moduleList.viewHeading")}
-          description={t("moduleList.viewDescription")}
           status={<ModuleViewToggle view={prefs.view} onChange={setView} />}
         />
       </SettingsCard>
@@ -109,10 +108,9 @@ export function LabsSettings() {
         <SettingsCardHeader
           icon={ArrowDownUp}
           title={t("labs.sort.heading")}
-          description={t("labs.sort.hint")}
+          description={manual ? t("labs.sort.hint") : undefined}
         />
-        <div className="space-y-2">
-          <Label htmlFor="labs-sort">{t("labs.sort.label")}</Label>
+        <FieldGroup htmlFor="labs-sort" label={t("labs.sort.label")}>
           <NativeSelect
             id="labs-sort"
             value={prefs.sortDir}
@@ -124,7 +122,7 @@ export function LabsSettings() {
             <option value="alphaDesc">{t("labs.sort.alphaDesc")}</option>
             <option value="manual">{t("labs.sort.manual")}</option>
           </NativeSelect>
-        </div>
+        </FieldGroup>
       </SettingsCard>
 
       <LabsGroupingCard
@@ -186,11 +184,7 @@ function LabsGroupingCard({
   const { t } = useTranslations();
   return (
     <SettingsCard id="labs-groups" className="scroll-mt-28">
-      <SettingsCardHeader
-        icon={FolderTree}
-        title={t("labs.groups.heading")}
-        description={t("labs.groups.description")}
-      />
+      <SettingsCardHeader icon={FolderTree} title={t("labs.groups.heading")} />
       <div className="space-y-2">
         <p className="text-sm font-medium">{t("labs.groups.label")}</p>
         <Segmented
@@ -310,9 +304,6 @@ export function LabsModuleSettings() {
             />
           }
         />
-        {/* "Less accurate — review every value" is safety copy, so it reads
-            foreground in the body rather than muted beside the switch. */}
-        <p className="text-sm">{t("labs.localOcr.detail")}</p>
       </SettingsCard>
 
       {/* Biomarker catalog — define / edit / delete. */}

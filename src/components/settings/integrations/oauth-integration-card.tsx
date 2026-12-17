@@ -2,7 +2,7 @@
 
 /**
  * The controller behind every OAuth integration card: Withings, WHOOP,
- * Fitbit, Google Health, Polar, Oura and Strava.
+ * Google Health, Polar, Oura and Strava.
  *
  * It owns the requests (connect, resume, sync, test, disconnect, the BYO
  * credentials form) and hands `<IntegrationCard>` what the person can do. The
@@ -22,7 +22,6 @@ import {
   BookOpen,
   CircleDot,
   ExternalLink,
-  HeartPulse,
   History,
   KeyRound,
   Link2,
@@ -62,6 +61,7 @@ import { MetricFreshnessList } from "./metric-freshness-list";
 import {
   CallbackMismatchNotice,
   IntegrationCardDescription,
+  IntegrationSetupGuideLink,
   IntegrationRedirectGuide,
   integrationDocsHref,
   type IntegrationDocsProvider,
@@ -70,13 +70,7 @@ import { failureStreakFor, type IntegrationStatusViewModel } from "./shared";
 import { InlineAction } from "@/components/ui/inline-action";
 
 export type OAuthIntegrationKey =
-  | "withings"
-  | "whoop"
-  | "fitbit"
-  | "google-health"
-  | "polar"
-  | "oura"
-  | "strava";
+  "withings" | "whoop" | "google-health" | "polar" | "oura" | "strava";
 
 export interface OAuthIntegrationConfig {
   /** Connection key; also the `/api/<key>/…` route segment. */
@@ -143,20 +137,6 @@ export const OAUTH_INTEGRATIONS: Record<
     testEndpoint: "/api/integrations/whoop/test",
     statusQueryKey: queryKeys.whoop,
   },
-  fitbit: {
-    provider: "fitbit",
-    i18nPrefix: "settings.fitbit",
-    icon: HeartPulse,
-    docs: "fitbit",
-    dataHref: "/insights/sleep",
-    fullSync: true,
-    credentials: "required",
-    secretPlaceholder: true,
-    redirectGuide: true,
-    resumeEndpoint: "/api/integrations/fitbit/resume",
-    testEndpoint: "/api/integrations/fitbit/test",
-    statusQueryKey: queryKeys.fitbit,
-  },
   "google-health": {
     provider: "google-health",
     i18nPrefix: "settings.googleHealth",
@@ -222,10 +202,6 @@ export function OAuthIntegrationCard(props: {
   callbackUrl: IntegrationCallbackUrls[OAuthIntegrationKey];
   icon?: LucideIcon;
   titleAccessory?: ReactNode;
-  /** The provider cannot sync any more (Fitbit after its API turndown). */
-  syncDisabled?: boolean;
-  /** …and cannot be connected either. */
-  connectDisabled?: boolean;
 }) {
   const { config } = props;
   const sync = useStandardSync({
@@ -235,13 +211,7 @@ export function OAuthIntegrationCard(props: {
     fullSyncResult: config.fullSyncResult,
     statusQueryKey: config.statusQueryKey(),
   });
-  return (
-    <OAuthIntegrationCardView
-      {...props}
-      sync={sync}
-      fullSyncDisabled={props.syncDisabled}
-    />
-  );
+  return <OAuthIntegrationCardView {...props} sync={sync} />;
 }
 
 /**
@@ -256,11 +226,9 @@ export function OAuthIntegrationCardView({
   titleAccessory,
   sync,
   syncLabel,
-  syncDisabled,
   fullSyncDisabled,
   syncResults,
   details,
-  connectDisabled,
 }: {
   config: OAuthIntegrationConfig;
   viewModel: IntegrationStatusViewModel | undefined;
@@ -270,14 +238,11 @@ export function OAuthIntegrationCardView({
   sync: ProviderSync;
   /** Overrides the sync item's label (Google Health's "check status"). */
   syncLabel?: string;
-  syncDisabled?: boolean;
   fullSyncDisabled?: boolean;
   /** Replaces the standard sync result line. */
   syncResults?: ReactNode;
   /** Provider extras for the details section. */
   details?: ReactNode;
-  /** Greys out "Connect" whatever the credentials say. */
-  connectDisabled?: boolean;
 }) {
   const { t } = useTranslations();
   const queryClient = useQueryClient();
@@ -287,6 +252,7 @@ export function OAuthIntegrationCardView({
   const [editingCredentials, setEditingCredentials] = useState(false);
 
   const providerName = t(i18nPrefix);
+  const providerArg = { provider: providerName };
   const connected = viewModel?.connected ?? false;
   const configured =
     config.credentials === "required"
@@ -317,16 +283,14 @@ export function OAuthIntegrationCardView({
       invalidateStatus();
       toastWrittenOutcome(
         "success",
-        t("settings.integrationDisconnected", { provider: providerName }),
+        t("settings.integrationDisconnected", providerArg),
       );
     },
-    // The confirmation dialog has closed by now; without this a refused
-    // disconnect left the card connected and said nothing.
+    // The dialog has closed; a refused disconnect must still say so.
     onError: (failure) =>
-      showErrorToast(
-        t("settings.integrationDisconnectFailed", { provider: providerName }),
-        { cause: failure },
-      ),
+      showErrorToast(t("settings.integrationDisconnectFailed", providerArg), {
+        cause: failure,
+      }),
   });
 
   const resume = useMutation({
@@ -349,12 +313,7 @@ export function OAuthIntegrationCardView({
     />
   );
 
-  const description = (
-    <IntegrationCardDescription
-      i18nPrefix={i18nPrefix}
-      provider={config.docs}
-    />
-  );
+  const description = <IntegrationCardDescription i18nPrefix={i18nPrefix} />;
 
   if (!connected) {
     return (
@@ -369,6 +328,7 @@ export function OAuthIntegrationCardView({
         health={null}
         setup={
           <div className="space-y-3">
+            <IntegrationSetupGuideLink provider={config.docs} />
             {config.redirectGuide && !ownCredentials ? (
               <IntegrationRedirectGuide
                 provider={config.docs}
@@ -388,7 +348,7 @@ export function OAuthIntegrationCardView({
               >
                 {config.credentials === "required"
                   ? t(`${i18nPrefix}NoCredentials`)
-                  : t(`${i18nPrefix}Unavailable`)}
+                  : t("settings.integrationCard.notConfigured", providerArg)}
               </p>
             ) : null}
             <CallbackMismatchNotice
@@ -398,19 +358,21 @@ export function OAuthIntegrationCardView({
           </div>
         }
         connectAction={
-          <Button
-            type="button"
-            size="sm"
-            className="min-h-11 w-full sm:min-h-9 sm:w-auto"
-            disabled={!configured || connectDisabled}
-            onClick={connect}
-            data-slot="integration-primary-action"
-            data-action="connect"
-            data-testid={`${provider}-connect`}
-          >
-            <Link2 className="size-3.5" aria-hidden="true" />
-            {t(`${i18nPrefix}Connect`)}
-          </Button>
+          // Without stored credentials there is nothing to connect with; the
+          // setup fold says what is missing, so no greyed-out button.
+          configured ? (
+            <Button
+              type="button"
+              size="sm"
+              onClick={connect}
+              data-slot="integration-primary-action"
+              data-action="connect"
+              data-testid={`${provider}-connect`}
+            >
+              <Link2 className="size-3.5" aria-hidden="true" />
+              {t(`${i18nPrefix}Connect`)}
+            </Button>
+          ) : null
         }
       />
     );
@@ -422,7 +384,7 @@ export function OAuthIntegrationCardView({
       id: "sync",
       label: syncLabel ?? t(`${i18nPrefix}Sync`),
       icon: RefreshCw,
-      disabled: busy || syncDisabled,
+      disabled: busy,
       onSelect: () => sync.run(false),
     },
     ...(config.fullSync

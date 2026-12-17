@@ -157,18 +157,38 @@ describe("<LabBiomarkerDetail>", () => {
     expect(html).toContain('data-testid="insight-status-card-loading"');
   });
 
-  it("renders the rich catalog description for a catalogued marker", () => {
-    // "LDL Cholesterol" resolves to the `ldl` catalog slug (case-insensitive),
-    // so the page shows the per-biomarker explainer, not the generic fallback.
-    expect(html).toContain("low-density lipoprotein");
+  it("keeps the catalog description one tap away beside the title", () => {
+    // "LDL Cholesterol" resolves to the `ldl` catalog slug (case-insensitive);
+    // its explainer sits in the (i) beside the title, not as a subtitle.
+    expect(html).toContain('data-hint="page-header-info"');
     expect(html).not.toContain(
       "A lab biomarker you track. Add readings to follow",
     );
   });
 
-  it("offers the edit + delete controls with hover tooltips", () => {
-    expect(html).toContain('title="Edit"');
-    expect(html).toContain('title="Delete"');
+  it("keeps Edit and Delete in one overflow menu beside the page's button", () => {
+    expect(html).toContain('data-slot="biomarker-more-actions"');
+    // No icon buttons of their own beside it.
+    expect(html).not.toContain('title="Edit"');
+    expect(html).not.toContain('title="Delete"');
+    // "All values" is the latest-values card's link, not a header icon.
+    expect(html).not.toContain('data-slot="lab-show-all-values"');
+  });
+
+  it("lists the latest readings under the chart with a link to all of them", () => {
+    const table = html.slice(html.indexOf('data-slot="lab-latest-values"'));
+    expect(table.match(/data-slot="lab-latest-value"/g)).toHaveLength(3);
+    expect(table).toContain("95");
+    expect(table).toContain('href="/labs/bm-1/values"');
+    expect(table).toContain("All values");
+    // Directly under the chart: before the trend card and the assessment.
+    expect(html.indexOf('data-slot="lab-latest-values"')).toBeLessThan(
+      html.indexOf('data-testid="insight-status-card-loading"'),
+    );
+  });
+
+  it("keeps the alias editor out of the page for an editor", () => {
+    expect(html).not.toContain('data-slot="biomarker-aliases"');
   });
 
   it("drops the standalone adjust-target-range control", () => {

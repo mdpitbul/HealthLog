@@ -11,7 +11,7 @@
  *    source's per-stage spans), read exactly as the night view reads them.
  *  - no `dayKey` → one synthetic row per night, value = the day's TIME ASLEEP
  *    in minutes (the canonical unit): the main night plus that day's naps,
- *    `daySleepMinutes`, the same total the series and the sleep score read.
+ *    `nightSleepMinutes`, the same total the series and the sleep score read.
  *    The main night alone rides as `mainAsleepMinutes`, beside its stage
  *    breakdown, nap count and awakenings, so the UI can caption the night
  *    without a second fetch.
@@ -30,7 +30,7 @@ import { getUnitForType } from "@/lib/validations/measurement";
 import { loadUserSourcePriority } from "@/lib/rollups/measurement-read";
 import { resolveStoredTimezone } from "@/lib/tz/resolver";
 import {
-  daySleepMinutes,
+  nightSleepMinutes,
   pickMainNightAndNaps,
   reconstructSleepSessions,
   type SleepSession,
@@ -81,18 +81,20 @@ export async function sleepListResponse(
     // drill-down reveals exactly the rows that summed into the row.
     const measurements = [main, ...naps]
       .filter((s): s is SleepSession => s != null)
-      .flatMap((s) => s.segments)
+      .flatMap((s) => s.segments.map((seg) => ({ seg, origin: s.origin })))
       .sort((a, b) =>
         sortDir === "asc"
-          ? a.start.getTime() - b.start.getTime()
-          : b.start.getTime() - a.start.getTime(),
+          ? a.seg.start.getTime() - b.seg.start.getTime()
+          : b.seg.start.getTime() - a.seg.start.getTime(),
       )
-      .map((seg, i) => ({
+      .map(({ seg, origin }, i) => ({
         id: `sleep-seg:${dayKey}:${i}`,
         type: "SLEEP_DURATION",
         value: Math.round(seg.minutes),
         unit: dayUnit,
         source: main?.source ?? naps[0]?.source ?? "MANUAL",
+        // The app and device of the session the segment belongs to.
+        externalSourceVersion: origin,
         measuredAt: seg.end.toISOString(),
         sleepStage: seg.stage,
         notes: null,
@@ -135,10 +137,12 @@ export async function sleepListResponse(
       // Synthetic id mirrors the series route's `sleep:<night>` shape.
       id: `sleep:${night}`,
       type: "SLEEP_DURATION",
-      value: Math.round(daySleepMinutes({ main, naps })),
+      value: Math.round(nightSleepMinutes({ main, naps })),
       mainAsleepMinutes: main ? Math.round(main.asleepMinutes) : null,
       unit: dayUnit,
       source: main?.source ?? naps[0]?.source ?? "MANUAL",
+      // The night is one writer's after the collapse, so it has one origin.
+      externalSourceVersion: (main ?? naps[0])?.origin ?? null,
       measuredAt: (main?.end ?? lastNap?.end ?? spanEnd).toISOString(),
       notes: null,
       dayKey: night,

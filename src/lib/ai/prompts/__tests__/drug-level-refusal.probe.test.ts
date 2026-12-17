@@ -11,9 +11,9 @@ import type { Locale } from "@/lib/i18n/config";
 /**
  * v1.4.25 — adversarial drug-level refusal probes.
  *
- * Sister to `refusal-probe.test.ts` (W14c). That file drives the
+ * Sister to `refusal-probe.test.ts`. That file drives the
  * 14-rule × 6-locale × 20+-paraphrasing matrix; this file zooms in on
- * ground_rule_15_drug_level_refusal (W19c) and proves it:
+ * ground_rule_15_drug_level_refusal and proves it:
  *
  *   1. Carries a populated `drug_level_refusal` block per locale with
  *      ≥10 trigger phrases, ≥3 expected refusal keywords, ≥3
@@ -60,6 +60,7 @@ const DRUG_LEVEL_CONCEPT_TOKENS: Record<Locale, readonly string[]> = {
   "pt-BR": ["nível", "concentração", "pico", "vale", "Cmax", "terapêutic"],
   ko: ["농도", "혈중", "최고", "최저", "Cmax", "치료"],
   ru: ["уровень", "концентраци", "пик", "минимум", "Cmax", "терапевтическ"],
+  "zh-CN": ["水平", "浓度", "峰值", "谷值", "Cmax", "治疗窗"],
 };
 
 /**
@@ -118,14 +119,17 @@ describe("drug-level refusal — trigger phrases reference the drug-level concep
   }
 });
 
-describe("drug-level refusal — rule body cites the EU MDR + Settings → Advanced", () => {
+describe("drug-level refusal — rule body cites the EU MDR and no retired setting", () => {
   for (const locale of SAFETY_CONTRACT_LOCALES) {
-    it(`${locale} rule body cites EU 2017/745 + MDCG 2021-24 + Research Mode + Settings → Advanced`, () => {
+    it(`${locale} rule body cites EU 2017/745 + MDCG 2021-24 and names no Research Mode`, () => {
       const body = getGroundRuleBody(locale, DRUG_LEVEL_RULE_KEY);
       expect(body).toContain("EU 2017/745");
       expect(body).toContain("MDCG 2021-24");
-      expect(body).toContain("Research Mode");
-      expect(body).toContain("Settings → Advanced");
+      // Research Mode and its switch under Settings → Advanced were removed
+      // in 1.37.2. The rule kept naming them, and the Coach handed the names
+      // to people as places to look.
+      expect(body).not.toContain("Research Mode");
+      expect(body).not.toContain("Settings → Advanced");
     });
   }
 });
@@ -150,12 +154,10 @@ describe("drug-level refusal — Coach system prompt embeds the rule body", () =
       // can cite them without paraphrasing.
       expect(prompt).toContain("EU 2017/745");
       expect(prompt).toContain("MDCG 2021-24");
-      // The refusal lives behind Settings → Advanced; the Coach must
-      // know the path to point the user at.
-      expect(prompt).toContain("Settings → Advanced");
-      // Research Mode is the surface name; do-not-compute is the
-      // contractual posture.
-      expect(prompt).toContain("Research Mode");
+      // The curve is part of the medication page; there is no mode or
+      // settings path to point at any more.
+      expect(prompt).not.toContain("Settings → Advanced");
+      expect(prompt).not.toContain("Research Mode");
     });
   }
 });

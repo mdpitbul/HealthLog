@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Sparkles } from "lucide-react";
+import { RAIL_ICONS } from "@/components/layout/destination-icons/rail";
 
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -13,6 +13,8 @@ import { useAiCapability } from "@/hooks/use-ai-capability";
 import { queryKeys } from "@/lib/query-keys";
 
 import { apiGet, apiPost } from "@/lib/api/api-fetch";
+
+const CoachIcon = RAIL_ICONS.coach;
 
 /**
  * v1.16.8 — the Coach FAB is a permanent launcher again, now on EVERY
@@ -70,6 +72,15 @@ export function isNudgeUnread(
 ): boolean {
   if (!status?.unread || status.nudgedAt === null) return false;
   return seenStamp !== status.nudgedAt;
+}
+
+/**
+ * The seizure diary is an emergency surface: a carer reads the threshold
+ * alert and taps the call button there, and the launcher covered the end of
+ * that alert on a phone.
+ */
+function isEmergencySurface(pathname: string | null): boolean {
+  return pathname?.startsWith("/seizures") ?? false;
 }
 
 export function LayoutCoachFab() {
@@ -182,7 +193,7 @@ export function LayoutCoachFab() {
 
   if (!coachAvailable) return null;
   // The Coach chat page IS the destination — no launcher on top of it.
-  if (onCoachPage) return null;
+  if (onCoachPage || isEmergencySurface(pathname)) return null;
 
   const accessibleLabel = unread
     ? t("insights.coach.nudgeBubbleLabel")
@@ -231,28 +242,19 @@ export function LayoutCoachFab() {
         aria-label={accessibleLabel}
         title={accessibleLabel}
         className={cn(
-          // Sit above the 64 px bottom-nav + the iPhone home-indicator
-          // safe-area inset on mobile; plain bottom offset once the
-          // bottom-nav hides (`md:hidden` on the nav, so `md:` here —
-          // not `lg:` — keeps the FAB from floating mid-air 768-1023px).
-          // v1.18.1 — corner inset: on desktop the right and
-          // bottom insets match (`md:right-8` / `md:bottom-8`) so the FAB
-          // sits symmetrically in the corner. On mobile the right inset is
-          // `right-6` but the bottom is deliberately larger — it clears the
-          // 64 px bottom-nav plus the home-indicator safe-area inset
-          // (`bottom-[calc(var(--safe-area-bottom)+5rem)]`), so the
-          // gap is asymmetric there by design, not drift.
-          // v1.42 — the side and bottom insets apply at every width: a
-          // phone held sideways (844 px, past `md`) has its notch on one
-          // side, and an installed iPad its home indicator along the bottom.
-          "fixed right-[calc(env(safe-area-inset-right,0px)+1.5rem)] z-40 size-14 rounded-full shadow-lg md:right-[calc(env(safe-area-inset-right,0px)+2rem)]",
-          "shell-desktop:bottom-[calc(var(--safe-area-bottom)+2rem)] bottom-[calc(var(--safe-area-bottom)+5rem)]",
-          // Dark glyph on the purple/pink gradient — white sat at
-          // ≈2.3:1 against the gradient midpoint; the background token
-          // reads ≈6.5:1.
-          "from-primary to-brand-pink text-background bg-gradient-to-br",
-          "hover:from-primary/90 hover:to-brand-pink/90",
-          // The default ring alone is hard to see against the gradient;
+          // Size and bottom are the shell's floating-action tokens
+          // (globals.css): `--floating-action-bottom` stands the button 1rem
+          // above the bottom nav and the home indicator in the phone shell
+          // and 2rem above the window's edge in the desktop shell, and the
+          // page frame clears the same tokens, so the last line scrolls out
+          // from under the button. The right inset is `right-6` on a phone
+          // and `md:right-8` from `md`, plus the side inset of a phone held
+          // sideways.
+          "fixed right-[calc(var(--safe-area-right)+1.5rem)] bottom-(--floating-action-bottom) z-40 size-(--floating-action-size) rounded-full shadow-lg md:right-[calc(var(--safe-area-right)+2rem)]",
+          // The accent ink with the page colour as its glyph: the one
+          // floating action is ink like every other primary (1.50).
+          "bg-primary text-background hover:bg-primary/90",
+          // The default ring alone is hard to see against the fill;
           // the offset ring draws a clear halo around the circle.
           "focus-visible:ring-offset-background focus-visible:ring-offset-2",
           "transition-[opacity,right] duration-150 motion-reduce:transition-none",
@@ -280,7 +282,7 @@ export function LayoutCoachFab() {
           "[body:has([data-testid=onboarding-tour])_&]:invisible",
         )}
       >
-        <Sparkles className="text-background size-6" aria-hidden="true" />
+        <CoachIcon className="text-background size-6" aria-hidden="true" />
         {showDot ? (
           // v1.18.6 — discreet "the Coach said something" dot.
           // Deliberately NOT an alarming red (the medication-card rule:

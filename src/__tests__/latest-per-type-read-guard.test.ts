@@ -46,7 +46,7 @@ const SLICE_BUILDER_CALL = /\bcomputeSummariesSlice\s*\(/;
 
 /** Grouped presence reads that ask something the per-type probe cannot. */
 const GROUPBY_ALLOWED: Record<string, string> = {
-  "lib/measurements/import-apple-health-export.ts":
+  "lib/measurements/import-apple-health-export-writer.ts":
     "Which types hold a MANUAL reading: a source-filtered presence the per-type probe does not take.",
   "lib/jobs/insight-pregenerate.ts":
     "Which types exist at all, with no type list to drive a per-type probe; a nightly job, not a request path.",
@@ -134,9 +134,11 @@ describe("latest-per-type reads", () => {
     const grouped = files.filter((file) =>
       /\.measurement\s*\.\s*groupBy\s*\(/.test(readSourceText(join(SRC, file))),
     );
-    // The tree groups measurements in a dozen places; finding none means
-    // the walk read the wrong tree.
-    expect(grouped.length).toBeGreaterThanOrEqual(8);
+    // The tree groups measurements in several places; finding none means
+    // the walk read the wrong tree. Six since the dense-stream counts (MCP
+    // discovery, doctor report, feature cache, status gate) moved to capped
+    // descents and the rollup tier.
+    expect(grouped.length).toBeGreaterThanOrEqual(6);
     const offenders = files
       .filter((file) => !(file in GROUPBY_ALLOWED))
       .flatMap((file) =>

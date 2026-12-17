@@ -1,5 +1,6 @@
 "use client";
 
+import { formatDurationMinutes } from "@/lib/i18n/duration";
 import Link from "next/link";
 import { useState } from "react";
 import {
@@ -12,6 +13,7 @@ import {
   FlaskConical,
   Flag,
   Footprints,
+  Utensils,
   PauseCircle,
   Pill,
   ShieldAlert,
@@ -20,6 +22,7 @@ import {
   Stethoscope,
   Syringe,
   Thermometer,
+  Zap,
   type LucideIcon,
 } from "lucide-react";
 
@@ -41,7 +44,8 @@ import {
 } from "@/components/timeline/label-keys";
 import { resolveIntlLocale } from "@/lib/format-locale";
 import { useFormatters, useTranslations } from "@/lib/i18n/context";
-import { metricPageHref } from "@/lib/insights/metric-page";
+import { metricHref, webHref } from "@/lib/links/hrefs";
+import { formatDose } from "@/lib/medications/format-dose";
 import { MOOD_LABEL_KEYS } from "@/lib/mood/labels";
 import { cn } from "@/lib/utils";
 
@@ -64,6 +68,11 @@ import {
 import { cycleRunningLine } from "./day-cycle-line";
 import { DayGkiTile } from "./day-gki-tile";
 import { useDayValueFormat } from "./use-day-value-format";
+import {
+  mealMeta,
+  mealTitle,
+  parseMealEventMeta,
+} from "@/components/insights/nutrients/meal-format";
 
 /**
  * The sections of one day: the value the person came from, what ran through
@@ -75,8 +84,7 @@ import { useDayValueFormat } from "./use-day-value-format";
  */
 
 /** Section label, ui-standards.md §5. */
-export const DAY_SECTION_LABEL =
-  "text-muted-foreground text-xs font-medium tracking-wide uppercase";
+export const DAY_SECTION_LABEL = "text-muted-foreground text-xs font-medium";
 
 /* ─── Focus ───────────────────────────────────────────────────────────── */
 
@@ -213,6 +221,8 @@ export function dayTitle(kind: string, title: string, t: Translate): string {
       return t("day.event.illnessBegan", { label: title });
     case "illnessResolved":
       return t("day.event.illnessResolved", { label: title });
+    case "seizure":
+      return title || t("day.seizure");
     case "mood": {
       const key = MOOD_LABEL_KEYS[title];
       return key ? t(key) : t("nav.mood");
@@ -265,6 +275,19 @@ export function dayMeta(
     }
     case "symptom":
       return t("symptoms.intensityPill", { value: meta });
+    case "seizure": {
+      // `<certainty> <count>`: a suspected one says so, a logged run its count.
+      const [certainty, countText] = meta.split(" ");
+      const count = Number(countText);
+      return (
+        [
+          certainty === "SUSPECTED" ? t("seizures.certainty.SUSPECTED") : null,
+          count > 1 ? t("day.seizureCount", { count }) : null,
+        ]
+          .filter(Boolean)
+          .join(", ") || null
+      );
+    }
     case "allergyOnset": {
       const key = keyOf(ALLERGY_SEVERITY_KEY, meta);
       return key ? t(key) : null;
@@ -287,6 +310,25 @@ export function dayMeta(
     default:
       return meta;
   }
+}
+
+/**
+ * "2 h 10 min after Metformin", "40 min before Metformin", "at the time of
+ * Metformin": where a symptom sits against the day's dose, as a distance in
+ * time and never as a cause.
+ */
+export function doseOffsetText(
+  offset: { title: string; minutes: number },
+  t: Translate,
+): string {
+  if (offset.minutes === 0) {
+    return t("day.doseOffset.atDose", { name: offset.title });
+  }
+  const duration = formatDurationMinutes(Math.abs(offset.minutes), t);
+  return t(
+    offset.minutes > 0 ? "day.doseOffset.after" : "day.doseOffset.before",
+    { duration, name: offset.title },
+  );
 }
 
 /** Running kinds whose `sub` is a dose and reads as part of the name. */
@@ -322,7 +364,9 @@ export function DayRunning({
           const cycleLine = cycleRunningLine(item, t);
           const title = dayTitle(item.kind, item.title, t);
           const doseInName = item.sub !== null && DOSE_SUB_KINDS.has(item.kind);
-          const name = doseInName ? `${title} ${item.sub}` : title;
+          const name = doseInName
+            ? `${title} ${formatDose(item.sub, t, locale)}`
+            : title;
           const chip =
             cycleLine === null && item.sub !== null && !doseInName
               ? dayMeta(item.kind, item.sub, t)
@@ -375,7 +419,7 @@ export function DayRunning({
             <li key={`${item.kind}-${item.id}`}>
               {item.href ? (
                 <Link
-                  href={item.href}
+                  href={webHref(item.href)}
                   data-slot="day-running-item"
                   className="hover:bg-muted/60 focus-visible:ring-ring/50 -mx-2 flex min-h-11 items-center gap-3 rounded-md px-2 py-1.5 transition-colors focus-visible:ring-[3px] focus-visible:outline-none"
                 >
@@ -443,7 +487,7 @@ function ValueTile({
   const lead = tile.values[0];
   // Like a score tile, a value tile leads to its metric's page; a kind
   // without a page of its own stays a plain tile.
-  const href = metricPageHref(tile.key);
+  const href = metricHref(tile.key);
   const body = (
     <>
       <span className="text-muted-foreground truncate text-xs">
@@ -579,6 +623,7 @@ const EVENT_ICON: Record<DayEventKind, LucideIcon> = {
   illnessResolved: Thermometer,
   illnessDayLog: Thermometer,
   symptom: Activity,
+  seizure: Zap,
   allergyOnset: ShieldAlert,
   labResult: FlaskConical,
   visit: Stethoscope,
@@ -591,6 +636,7 @@ const EVENT_ICON: Record<DayEventKind, LucideIcon> = {
   workout: Footprints,
   cycleDayLog: CalendarHeart,
   lifeEvent: Flag,
+  meal: Utensils,
 };
 
 /**
@@ -601,7 +647,7 @@ const EVENT_ICON: Record<DayEventKind, LucideIcon> = {
 const DOSE_META_EVENT_KINDS: ReadonlySet<DayEventKind> = new Set(["intake"]);
 
 export function DayEvents({ events }: { events: readonly DayEvent[] }) {
-  const { t } = useTranslations();
+  const { t, locale } = useTranslations();
   const fmt = useFormatters();
   if (events.length === 0) return null;
   return (
@@ -612,10 +658,17 @@ export function DayEvents({ events }: { events: readonly DayEvent[] }) {
           const Icon = EVENT_ICON[event.kind];
           const doseInName =
             !!event.meta && DOSE_META_EVENT_KINDS.has(event.kind);
-          const title = dayTitle(event.kind, event.title, t);
-          const name = doseInName ? `${title} ${event.meta}` : title;
-          const meta =
-            event.meta && !doseInName
+          const meal =
+            event.kind === "meal" ? parseMealEventMeta(event.meta ?? "") : null;
+          const title = meal
+            ? mealTitle(event.title, meal.type, t)
+            : dayTitle(event.kind, event.title, t);
+          const name = doseInName
+            ? `${title} ${formatDose(event.meta, t, locale)}`
+            : title;
+          const meta = meal
+            ? mealMeta({ named: !!event.title.trim(), ...meal }, t, fmt.integer)
+            : event.meta && !doseInName
               ? dayMeta(event.kind, event.meta, t, event.title)
               : null;
           return (
@@ -645,7 +698,7 @@ export function DayEvents({ events }: { events: readonly DayEvent[] }) {
                   // The whole row is the target; the title carries the link
                   // so the document chips below stay their own targets.
                   <Link
-                    href={event.href}
+                    href={webHref(event.href)}
                     data-slot="day-event-link"
                     className="focus-visible:ring-ring/50 block text-sm leading-5 font-medium after:absolute after:inset-0 after:rounded-md after:content-[''] focus-visible:outline-none focus-visible:after:ring-[3px] focus-visible:after:ring-inherit"
                   >
@@ -656,6 +709,14 @@ export function DayEvents({ events }: { events: readonly DayEvent[] }) {
                 )}
                 {meta ? (
                   <p className="text-muted-foreground mt-0.5 text-xs">{meta}</p>
+                ) : null}
+                {event.doseOffset ? (
+                  <p
+                    className="text-muted-foreground mt-0.5 text-xs"
+                    data-slot="day-event-dose-offset"
+                  >
+                    {doseOffsetText(event.doseOffset, t)}
+                  </p>
                 ) : null}
                 {event.note ? (
                   // The person's own words: content, never muted.

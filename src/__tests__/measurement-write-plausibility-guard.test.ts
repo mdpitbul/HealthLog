@@ -58,10 +58,14 @@ const WRITERS: Record<string, Disposition> = {
   // ── Provider sync writers, gated ──────────────────────────────────────
   "lib/withings/sync.ts": { kind: "gate" },
   "lib/withings/sync-activity.ts": { kind: "gate" },
-  "lib/fitbit/sync-core.ts": { kind: "gate" },
   "lib/google-health/sync-core.ts": { kind: "gate" },
   "lib/nightscout/sync.ts": { kind: "gate" },
   "lib/oura/sync-heart-rate.ts": { kind: "gate" },
+  // The Health Connect write path, shared by the export import and the live
+  // sync. Provider-fed, so it gates like the others: a refused reading is
+  // tallied by type and edge on the log line, which is how a skip says what
+  // it was. Day totals also pass the gated reconcile seam.
+  "lib/import/health-connect/sink.ts": { kind: "gate" },
   // The shared identity seam. Polar, Oura, WHOOP, the Withings sleep leg,
   // the Apple export importer and the batch endpoint all write through it,
   // so the gate here is what makes a new provider fail closed.
@@ -86,11 +90,10 @@ const WRITERS: Record<string, Disposition> = {
   },
   "lib/mcp/writes.ts": { kind: "validator" },
   "lib/measurements/create-from-telegram.ts": { kind: "validator" },
-  "lib/measurements/import-apple-health-export.ts": { kind: "validator" },
-  // v1.42 — the Health Connect export import. Spot rows go through the bulk
-  // insert after `validateMeasurementRange`; day totals through the gated
-  // reconcile seam.
-  "lib/import/health-connect/import.ts": { kind: "validator" },
+  "lib/measurements/import-apple-health-export-writer.ts": {
+    kind: "validator",
+  },
+  "lib/import/file-import/write-measurements.ts": { kind: "validator" },
   "lib/import/csv-write.ts": {
     kind: "upstream",
     validatedIn: "lib/import/csv-measurements.ts",
@@ -101,9 +104,9 @@ const WRITERS: Record<string, Disposition> = {
     kind: "literal",
     why: "an ECG row carries value 1 — the file's own constant, never a provider number",
   },
-  "app/api/mental-health/assessments/route.ts": {
+  "lib/mental-health/score-projection.ts": {
     kind: "literal",
-    why: "the questionnaire score is summed from Zod-bounded item answers",
+    why: "the screener total: summed from Zod-bounded item answers by the questionnaire POST, or an Apple Health score checked against the instrument's 0 to maxScore band (and its answers) before it is written",
   },
   "lib/insights/score-row.ts": {
     kind: "literal",
@@ -206,7 +209,7 @@ describe("every measurement writer declares how it meets the plausibility domain
   it("sees a writer that only calls the bulk insert", () => {
     // The importer has no Prisma measurement write left; if the bulk-insert
     // matcher stopped matching, it would drop out of the sweep silently.
-    const importer = "lib/measurements/import-apple-health-export.ts";
+    const importer = "lib/measurements/import-apple-health-export-writer.ts";
     expect(MEASUREMENT_WRITE.test(read(importer))).toBe(false);
     expect(discoveredWriters()).toContain(importer);
   });

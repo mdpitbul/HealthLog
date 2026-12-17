@@ -6,6 +6,7 @@
  * markers show and in what order (flat, or under their categories); these
  * render one marker each.
  */
+import { createContext, useContext } from "react";
 import Link from "next/link";
 import { ChevronRight } from "lucide-react";
 
@@ -18,6 +19,7 @@ import { formatReferenceRange } from "@/lib/labs/reference-range";
 import { cn } from "@/lib/utils";
 
 import { LabConvertedNote } from "./lab-converted-note";
+import { labDetailHref } from "./lab-list-filters";
 import { LabReferenceRangeBar } from "./lab-reference-range-bar";
 import { LabTrendSparkline } from "./lab-trend-sparkline";
 import { ReferenceRangeBadge } from "./reference-range-badge";
@@ -104,7 +106,6 @@ const MOBILE_CELL = {
   trend:
     "max-lg:col-start-2 max-lg:row-start-2 max-lg:justify-self-end max-lg:empty:hidden",
   end: "max-lg:col-start-3 max-lg:row-start-1",
-  notLinked: "max-lg:col-span-full max-lg:row-start-3",
 } as const;
 
 /**
@@ -148,11 +149,17 @@ function TrendCell({ row }: { row: MarkerRow }) {
   );
 }
 
+/**
+ * The list's effective filters, serialised, which every detail link carries
+ * so the detail's back link restores them. Empty outside a filtered list.
+ */
+export const LabListSearchContext = createContext("");
+
 /** One marker as a row of the compact table. */
 export function LabListRow({ row }: { row: MarkerRow }) {
-  const { t } = useTranslations();
   const labNumber = useLabNumber();
   const labDate = useLabDate();
+  const listSearch = useContext(LabListSearchContext);
   const inner = (
     <div className={cn("min-w-0 flex-1", MOBILE_CELL.reading)}>
       <div className="flex flex-wrap items-baseline gap-x-2 text-sm">
@@ -182,7 +189,7 @@ export function LabListRow({ row }: { row: MarkerRow }) {
   if (row.biomarkerId) {
     return (
       <Link
-        href={`/labs/${row.biomarkerId}`}
+        href={labDetailHref(row.biomarkerId, listSearch)}
         className={cn(ROW_CLASS, "hover:bg-muted/40 transition-colors")}
       >
         {inner}
@@ -209,14 +216,6 @@ export function LabListRow({ row }: { row: MarkerRow }) {
       <RangeBadgeCell status={row.latest.rangeStatus} />
       <LabRangeBarSlot reading={row.latest} />
       <TrendCell row={row} />
-      <span
-        className={cn(
-          "text-muted-foreground shrink-0 text-xs italic",
-          MOBILE_CELL.notLinked,
-        )}
-      >
-        {t("labs.notLinkedYet")}
-      </span>
     </div>
   );
 }
@@ -240,6 +239,7 @@ export function LabCard({
   const { t } = useTranslations();
   const labNumber = useLabNumber();
   const labDate = useLabDate();
+  const listSearch = useContext(LabListSearchContext);
   const latest = row.latest;
   return (
     <li className="contents">
@@ -249,7 +249,11 @@ export function LabCard({
           dose=""
           categoryLabel={underCategory ? row.unit : (row.panel ?? row.unit)}
           nameChip={<ReferenceRangeBadge status={latest.rangeStatus} compact />}
-          href={row.biomarkerId ? `/labs/${row.biomarkerId}` : undefined}
+          href={
+            row.biomarkerId
+              ? labDetailHref(row.biomarkerId, listSearch)
+              : undefined
+          }
           linkLabel={row.analyte}
         />
         <CardContent>
@@ -291,13 +295,6 @@ export function LabCard({
               referenceHigh={latest.referenceHigh}
             />
           </div>
-          {/* Un-linked marker: the header renders no link, so name the reason
-              rather than leaving a card that silently does nothing on tap. */}
-          {!row.biomarkerId ? (
-            <p className="text-muted-foreground text-xs italic">
-              {t("labs.notLinkedYet")}
-            </p>
-          ) : null}
         </CardContent>
       </Card>
     </li>

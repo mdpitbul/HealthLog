@@ -53,6 +53,12 @@ const INVENTORY: Readonly<Record<string, Poll>> = {
     shape: "standing",
     cadence: "120 s, DASHBOARD_REFETCH_INTERVAL_MS",
   },
+  "lib/queries/use-daily-morning.ts": {
+    sites: 1,
+    shape: "standing",
+    cadence:
+      "120 s, DASHBOARD_REFETCH_INTERVAL_MS; the score row moves with the digest it is shown beside",
+  },
   "components/settings/notification-status-card.tsx": {
     sites: 1,
     shape: "standing",
@@ -80,6 +86,16 @@ const INVENTORY: Readonly<Record<string, Poll>> = {
     cadence: "2 s until the job reports a terminal status",
   },
   "components/settings/import-panel/health-connect-import-card.tsx": {
+    sites: 1,
+    shape: "until-done",
+    cadence: "2 s until the job reports a terminal status",
+  },
+  "components/settings/import-panel/fit-import-card.tsx": {
+    sites: 1,
+    shape: "until-done",
+    cadence: "2 s until the job reports a terminal status",
+  },
+  "components/settings/import-panel/record-file-import-card.tsx": {
     sites: 1,
     shape: "until-done",
     cadence: "2 s until the job reports a terminal status",
@@ -134,7 +150,7 @@ const INVENTORY: Readonly<Record<string, Poll>> = {
     sites: 1,
     shape: "bounded",
     cadence:
-      "25 s, nextAdvisorPollInterval, attempts from the response timeout so the warm can land (advisor); 10 while settling",
+      "25 s, nextAdvisorPollInterval, attempts from the response timeout so the warm can land (advisor); while settling, what is left of the regenerate's own bound, at least 10",
   },
 };
 

@@ -4,7 +4,8 @@
  *   GET  /api/symptoms/definitions — the record's own symptom list with a
  *        30-day summary per symptom. `?includeHidden=true` adds hidden ones.
  *   POST /api/symptoms/definitions — define one (`{ label, icon? }`). At most
- *        eight active definitions; the label is encrypted at rest.
+ *        `MAX_ACTIVE_SYMPTOM_DEFINITIONS` active ones the person named; the
+ *        label is encrypted at rest.
  *
  * Rides the illness module: an account (or instance) with it off answers 403
  * `illness.disabled` even to a valid Bearer token. The label is the person's
@@ -23,6 +24,9 @@ import { auditLog } from "@/lib/auth/audit";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { requireIllnessEnabled } from "@/lib/illness/gate";
 import {
+  countCappedSymptomDefinitions,
+  lockSymptomDefinitions,
+  nextSymptomDefinitionSortOrder,
   encryptSymptomText,
   listSymptomDefinitions,
   symptomDefinitionCreateSchema,
@@ -53,7 +57,7 @@ export const GET = apiHandler(async (request: NextRequest) => {
 /**
  * Wrapped in `withIdempotency`: the label is ciphertext under a fresh IV, so
  * no unique index can catch a replayed create, and a retry after a lost
- * response would otherwise mint a second "aura" and burn a slot of eight.
+ * response would otherwise mint a second "aura" and burn a slot of the cap.
  */
 export const POST = apiHandler(withIdempotency<[NextRequest]>(postDefinition));
 
@@ -80,10 +84,30 @@ async function postDefinition(request: NextRequest): Promise<Response> {
   });
   if (!parsed.ok) return parsed.error;
 
-  const activeCount = await prisma.symptomDefinition.count({
-    where: { userId: user.id, isActive: true },
+  // Counted and written under one lock, so two creates at 29 cannot both
+  // pass the cap.
+  const created = await prisma.$transaction(async (tx) => {
+    await lockSymptomDefinitions(tx, user.id);
+    const activeCount = await countCappedSymptomDefinitions(user.id, tx);
+    if (activeCount >= MAX_ACTIVE_SYMPTOM_DEFINITIONS) return null;
+    return tx.symptomDefinition.create({
+      data: {
+        userId: user.id,
+        labelEncrypted: encryptSymptomText(parsed.data.label),
+        icon: parsed.data.icon ?? null,
+        sortOrder: await nextSymptomDefinitionSortOrder(user.id, tx),
+      },
+      select: {
+        id: true,
+        labelEncrypted: true,
+        icon: true,
+        sortOrder: true,
+        isActive: true,
+        code: true,
+      },
+    });
   });
-  if (activeCount >= MAX_ACTIVE_SYMPTOM_DEFINITIONS) {
+  if (!created) {
     return apiError(
       `Symptom limit reached (${MAX_ACTIVE_SYMPTOM_DEFINITIONS})`,
       422,
@@ -93,22 +117,6 @@ async function postDefinition(request: NextRequest): Promise<Response> {
       },
     );
   }
-
-  const created = await prisma.symptomDefinition.create({
-    data: {
-      userId: user.id,
-      labelEncrypted: encryptSymptomText(parsed.data.label),
-      icon: parsed.data.icon ?? null,
-      sortOrder: activeCount,
-    },
-    select: {
-      id: true,
-      labelEncrypted: true,
-      icon: true,
-      sortOrder: true,
-      isActive: true,
-    },
-  });
 
   await auditLog("symptoms.definition.create", {
     userId: user.id,

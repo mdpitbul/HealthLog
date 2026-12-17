@@ -2,13 +2,14 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { SmilePlus } from "lucide-react";
 
-import { NativeSelect } from "@/components/ui/native-select";
-import { Switch } from "@/components/ui/switch";
-import { SettingsCard } from "@/components/settings/settings-card";
-import { SettingsCardHeader } from "@/components/settings/_card-header";
-import { useTranslations } from "@/lib/i18n/context";
+import { CARD_STATUS_LINE } from "@/components/settings/_card-note";
+import { useSingleChannelDelivery } from "@/components/settings/notification-channel-prefs";
+import { RowValueSelect } from "@/components/ui/row-value";
+import { SettingRow } from "@/components/ui/setting-row";
+import { SwitchRow } from "@/components/ui/switch-row";
+import { cn } from "@/lib/utils";
+import { useFormatters, useTranslations } from "@/lib/i18n/context";
 import { queryKeys } from "@/lib/query-keys";
 import { apiFetchRaw, apiGet } from "@/lib/api/api-fetch";
 import { readUpdatedAtToken, withBaseToken } from "@/lib/api/optimistic-token";
@@ -24,12 +25,18 @@ interface NotificationPrefsShape {
   updatedAt?: string;
 }
 
-export function MoodReminderCard({
+/**
+ * The daily mood reminder as rows of the reminders card in Settings >
+ * Notifications: its switch and, while it is on, the hour it is sent.
+ * Which channel it reaches is chosen in the per-channel group.
+ */
+export function MoodReminderRows({
   isAuthenticated,
 }: {
   isAuthenticated: boolean;
 }) {
   const { t } = useTranslations();
+  const fmt = useFormatters();
   const queryClient = useQueryClient();
   const [optimistic, setOptimistic] = useState<boolean | null>(null);
   const [optimisticHour, setOptimisticHour] = useState<number | null>(null);
@@ -37,15 +44,8 @@ export function MoodReminderCard({
   const [msg, setMsg] = useState<string | null>(null);
   const [msgType, setMsgType] = useState<"success" | "error" | null>(null);
 
-  // v1.4.49 — auto-clear the inline `<p role="status">` line 3 s after
-  // the mutation settles so a Settings card the user scrolled past
-  // minutes earlier doesn't keep echoing a stale "reminder enabled"
-  // banner. Mirrors the `<DisableCoachCard>` pattern landed in v1.4.48
-  // M2; the v1.4.48 docstring claimed this card already auto-cleared,
-  // this commit backfills the actual behaviour. The ref tracks the
-  // in-flight timer so we can clear it on unmount + on a follow-up
-  // toggle (otherwise a rapid double-tap could leave a stray timer
-  // pointing at a stale message).
+  // The status line clears itself 3 s after a save; the ref holds the timer
+  // so unmount and a quick second toggle clear it.
   const clearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -87,6 +87,8 @@ export function MoodReminderCard({
   });
 
   const enabled = optimistic ?? profile?.moodReminderEnabled ?? false;
+  // With one channel this switch is the kind's only one on the page.
+  const delivery = useSingleChannelDelivery("MOOD_REMINDER", isAuthenticated);
   const reminderHour = optimisticHour ?? prefs?.mood?.reminderHour ?? 22;
 
   async function handleToggle(next: boolean) {
@@ -198,63 +200,51 @@ export function MoodReminderCard({
   }
 
   return (
-    <SettingsCard as="section" aria-labelledby="settings-mood-reminder-title">
-      <SettingsCardHeader
-        icon={SmilePlus}
-        title={t("notifications.moodReminder.title")}
-        titleId="settings-mood-reminder-title"
-        description={t("notifications.moodReminder.description")}
-        status={
-          <label className="flex min-h-11 items-center gap-3">
-            <Switch
-              checked={enabled}
-              onCheckedChange={handleToggle}
+    <>
+      <div id="mood-reminder" className="scroll-mt-28">
+        <SwitchRow
+          label={t("notifications.moodReminder.title")}
+          checked={enabled && !delivery.silent}
+          onCheckedChange={(next: boolean) =>
+            delivery.change(next, enabled, handleToggle)
+          }
+          disabled={!isAuthenticated || saving}
+          aria-label={t("notifications.moodReminder.toggleAria")}
+        />
+      </div>
+      {enabled && !delivery.silent && (
+        <SettingRow
+          label={t("notifications.moodReminder.hourLabel")}
+          labelFor="mood-reminder-hour"
+          trailing={
+            <RowValueSelect
+              id="mood-reminder-hour"
+              value={reminderHour}
               disabled={!isAuthenticated || saving}
-              aria-label={t("notifications.moodReminder.toggleAria")}
-            />
-            <span className="text-muted-foreground text-xs">
-              {enabled
-                ? t("notifications.moodReminder.statusOn")
-                : t("notifications.moodReminder.statusOff")}
-            </span>
-          </label>
-        }
-      />
-      <p className="text-sm">{t("notifications.moodReminder.detail")}</p>
-      {enabled && (
-        <div className="flex min-h-11 items-center justify-between gap-3">
-          <label htmlFor="mood-reminder-hour" className="text-sm font-medium">
-            {t("notifications.moodReminder.hourLabel")}
-          </label>
-          <NativeSelect
-            id="mood-reminder-hour"
-            className="w-auto"
-            value={reminderHour}
-            disabled={!isAuthenticated || saving}
-            onChange={(e) => handleHourChange(Number(e.target.value))}
-            aria-label={t("notifications.moodReminder.hourAria")}
-          >
-            {Array.from({ length: 24 }, (_, h) => (
-              <option key={h} value={h}>
-                {`${h.toString().padStart(2, "0")}:00`}
-              </option>
-            ))}
-          </NativeSelect>
-        </div>
+              onChange={(e) => handleHourChange(Number(e.target.value))}
+              aria-label={t("notifications.moodReminder.hourAria")}
+            >
+              {Array.from({ length: 24 }, (_, h) => (
+                <option key={h} value={h}>
+                  {fmt.wallTime(`${h.toString().padStart(2, "0")}:00`)}
+                </option>
+              ))}
+            </RowValueSelect>
+          }
+        />
       )}
       {msg && (
         <p
           role="status"
           aria-live="polite"
-          className={
-            msgType === "error"
-              ? "text-destructive text-sm"
-              : "text-muted-foreground text-sm"
-          }
+          className={cn(
+            CARD_STATUS_LINE,
+            msgType === "error" ? "text-destructive" : "text-muted-foreground",
+          )}
         >
           {msg}
         </p>
       )}
-    </SettingsCard>
+    </>
   );
 }
